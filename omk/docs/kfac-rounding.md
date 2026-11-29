@@ -616,8 +616,9 @@ Against llama-quantize **with the same attention template** (both files of the r
 | IQ2_XS (full) | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % |
 | IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
 
-Re-publishing with the template (IQ2_S, IQ2_M, Q2_K, Q3_K_S, IQ3_XXS full; IQ3_XS, IQ3_M, Q3_K_M, IQ4_XS, Q3_K_L,
-Q3_K_XL lift) is in progress; each row above is replaced as its tier goes live.
+Every template tier is published (2026-11-29): IQ2_S, IQ2_M, Q2_K, Q3_K_S, IQ3_XXS full; IQ3_XS, IQ3_M, Q3_K_M, IQ4_XS,
+Q3_K_L, Q3_K_XL lift (IQ2_XS and IQ2_XXS were built with it). IQ4_NL and Q4_K_S keep their K-FAC files: the template
+does not lift a 4-bit tier enough to pay its bytes.
 
 **Per family, Q4_K_M.** The split shows where the gain lands: the agentic and code families gain 16-26 % KL, while the two largest
 families (science, multilingual) gain 5-6 % and hold the pooled figure at -12 %. No family gets worse on either metric.
