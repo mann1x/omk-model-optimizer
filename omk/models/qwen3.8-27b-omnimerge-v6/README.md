@@ -195,5 +195,5 @@ Source: `runs/v6_kfac/ladder/<tier>/{ptq,kfac}.eval.json` (the twin scorer's poo
 
 ## Cards
 
-- `cards/v6_gguf_card.md` — the GGUF repo card with the K-FAC section; **held**, uploaded to HF when the ladder completes.
+- `cards/v6_gguf_card.md` — the GGUF repo card (K-FAC tier table, attention template, artifact links); published to HF on 2026-11-29, the live README is byte-identical to this file.
 - `cards/v6_gguf_card.hf_live.md` — snapshot of the live HF card (2026-11-28) it was edited from.

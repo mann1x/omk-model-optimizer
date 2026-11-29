@@ -23,6 +23,8 @@ quantizations:
 - F16
 - IQ2_M
 - IQ2_S
+- IQ2_XS
+- IQ2_XXS
 - IQ3_M
 - IQ3_XS
 - IQ3_XXS
@@ -35,8 +37,10 @@ quantizations:
 - Q3_K_XL
 - Q4_K_L
 - Q4_K_M
+- Q4_K_S
 - Q5_K_L
 - Q5_K_M
+- Q5_K_S
 - Q6_K
 - Q6_K_L
 - Q8_0
@@ -52,31 +56,41 @@ features:
 
 GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6) — a task-arithmetic merge of three Qwen3.6 fine-tunes onto the **Qwen3.8-27B** base — with the **MTP head retained** (`blk.64.*`, 866 tensors) and the F16 vision projector published alongside.
 
-19 tiers. `imatrix.dat` is archived in this repo, so the imatrix tiers are reproducible and auditable.
+23 tiers, every one rounded with K-FAC (Hessian-aware rounding of the MLP; see the table). `imatrix.dat` is archived in this repo, so the imatrix tiers are reproducible and auditable.
 
 ## Available Quantizations
 
-| Tier | Size ≈ | imatrix | Notes |
-|---|---|---|---|
-| Q8_0 | 29.1 GB | no | near-lossless |
-| Q6_K_L | 23.1 GB | no | Q6_K with F16 output/embed |
-| **Q6_K** | 22.4 GB | no | **the eval reference tier** — every benchmark below |
-| Q5_K_L | 20.3 GB | no | |
-| Q5_K_M | 19.5 GB | no | |
-| Q4_K_L | 17.8 GB | no | |
-| **Q4_K_M** | 16.8 GB | no | ollama `:latest`; 24 GB cards |
-| IQ4_NL | 16.0 GB | yes | |
-| IQ4_XS | 15.3 GB | yes | smallest 4-bit |
-| Q3_K_XL | 14.6 GB | yes | |
-| Q3_K_L | 14.6 GB | yes | |
-| Q3_K_M | 13.5 GB | yes | |
-| IQ3_M | 12.8 GB | yes | |
-| Q3_K_S | 12.3 GB | yes | |
-| IQ3_XS | 12.2 GB | yes | |
-| IQ3_XXS | 11.4 GB | yes | |
-| Q2_K | 11.0 GB | yes | |
-| IQ2_M | 10.2 GB | yes | |
-| IQ2_S | 9.6 GB | yes | smallest shipped; 12 GB cards |
+> **IQ2_XXS works, but needs anti-repetition sampling.** It is usable (not exceptional) and without a repetition penalty it tends to loop. Use `repeat_last_n 128` and `repeat_penalty 1.043` (llama.cpp: `--repeat-last-n 128 --repeat-penalty 1.043`; the ollama `:IQ2_XXS` / `:vision-IQ2_XXS` tags carry them). This is the mitigation until a full QAD (quantization-aware distillation) run replaces the file. The smallest file that needs no extra sampling is **IQ2_XS** (9.75 GB).
+
+| Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
+|---|---|---|---|---|---|
+| Q8_0 | 29.05 GB | 0.00044 | **0.00043** | −2.2 % | near-lossless |
+| Q6_K_L | 23.05 GB | 0.00074 | **0.00070** | −6.3 % | Q6_K with Q8_0 output/embed |
+| **Q6_K** | 22.43 GB | 0.00081 | **0.00077** | −5.4 % | **the eval reference tier** — every benchmark below was measured on the 2026-09 stock Q6_K |
+| Q5_K_L | 20.42 GB | 0.00137 | **0.00123** | −9.7 % |  |
+| Q5_K_M | 19.64 GB | 0.00143 | **0.00130** | −9.0 % |  |
+| Q5_K_S | 18.97 GB | 0.00157 | **0.00142** | −9.5 % |  |
+| Q4_K_L | 17.95 GB | 0.00405 | **0.00354** | −12.5 % |  |
+| **Q4_K_M** ⭐ | 17.01 GB | 0.00412 | **0.00362** | −12.0 % | ollama `:latest` — 24 GB cards |
+| IQ4_NL | 16.23 GB | 0.00496 | **0.00423** | −14.8 % |  |
+| Q4_K_S | 15.84 GB | 0.00481 | **0.00425** | −11.7 % |  |
+| IQ4_XS | 15.64 GB | 0.00504 | **0.00408** | −19.0 % | smallest 4-bit; attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_L | 15.31 GB | 0.01459 | **0.00739** | −49.4 % | not much sense: IQ4_XS is 0.33 GB larger with 45 % less KL (0.00408); attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_XL | 15.18 GB | 0.01599 | **0.00874** | −45.3 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.00739), Q3_K_M is 1.1 GB smaller at about the same KL (0.00886); attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_M | 14.07 GB | 0.01614 | **0.00886** | −45.1 % | attention template ¹ (lift, re-published 2026-11-29) |
+| IQ3_M | 13.33 GB | 0.01692 | **0.01240** | −26.7 % | attention template ¹ (lift, re-published 2026-11-29) |
+| IQ3_XS | 12.82 GB | 0.01946 | **0.01437** | −26.2 % | attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_S | 12.44 GB | 0.03003 | **0.01605** | −46.6 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ3_XXS | 11.52 GB | 0.02690 | **0.02033** | −24.4 % | attention template ¹ (full, re-published 2026-11-29) |
+| Q2_K | 11.21 GB | 0.04667 | **0.03290** | −29.5 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ2_M | 10.53 GB | 0.05280 | **0.03505** | −33.6 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ2_S | 10.02 GB | 0.07416 | **0.04974** | −32.9 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ2_XS | 9.75 GB | 0.08137 | **0.05654** | −30.5 % | **smallest recommended — 12 GB cards**; attention template ¹ |
+| IQ2_XXS | 9.22 GB | 0.11417 | **0.07673** | −32.8 % | usable, needs anti-repetition sampling (set in the tag) — see the note above; attention template ¹ |
+
+KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better). The K-FAC column is the file published here; the middle column is what a plain `llama-quantize` + imatrix build of the same tier gives.
+
+¹ These tiers keep the most error-sensitive attention tensors wider than a plain `llama-quantize` build (template: linear-attention qkv/gate IQ3_XXS, ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0). **full** = those tensors take the template types; **lift** = a tensor is only raised where the template has more bits (from IQ3_XS up the files already carry wider linear-attention tensors). ΔKL counts the template and K-FAC together. The template tiers were re-published on 2026-11-29 (IQ2_XS and IQ2_XXS were built with it).
 
 ### Tensor names: re-download a file fetched on 2026-11-28 before the fix
 
@@ -165,7 +179,8 @@ Companion `vision-<tier>` ollama tags bundle the projector with each text tier; 
 ```bash
 ollama run mannix/omnimerge-v6
 ollama run mannix/omnimerge-v6:Q6_K      # the eval reference tier
-ollama run mannix/omnimerge-v6:IQ2_S     # smallest, fits 12 GB
+ollama run mannix/omnimerge-v6:IQ2_XS    # smallest recommended, fits 12 GB
+ollama run mannix/omnimerge-v6:IQ2_XXS   # smallest, 9.2 GB; tag carries repeat_last_n 128 + repeat_penalty 1.043
 ```
 
 Every tag carries the **same serving identity as the official `qwen3.8:27b`**, copied verbatim from its published manifest rather than guessed:
@@ -191,6 +206,12 @@ ollama run mannix/omnimerge-v6
 The MLP tensors of each `llama-quantize` tier are re-rounded against the model's Kronecker-factored curvature with
 llama.cpp's own encoders, so each file keeps the stock layout, size and metadata
 ([method and results](https://github.com/mann1x/omk-model-optimizer/blob/omk-main/omk/docs/kfac-rounding.md#63-a-dense-model-the-omnimerge-v6-ladder-qwen38-27b-tier-by-tier-and-per-family)).
+
+The intermediate artifacts are public in
+[ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6):
+the QAD cache (teacher top-64 logits, the eval set every KL number here is scored on, the cache imatrix) and the
+dense-MLP K-FAC factors (the attention factors are added when collected). With them any tier can be reproduced,
+audited or re-rounded without repeating the GPU stages below.
 
 ### Preparation time (once per model)
 
@@ -297,6 +318,7 @@ the previous imatrix vs 2 for AtomicChat, and response lengths are comparable (p
 
 ## Known Limitations
 
+- **IQ2_XXS needs anti-repetition sampling** (`repeat_last_n 128`, `repeat_penalty 1.043`; see the note under Available Quantizations) until a full QAD run replaces it.
 - **Verbose.** See the reasoning-budget note above; this is the main practical difference from v4.
 - **MTP draft-n is hardware-dependent.** ollama *does* run the MTP head (see the ollama section above); these tags ship `draft_num_predict 4`. The optimum is a property of the weights × the GPU, not of MTP — on a sibling A3B, n=3 gave +33 % on Blackwell while n=8 was **−23 %, worse than not speculating at all**. Re-measure before lifting an `n` from another model or card.
 - **Vision + MTP together is not validated.** Both flags load under llama.cpp, but draft acceptance with vision tokens in the prompt is unmeasured. Drop `--spec-type` if you hit trouble.
@@ -434,7 +456,7 @@ the previous imatrix vs 2 for AtomicChat, and response lengths are comparable (p
 
 ## Quantizations
 
-**GGUF (llama.cpp / ollama / text-generation-webui)** — 19 tiers with the MTP head retained, plus the F16 vision projector:
+**GGUF (llama.cpp / ollama / text-generation-webui)** — 23 K-FAC tiers with the MTP head retained, plus the F16 vision projector:
 [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF`](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF)
 
 **ollama** — [`mannix/omnimerge-v6`](https://ollama.com/mannix/omnimerge-v6) (`:latest` = Q4_K_M). Tags carry the same serving identity as the official `qwen3.8:27b` (`RENDERER qwen3.8`, `PARSER qwen3.5`, vendor sampling defaults), so they need **ollama >= 0.32.12**.
