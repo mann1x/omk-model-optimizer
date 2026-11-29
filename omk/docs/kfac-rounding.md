@@ -346,6 +346,12 @@ about 36 hours on one machine while a QAD trained on the second GPU. Three rules
   = Q4_K_M), the public recipe read back from the registry (renderer, parser, sampler), positive push markers.
 - The HF token travels in a 0600 curl config, never on an argv; filenames follow the repo name
   (`gemma-4-26B-A4B-agentic-Q4_K_M.gguf`), IQ tier names are the llama.cpp names (IQ2_XXS, IQ3_XXS, IQ4_XS).
+- **Intermediate artifacts** (public, so a tier can be reproduced, audited or re-rounded without redoing the GPU
+  work): factors, QAD cache and eval reference set of each model, with their `meta.json` / identity files.
+  - [omk-qad-artifacts-gemma4-agentic](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-gemma4-agentic): the 26B agentic factors (§6.1), the 20B base-mlk8-noa factors and
+    ladder evals, and the 20B IQ2_XXS seeding artifacts (QAD cache, K-FAC rounding + latents, seed gate; §5).
+  - [omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6): the Omnimerge-v6 QAD cache and dense-MLP factors (§6.3); the
+    attention factors are added when collected.
 
 ## 5. Seeding a QAD: the IQ2_XXS tiers
 
@@ -378,7 +384,8 @@ At 2 bits a rounding is not enough ([§7](#7-limits-and-what-the-probes-taught))
 Chains as run: [`kfac/qad_seeded_E_chain.sh`](../models/gemma-4-26b-a4b/kfac/qad_seeded_E_chain.sh) (26B, resumed
 to 600 by [`qad_seeded_E_chain_resume600.sh`](../models/gemma-4-26b-a4b/kfac/qad_seeded_E_chain_resume600.sh)),
 [`qad/qad20_seeded_E_chain.sh`](../models/gemma-4-20b-v9-agentic/qad/qad20_seeded_E_chain.sh) (20B: cache → layout →
-PTQ reference → seed → gate → train → export, disk-gated).
+PTQ reference → seed → gate → train → export, disk-gated). The 20B run's cache, K-FAC rounding, latents and seed
+gate are published in [omk-qad-artifacts-gemma4-agentic](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-gemma4-agentic/tree/main/20b_v9agentic_iq2).
 
 ## 6. Results
 
@@ -387,7 +394,7 @@ PTQ reference → seed → gate → train → export, disk-gated).
 Model: [ManniX-ITA/gemma-4-26B-A4B-agentic](https://huggingface.co/ManniX-ITA/gemma-4-26B-A4B-agentic) (Gemma-4
 26B-A4B-it, 128 experts, 30 layers, BF16 recovery SFT against agentic loops). Base GGUF = the sft11 final BF16 export;
 imatrix = the QAD cache's corpus imatrix (258 chunks × 16,384 tokens, per expert); factors `w512_s2048_g10` (~83 GB,
-2 h 14 min); reference set = the cache's 44 held-out rows, 256,853 assistant positions, bf16 teacher top-64 (torch).
+2 h 14 min; [published](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-gemma4-agentic/tree/main/26b_agentic_kfac)); reference set = the cache's 44 held-out rows, 256,853 assistant positions, bf16 teacher top-64 (torch).
 `klk` = mean top-256 KL(teacher ‖ quant), `top1` = argmax agreement; stock and K-FAC files have identical byte counts.
 
 | tier | size (GB) | llama-quantize + imatrix klk / top1 | **K-FAC** klk / top1 | ΔKL |
@@ -499,7 +506,8 @@ through the quant; the quant's own quality is the twin KL above.
 
 [ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF):
 a dense/hybrid 64-layer model, so only the three dense FFN projections per layer are rounded (no experts). Factors
-512 windows x 2048, 3 layers/pass (3.0 h on one RTX PRO 6000); imatrix = combined AC + QAD-cache. At Q4_K_M both files are
+512 windows x 2048, 3 layers/pass (3.0 h on one RTX PRO 6000); imatrix = combined AC + QAD-cache. Factors, QAD cache and
+eval set: [omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6). At Q4_K_M both files are
 17.00 GB (4.98 BPW), built from the same imatrix, scored on the same 252,634 assistant positions against the bf16
 teacher's top-256 logits. The rounding error fell from 0.00237 to 0.00145 (0.610x of RTN); the tier took 58 min end to
 end (PTQ 6.0 min, rounding 37.6 min, twin score 8.4 min, HF + ollama 6.0 min).
