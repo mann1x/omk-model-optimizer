@@ -544,6 +544,7 @@ positions; "rounding error" is the K-FAC objective after rounding relative to RT
 | IQ3_XS | 11.55 | 0.01946 / 0.9570 | **0.01694 / 0.9614** | −12.9 % | 0.572x | 58 min |
 | Q3_K_S | 11.41 | 0.03003 / 0.9462 | **0.02514 / 0.9509** | −16.3 % | 0.546x | 57 min |
 | IQ3_XXS | 10.89 | 0.02690 / 0.9488 | **0.02342 / 0.9532** | −12.9 % | 0.601x | 58 min |
+| Q2_K | 10.53 | 0.04667 / 0.9340 | **0.04061 / 0.9386** | −13.0 % | 0.589x | 54 min |
 
 As on the 20B ladder, the gain grows as the bit width falls: at 8 bits the quantization error is already near the
 scorer's floor, at 4 bits K-FAC removes an eighth of it. The tier wall time is almost flat (rounding is ~38 min at
