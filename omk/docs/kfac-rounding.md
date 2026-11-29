@@ -154,7 +154,7 @@ The commands below are the ones the two published ladders ran (bs2, one RTX PRO 
   collected on its training windows, the twin score on its held-out rows. A sibling model with the same tokenizer can
   lend its cache (the 20B v9-agentic used the 26B agentic cache: the labels are sampled from the model under
   `--model`, so only the token streams are borrowed);
-- disk: factors 59–77 GB per model, each tier ~2 × its GGUF size while the twin exists, plus the archive.
+- disk: factors ~63–83 GB per model, each tier ~2 × its GGUF size while the twin exists, plus the archive.
 
 #### 4.0.1 Which imatrix
 
@@ -202,7 +202,7 @@ The published 26B ladder used the cache imatrix alone; its tiers from IQ4_XS dow
 combined one. Script: [`models/gemma-4-26b-a4b/kfac/ab_imatrix_26b.sh`](../models/gemma-4-26b-a4b/kfac/ab_imatrix_26b.sh)
 (`TIERS=…`; `ARMS=both` builds the combined imatrix).
 
-### 4.1 Collect the factors (once per model, 75 min – 2¼ h, 59–77 GB)
+### 4.1 Collect the factors (once per model, 75 min – 2¼ h, ~63–83 GB)
 
 ```bash
 PY=$(conda info --base)/envs/omk-modelopt/bin/python
@@ -355,7 +355,7 @@ At 2 bits a rounding is not enough ([§7](#7-limits-and-what-the-probes-taught))
 1. **Layout.** The 26B arm ladder A–E ([`kfac/step1_layouts.sh`](../models/gemma-4-26b-a4b/kfac/step1_layouts.sh))
    fixed layout **E**: routed gate_up IQ2_XXS, routed down IQ4_NL, dense gate/up Q4_K, dense down IQ4_NL, embedding
    Q5_K; attention Q8_0 for the arm study, **Q6_K** (the family rule below Q4_K_M) for the shipped file = layout **E6**,
-   ~9.5 GiB.
+   9.99 GB.
 2. **PTQ reference** of that layout: `llama-quantize --imatrix … --token-embedding-type q5_K --tensor-type <per class>`
    (`E6.gguf`), scored.
 3. **K-FAC seed**: `kfac_round --qtype IQ2_XXS --method gptq --ref E6.gguf --save-latents round/E_latents`
@@ -386,38 +386,38 @@ PTQ reference → seed → gate → train → export, disk-gated).
 
 Model: [ManniX-ITA/gemma-4-26B-A4B-agentic](https://huggingface.co/ManniX-ITA/gemma-4-26B-A4B-agentic) (Gemma-4
 26B-A4B-it, 128 experts, 30 layers, BF16 recovery SFT against agentic loops). Base GGUF = the sft11 final BF16 export;
-imatrix = the QAD cache's corpus imatrix (258 chunks × 16,384 tokens, per expert); factors `w512_s2048_g10` (77 GB,
+imatrix = the QAD cache's corpus imatrix (258 chunks × 16,384 tokens, per expert); factors `w512_s2048_g10` (~83 GB,
 2 h 14 min); reference set = the cache's 44 held-out rows, 256,853 assistant positions, bf16 teacher top-64 (torch).
 `klk` = mean top-256 KL(teacher ‖ quant), `top1` = argmax agreement; stock and K-FAC files have identical byte counts.
 
-| tier | size (GiB) | llama-quantize + imatrix klk / top1 | **K-FAC** klk / top1 | ΔKL |
+| tier | size (GB) | llama-quantize + imatrix klk / top1 | **K-FAC** klk / top1 | ΔKL |
 |---|---:|---:|---:|---:|
-| Q8_0 | 25.02 | 0.00236 / 0.9893 | **0.00223 / 0.9895** | −5.5 % |
-| Q6_K | 21.33 | 0.00280 / 0.9881 | **0.00259 / 0.9887** | −7.5 % |
-| Q5_K_M | 18.20 | 0.00419 / 0.9855 | **0.00376 / 0.9863** | −10.3 % |
-| Q5_K_S | 17.14 | 0.00456 / 0.9847 | **0.00408 / 0.9858** | −10.5 % |
-| Q4_K_M | 16.14 | 0.00798 / 0.9796 | **0.00660 / 0.9815** | −17.3 % |
-| Q4_K_S | 14.67 | 0.01019 / 0.9766 | **0.00882 / 0.9788** | −13.5 % |
-| IQ4_XS | 13.26 | 0.01530 / 0.9715 | **0.01157 / 0.9751** | −24.4 % |
-| IQ4_NL | 13.71 | 0.01495 / 0.9717 | **0.01159 / 0.9753** | −22.5 % |
-| Q3_K_M | 12.71 | 0.03656 / 0.9564 | **0.02167 / 0.9664** | −40.7 % |
-| IQ3_M | 11.88 | 0.02476 / 0.9634 | **0.02001 / 0.9676** | −19.2 % |
-| IQ3_XS | 11.27 | 0.03531 / 0.9556 | **0.02641 / 0.9630** | −25.2 % |
-| IQ3_XXS | 11.02 | 0.04100 / 0.9542 | **0.02825 / 0.9615** | −31.1 % |
-| IQ2_M | 10.11 | 0.07626 / 0.9358 | **0.05413 / 0.9479** | −29.0 % |
-| IQ2_S | 9.65 | 0.09346 / 0.9282 | **0.07069 / 0.9405** | −24.4 % |
-| IQ2_XS | 9.65 | 0.09309 / 0.9285 | **0.07082 / 0.9406** | −23.9 % |
-| IQ2_XXS (layout E6) | 9.5 | 0.0675 / 0.9392 (RTN) | **0.0485 / 0.9496** (seeded QAD, step 600) | −28.2 % |
+| Q8_0 | 26.86 | 0.00236 / 0.9893 | **0.00223 / 0.9895** | −5.5 % |
+| Q6_K | 22.91 | 0.00280 / 0.9881 | **0.00259 / 0.9887** | −7.5 % |
+| Q5_K_M | 19.54 | 0.00419 / 0.9855 | **0.00376 / 0.9863** | −10.3 % |
+| Q5_K_S | 18.40 | 0.00456 / 0.9847 | **0.00408 / 0.9858** | −10.5 % |
+| Q4_K_M | 17.33 | 0.00798 / 0.9796 | **0.00660 / 0.9815** | −17.3 % |
+| Q4_K_S | 15.75 | 0.01019 / 0.9766 | **0.00882 / 0.9788** | −13.5 % |
+| IQ4_XS | 14.24 | 0.01530 / 0.9715 | **0.01157 / 0.9751** | −24.4 % |
+| IQ4_NL | 14.73 | 0.01495 / 0.9717 | **0.01159 / 0.9753** | −22.5 % |
+| Q3_K_M | 13.65 | 0.03656 / 0.9564 | **0.02167 / 0.9664** | −40.7 % |
+| IQ3_M | 12.75 | 0.02476 / 0.9634 | **0.02001 / 0.9676** | −19.2 % |
+| IQ3_XS | 12.10 | 0.03531 / 0.9556 | **0.02641 / 0.9630** | −25.2 % |
+| IQ3_XXS | 11.83 | 0.04100 / 0.9542 | **0.02825 / 0.9615** | −31.1 % |
+| IQ2_M | 10.85 | 0.07626 / 0.9358 | **0.05413 / 0.9479** | −29.0 % |
+| IQ2_S | 10.37 | 0.09346 / 0.9282 | **0.07069 / 0.9405** | −24.4 % |
+| IQ2_XS | 10.37 | 0.09309 / 0.9285 | **0.07082 / 0.9406** | −23.9 % |
+| IQ2_XXS (layout E6) | 9.99 | 0.0675 / 0.9392 (RTN) | **0.0485 / 0.9496** (seeded QAD, step 600) | −28.2 % |
 
 How to read it:
 
 - **The gain grows as the tier gets coarser**, from 5 % at 8 bits to 24–41 % at 3–4 bits and ~25–30 % at 2 bits:
   the coarser the grid, the more there is to gain from *where* the error lands. Q3_K_M is the outlier (−41 %): its
   3-bit K-quant blocks have the most room for error feedback.
-- **K-FAC moves a tier one rung up the ladder at no size cost.** K-FAC IQ4_XS (13.26 GiB, 0.01157) is within a few
-  per cent of stock Q4_K_S (14.67 GiB, 0.01019); K-FAC Q3_K_M (12.71 GiB, 0.0217) beats stock IQ3_M
-  (11.88 GiB, 0.0248) and stock IQ3_XS/IQ3_XXS by a wide margin; K-FAC IQ2_M (0.0541) is close to stock IQ3_XXS
-  (0.0410) from 0.9 GiB less.
+- **K-FAC moves a tier one rung up the ladder at no size cost.** K-FAC IQ4_XS (14.24 GB, 0.01157) is within a few
+  per cent of stock Q4_K_S (15.75 GB, 0.01019); K-FAC Q3_K_M (13.65 GB, 0.0217) beats stock IQ3_M
+  (12.75 GB, 0.0248) and stock IQ3_XS/IQ3_XXS by a wide margin; K-FAC IQ2_M (0.0541) is close to stock IQ3_XXS
+  (0.0410) from 0.98 GB less.
 - **top-1 moves with the KL**: +0.2 points at Q4_K_M, +0.7 at IQ3_XXS, +1.2 at IQ2_M, i.e. the rounding is not only
   reshaping the tail of the distribution.
 
@@ -463,29 +463,29 @@ seeded IQ2_XXS are also the files behind the owner's hands-on ollama tags on the
 ### 6.2 The 20B v9-agentic ladder (same recipe, own F16 reference)
 
 [ManniX-ITA/gemma-4-20B-v9-agentic](https://huggingface.co/ManniX-ITA/gemma-4-20B-v9-agentic): the 98-expert prune of
-the 26B agentic retrained with sft12. Factors 59 GB collected on the 26B cache's windows (same tokenizer; labels
+the 26B agentic retrained with sft12. Factors ~63 GB collected on the 26B cache's windows (same tokenizer; labels
 sampled from the 20B); imatrix = AtomicChat corpus imatrix (9,590 chunks, `--parse-special`); reference set = the
 same 44 rows scored by the model's own F16 GGUF top-64 (`build_eval_from_gguf.py`), so the `klk` scale differs from
 the 26B's.
 
-| tier | size (GiB) | llama-quantize + imatrix | **K-FAC** | ΔKL |
+| tier | size (GB) | llama-quantize + imatrix | **K-FAC** | ΔKL |
 |---|---:|---:|---:|---:|
-| Q8_0 | 19.71 | 0.00266 / 0.9881 | **0.00247 / 0.9881** | −7.1 % |
-| Q6_K | 16.83 | 0.00311 / 0.9862 | **0.00292 / 0.9868** | −6.0 % |
-| Q5_K_M | 14.41 | 0.00485 / 0.9831 | **0.00455 / 0.9835** | −6.0 % |
-| Q5_K_S | 13.60 | 0.00543 / 0.9820 | **0.00496 / 0.9831** | −8.7 % |
-| Q4_K_M | 12.83 | 0.00981 / 0.9753 | **0.00822 / 0.9781** | −16.1 % |
-| Q4_K_S | 11.63 | 0.01236 / 0.9720 | **0.01058 / 0.9745** | −14.4 % |
-| IQ4_XS | 10.55 | 0.01766 / 0.9670 | **0.01419 / 0.9707** | −19.7 % |
-| IQ4_NL | 10.90 | 0.01767 / 0.9670 | **0.01412 / 0.9706** | −20.1 % |
-| Q3_K_M | 10.13 | 0.04007 / 0.9503 | **0.02542 / 0.9616** | −36.6 % |
-| IQ3_M | 9.48 | 0.02969 / 0.9579 | **0.02508 / 0.9620** | −15.5 % |
-| IQ3_XS | 9.01 | 0.03995 / 0.9493 | **0.03091 / 0.9575** | −22.6 % |
-| IQ3_XXS | 8.80 | 0.04650 / 0.9478 | **0.03283 / 0.9562** | −29.4 % |
-| IQ2_M | 8.10 | 0.08867 / 0.9265 | **0.06083 / 0.9408** | −31.4 % |
-| IQ2_S | 7.75 | 0.10640 / 0.9192 | **0.07841 / 0.9320** | −26.3 % |
-| IQ2_XS | 7.75 | 0.10595 / 0.9190 | **0.07845 / 0.9324** | −26.0 % |
-| IQ2_XXS (E6) | 7.5 | 0.0790 / 0.9306 (RTN) | **0.0564 / 0.9420** (seeded QAD, step 600; seed 0.0669 / 0.9381) | −28.7 % |
+| Q8_0 | 21.16 | 0.00266 / 0.9881 | **0.00247 / 0.9881** | −7.1 % |
+| Q6_K | 18.07 | 0.00311 / 0.9862 | **0.00292 / 0.9868** | −6.0 % |
+| Q5_K_M | 15.48 | 0.00485 / 0.9831 | **0.00455 / 0.9835** | −6.0 % |
+| Q5_K_S | 14.60 | 0.00543 / 0.9820 | **0.00496 / 0.9831** | −8.7 % |
+| Q4_K_M | 13.78 | 0.00981 / 0.9753 | **0.00822 / 0.9781** | −16.1 % |
+| Q4_K_S | 12.49 | 0.01236 / 0.9720 | **0.01058 / 0.9745** | −14.4 % |
+| IQ4_XS | 11.33 | 0.01766 / 0.9670 | **0.01419 / 0.9707** | −19.7 % |
+| IQ4_NL | 11.70 | 0.01767 / 0.9670 | **0.01412 / 0.9706** | −20.1 % |
+| Q3_K_M | 10.87 | 0.04007 / 0.9503 | **0.02542 / 0.9616** | −36.6 % |
+| IQ3_M | 10.18 | 0.02969 / 0.9579 | **0.02508 / 0.9620** | −15.5 % |
+| IQ3_XS | 9.68 | 0.03995 / 0.9493 | **0.03091 / 0.9575** | −22.6 % |
+| IQ3_XXS | 9.45 | 0.04650 / 0.9478 | **0.03283 / 0.9562** | −29.4 % |
+| IQ2_M | 8.70 | 0.08867 / 0.9265 | **0.06083 / 0.9408** | −31.4 % |
+| IQ2_S | 8.32 | 0.10640 / 0.9192 | **0.07841 / 0.9320** | −26.3 % |
+| IQ2_XS | 8.32 | 0.10595 / 0.9190 | **0.07845 / 0.9324** | −26.0 % |
+| IQ2_XXS (E6) | ~8.05 | 0.0790 / 0.9306 (RTN) | **0.0564 / 0.9420** (seeded QAD, step 600; seed 0.0669 / 0.9381) | −28.7 % |
 
 The only full benchmark suite run on a K-FAC file so far is this model's **K-FAC Q6_K** (canonical 9-bench suite,
 llama.cpp b12386, greedy + presence 0.025, thinking on): GPQA-diamond 47.98, AIME 76.67, MATH500 83.00, GSM8K 94.00,
@@ -500,7 +500,7 @@ through the quant; the quant's own quality is the twin KL above.
 [ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF):
 a dense/hybrid 64-layer model, so only the three dense FFN projections per layer are rounded (no experts). Factors
 512 windows x 2048, 3 layers/pass (3.0 h on one RTX PRO 6000); imatrix = combined AC + QAD-cache. At Q4_K_M both files are
-16217 MiB (4.98 BPW), built from the same imatrix, scored on the same 252,634 assistant positions against the bf16
+17.00 GB (4.98 BPW), built from the same imatrix, scored on the same 252,634 assistant positions against the bf16
 teacher's top-256 logits. The rounding error fell from 0.00237 to 0.00145 (0.610x of RTN); the tier took 58 min end to
 end (PTQ 6.0 min, rounding 37.6 min, twin score 8.4 min, HF + ollama 6.0 min).
 
@@ -524,29 +524,29 @@ every tier against and the cache imatrix that is combined with the AC imatrix (�
 Per tier (ladder in progress, 22 tiers; rows are added as each tier publishes). KL / top-1 on the same 252,634
 positions; "rounding error" is the K-FAC objective after rounding relative to RTN (`KFACR_DONE`).
 
-| tier | size (GiB) | llama-quantize + imatrix | **K-FAC** | ΔKL | rounding error vs RTN | tier wall time |
+| tier | size (GB) | llama-quantize + imatrix | **K-FAC** | ΔKL | rounding error vs RTN | tier wall time |
 |---|---:|---:|---:|---:|---:|---:|
-| Q8_0 | 27.05 | 0.00044 / 0.9915 | **0.00043 / 0.9917** | −2.2 % | 0.475x | 56 min |
-| Q6_K_L | 21.46 | 0.00074 / 0.9901 | **0.00070 / 0.9902** | −6.3 % | 0.563x | 59 min |
-| Q6_K | 20.89 | 0.00081 / 0.9899 | **0.00077 / 0.9899** | −5.4 % | 0.563x | 58 min |
-| Q5_K_L | 19.02 | 0.00137 / 0.9873 | **0.00123 / 0.9877** | −9.7 % | 0.601x | 56 min |
-| Q5_K_M | 18.29 | 0.00143 / 0.9870 | **0.00130 / 0.9876** | −9.0 % | 0.601x | 57 min |
-| Q5_K_S | 17.67 | 0.00157 / 0.9863 | **0.00142 / 0.9873** | −9.5 % | 0.599x | 55 min |
-| Q4_K_L | 16.72 | 0.00405 / 0.9796 | **0.00354 / 0.9811** | −12.5 % | 0.610x | 53 min |
-| Q4_K_M | 15.84 | 0.00412 / 0.9790 | **0.00362 / 0.9808** | −12.0 % | 0.610x | 58 min |
-| IQ4_NL | 15.12 | 0.00496 / 0.9769 | **0.00423 / 0.9791** | −14.8 % | 0.584x | 53 min |
-| Q4_K_S | 14.75 | 0.00481 / 0.9776 | **0.00425 / 0.9791** | −11.7 % | 0.608x | 54 min |
-| IQ4_XS | 14.48 | 0.00504 / 0.9767 | **0.00431 / 0.9791** | −14.5 % | 0.581x | 53 min |
-| Q3_K_L | 13.92 | 0.01459 / 0.9622 | **0.01060 / 0.9677** | −27.3 % | 0.525x | 58 min |
-| Q3_K_XL | 13.80 | 0.01599 / 0.9606 | **0.01192 / 0.9659** | −25.5 % | 0.534x | 54 min |
-| Q3_K_M | 12.77 | 0.01614 / 0.9603 | **0.01205 / 0.9656** | −25.4 % | 0.534x | 60 min |
-| IQ3_M | 12.08 | 0.01692 / 0.9599 | **0.01458 / 0.9635** | −13.9 % | 0.542x | 56 min |
-| IQ3_XS | 11.55 | 0.01946 / 0.9570 | **0.01694 / 0.9614** | −12.9 % | 0.572x | 58 min |
-| Q3_K_S | 11.41 | 0.03003 / 0.9462 | **0.02514 / 0.9509** | −16.3 % | 0.546x | 57 min |
-| IQ3_XXS | 10.89 | 0.02690 / 0.9488 | **0.02342 / 0.9532** | −12.9 % | 0.601x | 58 min |
-| Q2_K | 10.53 | 0.04667 / 0.9340 | **0.04061 / 0.9386** | −13.0 % | 0.589x | 54 min |
-| IQ2_M | 9.88 | 0.05280 / 0.9275 | **0.04386 / 0.9370** | −16.9 % | 0.586x | 57 min |
-| IQ2_S | 9.33 | 0.07416 / 0.9162 | **0.06401 / 0.9244** | −13.7 % | 0.600x | 63 min |
+| Q8_0 | 29.05 | 0.00044 / 0.9915 | **0.00043 / 0.9917** | −2.2 % | 0.475x | 56 min |
+| Q6_K_L | 23.05 | 0.00074 / 0.9901 | **0.00070 / 0.9902** | −6.3 % | 0.563x | 59 min |
+| Q6_K | 22.43 | 0.00081 / 0.9899 | **0.00077 / 0.9899** | −5.4 % | 0.563x | 58 min |
+| Q5_K_L | 20.42 | 0.00137 / 0.9873 | **0.00123 / 0.9877** | −9.7 % | 0.601x | 56 min |
+| Q5_K_M | 19.64 | 0.00143 / 0.9870 | **0.00130 / 0.9876** | −9.0 % | 0.601x | 57 min |
+| Q5_K_S | 18.97 | 0.00157 / 0.9863 | **0.00142 / 0.9873** | −9.5 % | 0.599x | 55 min |
+| Q4_K_L | 17.95 | 0.00405 / 0.9796 | **0.00354 / 0.9811** | −12.5 % | 0.610x | 53 min |
+| Q4_K_M | 17.01 | 0.00412 / 0.9790 | **0.00362 / 0.9808** | −12.0 % | 0.610x | 58 min |
+| IQ4_NL | 16.23 | 0.00496 / 0.9769 | **0.00423 / 0.9791** | −14.8 % | 0.584x | 53 min |
+| Q4_K_S | 15.84 | 0.00481 / 0.9776 | **0.00425 / 0.9791** | −11.7 % | 0.608x | 54 min |
+| IQ4_XS | 15.54 | 0.00504 / 0.9767 | **0.00431 / 0.9791** | −14.5 % | 0.581x | 53 min |
+| Q3_K_L | 14.95 | 0.01459 / 0.9622 | **0.01060 / 0.9677** | −27.3 % | 0.525x | 58 min |
+| Q3_K_XL | 14.82 | 0.01599 / 0.9606 | **0.01192 / 0.9659** | −25.5 % | 0.534x | 54 min |
+| Q3_K_M | 13.71 | 0.01614 / 0.9603 | **0.01205 / 0.9656** | −25.4 % | 0.534x | 60 min |
+| IQ3_M | 12.97 | 0.01692 / 0.9599 | **0.01458 / 0.9635** | −13.9 % | 0.542x | 56 min |
+| IQ3_XS | 12.41 | 0.01946 / 0.9570 | **0.01694 / 0.9614** | −12.9 % | 0.572x | 58 min |
+| Q3_K_S | 12.26 | 0.03003 / 0.9462 | **0.02514 / 0.9509** | −16.3 % | 0.546x | 57 min |
+| IQ3_XXS | 11.70 | 0.02690 / 0.9488 | **0.02342 / 0.9532** | −12.9 % | 0.601x | 58 min |
+| Q2_K | 11.30 | 0.04667 / 0.9340 | **0.04061 / 0.9386** | −13.0 % | 0.589x | 54 min |
+| IQ2_M | 10.61 | 0.05280 / 0.9275 | **0.04386 / 0.9370** | −16.9 % | 0.586x | 57 min |
+| IQ2_S | 10.01 | 0.07416 / 0.9162 | **0.06401 / 0.9244** | −13.7 % | 0.600x | 63 min |
 
 As on the 20B ladder, the gain grows as the bit width falls: at 8 bits the quantization error is already near the
 scorer's floor, at 4 bits K-FAC removes an eighth of it. The tier wall time is almost flat (rounding is ~38 min at
@@ -683,7 +683,7 @@ attention, the linear-attention / SSM projections of a hybrid, the embeddings an
 | BF16 GGUF | the HF checkpoint, the llama.cpp build of the ladder | `W0` for every quantized tensor | 4 min (v6) |
 | AC imatrix | the BF16 GGUF, the AtomicChat calib corpus for the model | `imatrix.dat` | 1 h 30 min (20B) – 4 h 23 min (v6 27B) |
 | QAD cache | HF checkpoint (teacher), layout, rendered windows, eval families | teacher top-64 per scored position, eval rows (4 per family), cache imatrix (first 256 windows) | 82 min (v6, 768 × 16k) – 3 h 47 min (20B) |
-| factors | HF checkpoint, cache windows | `layer_NN.pt`: `A`, `G`, `n` per MLP tensor (per expert for MoE) | 75 min – 3 h, 59–115 GB |
+| factors | HF checkpoint, cache windows | `layer_NN.pt`: `A`, `G`, `n` per MLP tensor (per expert for MoE) | 75 min – 3 h, ~63–123 GB |
 | quantization (per tier) | BF16 GGUF, combined imatrix, factors, the stock twin | `kfac.gguf` (same layout and size as the twin), report, optional latents | 45–80 min per tier |
 | QAD (per format) | layout, cache, imatrix, seed latents | a trained GGUF of that one layout | 600 steps × 35–39 s = 6–6.5 h (seeded) |
 
