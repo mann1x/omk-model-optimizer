@@ -547,8 +547,8 @@ positions; "rounding error" is the K-FAC objective after rounding relative to RT
 | Q2_K | 11.30 | 0.04667 / 0.9340 | **0.04061 / 0.9386** | −13.0 % | 0.589x | 54 min |
 | IQ2_M | 10.61 | 0.05280 / 0.9275 | **0.04386 / 0.9370** | −16.9 % | 0.586x | 57 min |
 | IQ2_S | 10.01 | 0.07416 / 0.9162 | **0.06401 / 0.9244** | −13.7 % | 0.600x | 63 min |
-| IQ2_XS | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % | 0.601x | 84 min |
-| IQ2_XXS | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % | 0.607x | 74 min |
+| IQ2_XS ¹ | 9.75 | 0.08137 / 0.9127 | **0.05654 / 0.9291** | −30.5 % | 0.601x | 84 min |
+| IQ2_XXS ¹ | 9.22 | 0.11417 / 0.8971 | **0.07673 / 0.9186** | −32.8 % | 0.607x | 74 min |
 
 As on the 20B ladder, the gain grows as the bit width falls: at 8 bits the quantization error is already near the
 scorer's floor, at 4 bits K-FAC removes an eighth of it, at the 3-bit K-quants a quarter (Q3_K_M/L/XL −25 to −27 %). The
@@ -578,10 +578,12 @@ attn_output and wider linear qkv/gate barely move it. The template keeps the big
 (11.30 GB, 0.04061). At IQ3_M and Q2_K the same story holds (Q8_0 attention: IQ3_M 0.01457 → 0.01049, Q2_K
 0.04059 → 0.02697, +~4 GB).
 
-**IQ2_XS and IQ2_XXS were built with the template** (both files of the row, so their llama-quantize column is the
-template build, not plain stock, and ΔKL is the K-FAC gain alone). At the same size the template cuts KL by about a
-fifth: IQ2_XS stock attention 0.08137 → 0.06628 (K-FAC 0.07167 → **0.05654**), IQ2_XXS 0.11417 → 0.09264 (K-FAC
-0.09879 → **0.07673**). That is why IQ2_XS (9.75 GB) now has a lower KL than the larger IQ2_S (10.01 GB, 0.06401).
+**¹ IQ2_XS and IQ2_XXS were built with the template.** Their llama-quantize column is plain llama-quantize (stock
+attention, what `llama-quantize --imatrix` gives by default) and the K-FAC column is the published file (template +
+K-FAC), so ΔKL is the whole recipe: IQ2_XS −30.5 %, IQ2_XXS −32.8 %. Of that, the template alone at the same size is
+about a fifth (llama-quantize with the template: IQ2_XS 0.06628, IQ2_XXS 0.09264; K-FAC with stock attention: 0.07167 /
+0.09879) and K-FAC on top of the template the rest (−14.7 % / −17.2 %). The template adds 0.01 GB (IQ2_XS) and 0.09 GB
+(IQ2_XXS) over the plain build. IQ2_XS (9.75 GB) now has a lower KL than the larger IQ2_S (10.01 GB, 0.06401).
 The tiers built before the template (IQ2_S up to IQ4_XS) are being re-measured with it spliced into their published
 K-FAC files; tiers where it lowers KL at about the same size are re-published and their rows replaced here.
 
