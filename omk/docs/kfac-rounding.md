@@ -521,7 +521,7 @@ every tier against and the cache imatrix that is combined with the AC imatrix (�
 | **K-FAC dense factors**: 64 layers x 512 windows x 2048, 3 layers/pass | GPU | **3.0 h** (0.96 s/window, peak 92.0 GiB) |
 | **total before the first tier** | | **≈ 4.5 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 8.9 h GPU** from scratch |
 
-Per tier (ladder in progress, 22 tiers; rows are added as each tier publishes). KL / top-1 on the same 252,634
+Per tier (the ladder is complete: 23 tiers, every one published on HF and ollama; a row is replaced when its tier is re-published). KL / top-1 on the same 252,634
 positions; "rounding error" is the K-FAC objective after rounding relative to RTN (`KFACR_DONE`).
 
 | tier | size (GB) | llama-quantize + imatrix | **K-FAC** | ΔKL | rounding error vs RTN | tier wall time |
@@ -550,11 +550,40 @@ positions; "rounding error" is the K-FAC objective after rounding relative to RT
 | IQ2_XS | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % | 0.601x | 84 min |
 | IQ2_XXS | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % | 0.607x | 74 min |
 
-**IQ2_XS and IQ2_XXS use an attention template** (owner 2026-11-29): linear-attention qkv/gate IQ3_XXS, ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0, in both files of the row, so their llama-quantize column is the template build, not plain stock, and ΔKL is the K-FAC gain alone. At the same size the template itself cuts KL by about a fifth: stock-attention IQ2_XS 0.08137 → 0.06628 (K-FAC 0.07167 → 0.05654), IQ2_XXS 0.11417 → 0.09264 (K-FAC 0.09879 → 0.07673).
-
 As on the 20B ladder, the gain grows as the bit width falls: at 8 bits the quantization error is already near the
-scorer's floor, at 4 bits K-FAC removes an eighth of it. The tier wall time is almost flat (rounding is ~38 min at
-every K-quant width; the PTQ step shrinks from 6 min at Q4_K_M to under 1 min at Q8_0, publishing grows with the file).
+scorer's floor, at 4 bits K-FAC removes an eighth of it, at the 3-bit K-quants a quarter (Q3_K_M/L/XL −25 to −27 %). The
+tier wall time is almost flat (rounding is ~38 min at every K-quant width; the PTQ step shrinks from 6 min at Q4_K_M to
+under 1 min at Q8_0, publishing grows with the file).
+
+**Below 3.5 bits the gain stops growing, and attention is why.** On the 26B MoE ladder K-FAC took 24-29 % off the 2-bit
+tiers; here IQ3_M through IQ2_S gain only 13-17 %. The difference is what gets rounded: in this dense/hybrid model K-FAC
+rounds only the three FFN projections, and attention (linear-attention qkv/gate, ssm_out, the full-attention q/k/v/o)
+keeps llama-quantize's bytes. At the low tiers llama-quantize puts attention at the tier's own width, and that error is
+left untouched. Swapping only the attention tensors of the published IQ2_M K-FAC file (10.61 GB, KL 0.04386) shows how
+much of its error sits there:
+
+| attention in the IQ2_M K-FAC file | size (GB) | KL |
+|---|---:|---:|
+| as published (tier default) | 10.61 | 0.04386 |
+| all IQ3_XXS | 10.01 | 0.04245 |
+| all IQ3_S | 10.35 | 0.03740 |
+| all Q4_K | 11.31 | 0.03099 |
+| all Q8_0 | 14.93 | 0.02917 |
+| **template**: linear qkv/gate IQ3_XXS, ssm_out + full q/k/v Q4_K, ssm_alpha/beta Q8_0, attn_output default | **10.53** | **0.03505** |
+
+A third of IQ2_M's KL is attention, and most of it comes back from a few small tensors: per group, ssm_out at Q4_K is
+−12 % KL for +0.37 GB, full-attention q/k at Q4_K −11 % for +0.26 GB, ssm_alpha/beta at Q8_0 −5 % for +0.006 GB, while
+attn_output and wider linear qkv/gate barely move it. The template keeps the big linear-attention qkv/gate narrow
+(IQ3_XXS) and lifts the rest: −20 % KL at a smaller file than the published one, ahead of the published Q2_K
+(11.30 GB, 0.04061). At IQ3_M and Q2_K the same story holds (Q8_0 attention: IQ3_M 0.01457 → 0.01049, Q2_K
+0.04059 → 0.02697, +~4 GB).
+
+**IQ2_XS and IQ2_XXS were built with the template** (both files of the row, so their llama-quantize column is the
+template build, not plain stock, and ΔKL is the K-FAC gain alone). At the same size the template cuts KL by about a
+fifth: IQ2_XS stock attention 0.08137 → 0.06628 (K-FAC 0.07167 → **0.05654**), IQ2_XXS 0.11417 → 0.09264 (K-FAC
+0.09879 → **0.07673**). That is why IQ2_XS (9.75 GB) now has a lower KL than the larger IQ2_S (10.01 GB, 0.06401).
+The tiers built before the template (IQ2_S up to IQ4_XS) are being re-measured with it spliced into their published
+K-FAC files; tiers where it lowers KL at about the same size are re-published and their rows replaced here.
 
 **Per family, Q4_K_M.** The split shows where the gain lands: the agentic and code families gain 16-26 % KL, while the two largest
 families (science, multilingual) gain 5-6 % and hold the pooled figure at -12 %. No family gets worse on either metric.
