@@ -350,8 +350,8 @@ about 36 hours on one machine while a QAD trained on the second GPU. Three rules
   work): factors, QAD cache and eval reference set of each model, with their `meta.json` / identity files.
   - [omk-qad-artifacts-gemma4-agentic](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-gemma4-agentic): the 26B agentic factors (§6.1), the 20B base-mlk8-noa factors and
     ladder evals, and the 20B IQ2_XXS seeding artifacts (QAD cache, K-FAC rounding + latents, seed gate; §5).
-  - [omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6): the Omnimerge-v6 QAD cache and dense-MLP factors (§6.3); the
-    attention factors are added when collected.
+  - [omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6): the Omnimerge-v6 QAD cache, dense-MLP factors and
+    attention factors (§6.3).
 
 ## 5. Seeding a QAD: the IQ2_XXS tiers
 

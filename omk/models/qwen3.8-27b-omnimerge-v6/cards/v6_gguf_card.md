@@ -210,7 +210,7 @@ llama.cpp's own encoders, so each file keeps the stock layout, size and metadata
 The intermediate artifacts are public in
 [ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6):
 the QAD cache (teacher top-64 logits, the eval set every KL number here is scored on, the cache imatrix) and the
-dense-MLP K-FAC factors (the attention factors are added when collected). With them any tier can be reproduced,
+K-FAC factors of the dense MLP and of the attention projections. With them any tier can be reproduced,
 audited or re-rounded without repeating the GPU stages below.
 
 ### Preparation time (once per model)
