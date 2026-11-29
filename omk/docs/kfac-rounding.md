@@ -584,6 +584,15 @@ K-FAC), so ΔKL is the whole recipe: IQ2_XS −30.5 %, IQ2_XXS −32.8 %. Of tha
 about a fifth (llama-quantize with the template: IQ2_XS 0.06628, IQ2_XXS 0.09264; K-FAC with stock attention: 0.07167 /
 0.09879) and K-FAC on top of the template the rest (−14.7 % / −17.2 %). The template adds 0.01 GB (IQ2_XS) and 0.09 GB
 (IQ2_XXS) over the plain build. IQ2_XS (9.75 GB) now has a lower KL than the larger IQ2_S (10.01 GB, 0.06401).
+
+Against llama-quantize **with the same attention template** (both files of the row carry it, byte-identical in size),
+ΔKL is the K-FAC gain alone; the main table above has the same tiers against plain llama-quantize (¹):
+
+| tier | size (GB) | llama-quantize + imatrix + attention template | **K-FAC** + attention template | ΔKL |
+|---|---:|---:|---:|---:|
+| IQ2_XS | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % |
+| IQ2_XXS | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
+
 The tiers built before the template (IQ2_S up to IQ4_XS) are being re-measured with it spliced into their published
 K-FAC files; tiers where it lowers KL at about the same size are re-published and their rows replaced here.
 

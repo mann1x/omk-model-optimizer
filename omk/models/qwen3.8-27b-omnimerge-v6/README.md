@@ -144,6 +144,14 @@ template adds 0.01 GB / 0.09 GB. IQ2_XS (9.75 GB) now has a lower KL than the la
 tiers built before the template (IQ2_S up to IQ4_XS) are being re-measured with it spliced into their published files;
 those where it lowers KL at about the same size are re-published and their rows replaced.
 
+Against llama-quantize **with the same attention template** (both files of the row carry it, byte-identical in size),
+ΔKL is the K-FAC gain alone; the main table above has the same tiers against plain llama-quantize (¹):
+
+| tier | size (GB) | llama-quantize + imatrix + attention template | **K-FAC** + attention template | ΔKL |
+|---|---:|---:|---:|---:|
+| IQ2_XS | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % |
+| IQ2_XXS | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
+
 **Per family, Q4_K_M.** The agentic and code families gain 16–26 % KL; the two largest families (science,
 multilingual) gain 5–6 % and hold the pooled figure at −12 %. No family gets worse on either metric.
 
