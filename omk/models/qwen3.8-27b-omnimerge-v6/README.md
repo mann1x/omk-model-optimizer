@@ -111,6 +111,9 @@ to round-to-nearest. The ladder is in progress (22 tiers); rows are added as eac
 | IQ2_M | 10.61 | 0.05280 / 0.9275 | **0.04386 / 0.9370** | −16.9 % | 0.586x | 57 min |
 | IQ2_S | 10.01 | 0.07416 / 0.9162 | **0.06401 / 0.9244** | −13.7 % | 0.600x | 63 min |
 | IQ2_XS | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % | 0.601x | 84 min |
+| IQ2_XXS | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % | 0.607x | 74 min |
+
+**IQ2_XS and IQ2_XXS use an attention template** (owner 2026-11-29): linear-attention qkv/gate IQ3_XXS, ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0, in both files of the row, so their llama-quantize column is the template build, not plain stock, and ΔKL is the K-FAC gain alone. At the same size the template itself cuts KL by about a fifth: stock-attention IQ2_XS 0.08137 → 0.06628 (K-FAC 0.07167 → 0.05654), IQ2_XXS 0.11417 → 0.09264 (K-FAC 0.09879 → 0.07673).
 
 The gain grows as the bit width falls: at Q8_0 the quantization error is already near the scorer's floor, at Q4_K_M
 K-FAC removes an eighth of it.
