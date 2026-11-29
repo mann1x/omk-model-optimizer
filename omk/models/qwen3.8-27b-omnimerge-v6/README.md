@@ -111,8 +111,10 @@ ollama; a row is replaced when its tier is re-published.
 | Q2_K ¹ | 11.21 | 0.04667 / 0.9340 | **0.03290 / 0.9445** | −29.5 % | 0.589x | 54 min |
 | IQ2_M ¹ | 10.53 | 0.05280 / 0.9275 | **0.03505 / 0.9442** | −33.6 % | 0.586x | 57 min |
 | IQ2_S ¹ | 10.02 | 0.07416 / 0.9162 | **0.04974 / 0.9333** | −32.9 % | 0.600x | 63 min |
-| IQ2_XS ¹ | 9.75 | 0.08137 / 0.9127 | **0.05654 / 0.9291** | −30.5 % | 0.601x | 84 min |
+| IQ2_XS ¹ ² | 9.75 | 0.08137 / 0.9127 | **0.05049 / 0.9331** | −37.9 % | 0.601x | 84 min |
 | IQ2_XXS ¹ | 9.22 | 0.11417 / 0.8971 | **0.07673 / 0.9186** | −32.8 % | 0.607x | 74 min |
+
+² The attention projections are K-FAC rounded too (attention factors collected on the same cache, windows, seed and cut as the MLP set; every attention tensor keeps the published file's type, so the size is unchanged). Re-published 2026-11-29/30 wherever it lowered KL by more than 0.2 %.
 
 The gain grows as the bit width falls: at Q8_0 the quantization error is already near the scorer's floor, at Q4_K_M
 K-FAC removes an eighth of it, at the 3-bit K-quants a quarter (Q3_K_M/L/XL −25 to −27 %).
@@ -163,7 +165,7 @@ Against llama-quantize **with the same attention template** (both files of the r
 | Q2_K (full) | 11.21 | 0.03979 / 0.9390 | **0.03290 / 0.9445** | −17.3 % |
 | IQ2_M (full) | 10.53 | 0.04412 / 0.9343 | **0.03505 / 0.9442** | −20.6 % |
 | IQ2_S (full) | 10.02 | 0.05967 / 0.9246 | **0.04974 / 0.9333** | −16.6 % |
-| IQ2_XS (full) | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % |
+| IQ2_XS (full) | 9.75 | 0.06628 / 0.9206 | **0.05049 / 0.9331** | −23.8 % |
 | IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
 
 **Per family, Q4_K_M.** The agentic and code families gain 16–26 % KL; the two largest families (science,
