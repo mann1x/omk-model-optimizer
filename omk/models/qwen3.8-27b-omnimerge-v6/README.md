@@ -136,22 +136,25 @@ full-attention q/k at Q4_K −11 % for +0.26 GB, ssm_alpha/beta at Q8_0 −5 % f
 linear qkv/gate barely move it. The template keeps the large linear qkv/gate narrow and lifts the rest: −20 % KL at a
 smaller file than the published IQ2_M, ahead of the published Q2_K (11.30 GB, 0.04061).
 
-**¹ IQ2_XS and IQ2_XXS were built with the template.** Their llama-quantize column is plain llama-quantize (stock
-attention, the default `llama-quantize --imatrix` build) and the K-FAC column is the published file (template + K-FAC),
-so ΔKL is the whole recipe: IQ2_XS −30.5 %, IQ2_XXS −32.8 %. The template alone at the same size is about a fifth of
-that (llama-quantize with the template: 0.06628 / 0.09264), K-FAC on top of it the rest (−14.7 % / −17.2 %); the
-template adds 0.01 GB / 0.09 GB. IQ2_XS (9.75 GB) now has a lower KL than the larger IQ2_S (10.01 GB, 0.06401). The
-tiers built before the template (IQ2_S up to IQ4_XS) are being re-measured with it spliced into their published files;
-those where it lowers KL at about the same size are re-published and their rows replaced.
+**¹ Attention template.** The rows marked ¹ carry the attention template: linear-attention qkv/gate IQ3_XXS,
+ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0, attn_output at the tier default. **full** sets every one of
+those tensors to the template type; **lift** only raises the ones below it (nothing goes narrower) and is used from
+IQ3_XS up, where llama-quantize already gives linear qkv/gate Q4_K or wider and the full template's IQ3_XXS would narrow
+them. IQ2_XS and IQ2_XXS were built with the template; the others were re-published with it spliced into their K-FAC
+files (K-FAC rounds only the MLP and keeps the twin's attention bytes, so that is the file a rebuild gives). In the main
+table their llama-quantize column is **plain** llama-quantize (stock attention, the default `llama-quantize --imatrix`
+build) and the K-FAC column is the published file, so ΔKL is the whole recipe; the size is the published file's. The
+second table compares the same files against llama-quantize **with the same attention**, so ΔKL there is the K-FAC gain
+alone. Tiers from IQ4_NL up are unchanged: there the template gains 0.5-1.4 % at most.
 
 Against llama-quantize **with the same attention template** (both files of the row carry it, byte-identical in size),
 ΔKL is the K-FAC gain alone; the main table above has the same tiers against plain llama-quantize (¹):
 
-| tier | size (GB) | llama-quantize + imatrix + attention template | **K-FAC** + attention template | ΔKL |
+| tier (template) | size (GB) | llama-quantize + imatrix + attention template | **K-FAC** + attention template | ΔKL |
 |---|---:|---:|---:|---:|
 | IQ2_S (full) | 10.02 | 0.05967 / 0.9246 | **0.04974 / 0.9333** | −16.6 % |
-| IQ2_XS | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % |
-| IQ2_XXS | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
+| IQ2_XS (full) | 9.75 | 0.06628 / 0.9206 | **0.05654 / 0.9291** | −14.7 % |
+| IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
 
 **Per family, Q4_K_M.** The agentic and code families gain 16–26 % KL; the two largest families (science,
 multilingual) gain 5–6 % and hold the pooled figure at −12 %. No family gets worse on either metric.
