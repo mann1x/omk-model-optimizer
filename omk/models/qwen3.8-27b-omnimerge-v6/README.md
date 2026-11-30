@@ -15,7 +15,7 @@ rebuilt with [K-FAC rounding](../../docs/kfac-rounding.md) — the first model o
 
 | | |
 |---|---|
-| quantization | [K-FAC rounding](../../docs/kfac-rounding.md) of the dense MLP (`gate`/`up`/`down`, 64 layers) of every tier; combined AtomicChat + QAD-cache imatrix |
+| quantization | [K-FAC rounding](../../docs/kfac-rounding.md) of the dense MLP (`gate`/`up`/`down`) **and every attention projection** (16 full-attention layers: q/k/v/o; 48 linear-attention layers: qkv/gate/beta/alpha/ssm_out) of every tier, 64 layers; IQ2_XXS by a seeded QAD that trains all of them (in progress, §5); combined AtomicChat + QAD-cache imatrix |
 | hosts | bs2, one RTX PRO 6000 Blackwell 96 GB per job (GPU0; GPU1 for a third ladder lane) |
 | scripts | [`quant/`](quant/) (copies of the run scripts) |
 
@@ -55,10 +55,13 @@ AtomicChat imatrix: `AtomicChat/calib-corpora` `builds/qwen3.8-27b/calib_train.t
 2. Imatrix: `llama-imatrix --in-file imatrix.dat --in-file cache/imatrix.gguf` (= `omk_qad.train --imatrix-combine`,
    [§4.0.1](../../docs/kfac-rounding.md)).
 3. Gate: the BF16 GGUF scored against the HF teacher on the eval rows (KL must be ~0).
-4. Factors: 512 windows × 2048 tokens, seed 1, `--dense --down-g diag --drop-grow <probe p99>`.
+4. Factors: 512 windows × 2048 tokens, seed 1, `--dense --down-g diag --drop-grow <probe p99>`; then the attention set
+   on the same positions: `--groups attn --match-factors <MLP set>`.
 5. Each tier: `llama-quantize --imatrix <combined>` twin with the published v6 overrides (MTP head `blk.64` at Q4_K for
    IQ2_*, IQ3_XXS, IQ3_XS), then `kfac_round --stems dense --qtype auto --ref twin`, both scored (KL / top-1 vs the bf16
-   teacher, top-256). Attention, linear attention, embeddings and the MTP head keep the twin's bytes.
+   teacher, top-256); then `kfac_round --stems attn --qtype auto --ref <that file>` re-rounds every attention tensor
+   at its published type (², [`quant/v6_attn_kfac.sh`](quant/v6_attn_kfac.sh)). Embeddings, the output head and the MTP
+   head keep the twin's bytes.
 
 ### Preparation time (once per model)
 
@@ -77,7 +80,8 @@ Clean run on bs2 (one RTX PRO 6000 96 GB, 16 CPU threads); failed attempts and i
 | base-GGUF gate (BF16 GGUF vs the HF teacher, 44 eval rows) | GPU | 7.2 min |
 | grow probe (64 windows x 2048) | GPU | 1.6 min |
 | **K-FAC dense factors**: 64 layers x 512 windows x 2048, 3 layers/pass | GPU | **3.0 h** (0.96 s/window, peak 92.0 GiB) |
-| **total before the first tier** | | **≈ 4.5 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 8.9 h GPU** from scratch |
+| **K-FAC attention factors** (`--groups attn --match-factors`): same windows, 7 layers/pass | GPU | **80 min** (0.93 s/window, peak 90.2 GiB) |
+| **total before the first tier** | | **≈ 5.8 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 10.2 h GPU** from scratch |
 
 ## 4. Results
 
@@ -112,17 +116,56 @@ ollama; a row is replaced when its tier is re-published.
 | IQ2_M ¹ ² | 10.53 | 0.05280 / 0.9275 | **0.03301 / 0.9459** | −37.5 % | 0.586x | 57 min |
 | IQ2_S ¹ ² | 10.02 | 0.07416 / 0.9162 | **0.04727 / 0.9354** | −36.3 % | 0.600x | 63 min |
 | IQ2_XS ¹ ² | 9.75 | 0.08137 / 0.9127 | **0.05049 / 0.9331** | −37.9 % | 0.601x | 84 min |
-| IQ2_XXS ¹ | 9.22 | 0.11417 / 0.8971 | **0.07673 / 0.9186** | −32.8 % | 0.607x | 74 min |
+| IQ2_XXS ¹ ² | 9.22 | 0.11417 / 0.8971 | **0.06870 / 0.9232** | −39.8 % | 0.607x | 74 min |
 
-² The attention projections are K-FAC rounded too (attention factors collected on the same cache, windows, seed and cut as the MLP set; every attention tensor keeps the published file's type, so the size is unchanged). Re-published 2026-11-29/30 wherever it lowered KL by more than 0.2 %.
+² The attention projections are K-FAC rounded too: attention factors collected on the same cache, windows, seed and
+cut as the MLP set (`omk_qad.kfac --groups attn --match-factors`), then `kfac_round --stems attn` on top of the
+published MLP K-FAC file, every attention tensor at the type it has there (byte-identical size; every RTN code checked
+against the published bytes). Re-published 2026-11-29/30 wherever it lowered KL by more than 0.2 % (all 23 tiers).
+On top of the MLP rounding alone:
 
-The gain grows as the bit width falls: at Q8_0 the quantization error is already near the scorer's floor, at Q4_K_M
-K-FAC removes an eighth of it, at the 3-bit K-quants a quarter (Q3_K_M/L/XL −25 to −27 %).
+| tier | size (GB) | MLP K-FAC (attention: llama-quantize bytes) | **+ attention K-FAC** | ΔKL | attention rounding error vs RTN | attention rounding time |
+|---|---:|---:|---:|---:|---:|---:|
+| Q8_0 | 29.05 | 0.00043 / 0.9917 | **0.00041 / 0.9919** | −4.6 % | 0.239x | 9.4 min |
+| Q6_K_L | 23.05 | 0.00070 / 0.9902 | **0.00060 / 0.9907** | −13.4 % | 0.400x | 8.2 min |
+| Q6_K | 22.43 | 0.00077 / 0.9899 | **0.00067 / 0.9903** | −12.3 % | 0.400x | 8.3 min |
+| Q5_K_L | 20.42 | 0.00123 / 0.9877 | **0.00107 / 0.9890** | −12.9 % | 0.550x | 8.1 min |
+| Q5_K_M | 19.64 | 0.00130 / 0.9876 | **0.00115 / 0.9883** | −12.0 % | 0.550x | 8.0 min |
+| Q5_K_S | 18.97 | 0.00142 / 0.9873 | **0.00125 / 0.9879** | −11.8 % | 0.567x | 8.0 min |
+| Q4_K_L | 17.95 | 0.00354 / 0.9811 | **0.00304 / 0.9827** | −14.3 % | 0.573x | 8.0 min |
+| Q4_K_M | 17.01 | 0.00362 / 0.9808 | **0.00311 / 0.9824** | −14.1 % | 0.573x | 7.8 min |
+| IQ4_NL | 16.23 | 0.00423 / 0.9791 | **0.00367 / 0.9806** | −13.1 % | 0.526x | 7.8 min |
+| Q4_K_S | 15.84 | 0.00425 / 0.9791 | **0.00367 / 0.9809** | −13.4 % | 0.581x | 7.7 min |
+| IQ4_XS | 15.64 | 0.00408 / 0.9795 | **0.00366 / 0.9807** | −10.5 % | 0.559x | 8.1 min |
+| Q3_K_L | 15.31 | 0.00739 / 0.9726 | **0.00714 / 0.9731** | −3.4 % | 0.606x | 8.2 min |
+| Q3_K_XL | 15.18 | 0.00874 / 0.9703 | **0.00821 / 0.9715** | −6.1 % | 0.580x | 7.7 min |
+| Q3_K_M | 14.07 | 0.00886 / 0.9701 | **0.00834 / 0.9714** | −5.8 % | 0.580x | 9.4 min |
+| IQ3_M | 13.33 | 0.01240 / 0.9664 | **0.01154 / 0.9677** | −7.0 % | 0.579x | 7.8 min |
+| IQ3_XS | 12.82 | 0.01437 / 0.9642 | **0.01358 / 0.9659** | −5.5 % | 0.515x | 8.2 min |
+| Q3_K_S | 12.44 | 0.01605 / 0.9604 | **0.01409 / 0.9632** | −12.2 % | 0.516x | 7.7 min |
+| IQ3_XXS | 11.52 | 0.02033 / 0.9563 | **0.01827 / 0.9584** | −10.2 % | 0.518x | 8.9 min |
+| Q2_K | 11.21 | 0.03290 / 0.9445 | **0.03107 / 0.9468** | −5.6 % | 0.516x | 7.9 min |
+| IQ2_M | 10.53 | 0.03505 / 0.9442 | **0.03301 / 0.9459** | −5.8 % | 0.518x | 7.9 min |
+| IQ2_S | 10.02 | 0.04974 / 0.9333 | **0.04727 / 0.9354** | −5.0 % | 0.518x | 7.9 min |
+| IQ2_XS | 9.75 | 0.05654 / 0.9291 | **0.05049 / 0.9331** | −10.7 % | 0.485x | 8.8 min |
+| IQ2_XXS | 9.22 | 0.07673 / 0.9186 | **0.06870 / 0.9232** | −10.5 % | 0.479x | 7.6 min |
 
-**Below 3.5 bits the gain stops growing, and attention is why.** IQ3_M through IQ2_S gain only 13–17 % (the 26B MoE
-ladder: 24–29 % at 2 bits). K-FAC rounds only the three MLP projections of this dense/hybrid model; attention
-(linear-attention qkv/gate, ssm_out, full-attention q/k/v/o) keeps llama-quantize's bytes, at the tier's own width.
-Swapping only the attention tensors of the published IQ2_M K-FAC file shows how much error sits there:
+The attention rounding takes 7.6–9.4 min per tier, removes 39–76 % of the attention tensors' own predicted error, and
+lowers the measured KL by 3.4–14.3 %; the 4–6-bit tiers gain the most (−12 to −14 %), Q8_0 the least (−4.6 %).
+
+
+Against plain llama-quantize the whole recipe (MLP + attention K-FAC, plus the attention template below 4 bits) removes
+6.7 % of the KL at Q8_0, 17–21 % at the 5–6-bit tiers, 23–27 % at the 4-bit tiers, 48–53 % at the 3-bit K-quants
+(where the template does half the work, see the second table) and 30–38 % at IQ3 and the 2-bit tiers. The tier wall
+time is almost flat (MLP rounding ~38 min at every K-quant width, attention rounding 7.6–9.4 min; the PTQ step shrinks from
+6 min at Q4_K_M to under 1 min at Q8_0, publishing grows with the file); the "tier wall time" column is the MLP pass.
+
+**How attention entered the recipe.** With the MLP rounded alone, the gain stopped growing below 3.5 bits: on the 26B
+MoE ladder K-FAC took 24-29 % off the 2-bit tiers, here IQ3_M through IQ2_S gained only 13-17 %. The difference was what
+got rounded: K-FAC rounded only the three FFN projections, and attention (linear-attention qkv/gate, ssm_out, the
+full-attention q/k/v/o) kept llama-quantize's bytes at the tier's own width. That led to two steps: the attention
+template (¹, a type choice) and then the attention rounding (², the same K-FAC on attention factors). Swapping only the attention tensors of the published IQ2_M K-FAC file (10.61 GB, KL 0.04386) shows how
+much of its error sits there:
 
 | attention in the IQ2_M K-FAC file | size (GB) | KL |
 |---|---:|---:|
@@ -133,17 +176,20 @@ Swapping only the attention tensors of the published IQ2_M K-FAC file shows how 
 | all Q8_0 | 14.93 | 0.02917 |
 | **template**: linear qkv/gate IQ3_XXS, ssm_out + full q/k/v Q4_K, ssm_alpha/beta Q8_0, attn_output default | **10.53** | **0.03505** |
 
-A third of IQ2_M's KL is attention, and a few small tensors carry most of it: ssm_out at Q4_K −12 % KL for +0.37 GB,
-full-attention q/k at Q4_K −11 % for +0.26 GB, ssm_alpha/beta at Q8_0 −5 % for +0.006 GB; attn_output and a wider
-linear qkv/gate barely move it. The template keeps the large linear qkv/gate narrow and lifts the rest: −20 % KL at a
-smaller file than the published IQ2_M, ahead of the published Q2_K (11.30 GB, 0.04061).
+A third of IQ2_M's KL is attention, and most of it comes back from a few small tensors: per group, ssm_out at Q4_K is
+−12 % KL for +0.37 GB, full-attention q/k at Q4_K −11 % for +0.26 GB, ssm_alpha/beta at Q8_0 −5 % for +0.006 GB, while
+attn_output and wider linear qkv/gate barely move it. The template keeps the big linear-attention qkv/gate narrow
+(IQ3_XXS) and lifts the rest: −20 % KL at a smaller file than the published one, ahead of the published Q2_K
+(11.30 GB, 0.04061). At IQ3_M and Q2_K the same story holds (Q8_0 attention: IQ3_M 0.01457 → 0.01049, Q2_K
+0.04059 → 0.02697, +~4 GB).
 
 **¹ Attention template.** The rows marked ¹ carry the attention template: linear-attention qkv/gate IQ3_XXS,
 ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0, attn_output at the tier default. **full** sets every one of
 those tensors to the template type; **lift** only raises the ones below it (nothing goes narrower) and is used from
 IQ3_XS up, where llama-quantize already gives linear qkv/gate Q4_K or wider and the full template's IQ3_XXS would narrow
 them. IQ2_XS and IQ2_XXS were built with the template; the others were re-published with it spliced into their K-FAC
-files (K-FAC rounds only the MLP and keeps the twin's attention bytes, so that is the file a rebuild gives). In the main
+files (at that step K-FAC rounded only the MLP and kept the twin's attention bytes, so that is the file a rebuild
+gave; the attention rounding ² came after, on top of these files). In the main
 table their llama-quantize column is **plain** llama-quantize (stock attention, the default `llama-quantize --imatrix`
 build) and the K-FAC column is the published file, so ΔKL is the whole recipe; the size is the published file's. The
 second table compares the same files against llama-quantize **with the same attention**, so ΔKL there is the K-FAC gain
@@ -166,34 +212,50 @@ Against llama-quantize **with the same attention template** (both files of the r
 | IQ2_M (full) | 10.53 | 0.04412 / 0.9343 | **0.03301 / 0.9459** | −25.2 % |
 | IQ2_S (full) | 10.02 | 0.05967 / 0.9246 | **0.04727 / 0.9354** | −20.8 % |
 | IQ2_XS (full) | 9.75 | 0.06628 / 0.9206 | **0.05049 / 0.9331** | −23.8 % |
-| IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
+| IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.06870 / 0.9232** | −25.8 % |
 
-**Per family, Q4_K_M.** The agentic and code families gain 16–26 % KL; the two largest families (science,
-multilingual) gain 5–6 % and hold the pooled figure at −12 %. No family gets worse on either metric.
+Every template tier is published (2026-11-29): IQ2_S, IQ2_M, Q2_K, Q3_K_S, IQ3_XXS full; IQ3_XS, IQ3_M, Q3_K_M, IQ4_XS,
+Q3_K_L, Q3_K_XL lift (IQ2_XS and IQ2_XXS were built with it). IQ4_NL and Q4_K_S keep their K-FAC files: the lift moved
+their KL by under 2 % (IQ4_NL 0.00423 → 0.00417, Q4_K_S 0.00425 → 0.00423), so they were not re-published.
 
-| family | positions | KL llama-quantize | **KL K-FAC** | ΔKL | top-1 llama-quantize | **top-1 K-FAC** | Δtop-1 (pt) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| swe | 2,627 | 0.005310 | **0.003933** | −25.9 % | 97.72 | **97.79** | +0.08 |
-| hermes | 12,658 | 0.003031 | **0.002252** | −25.7 % | 98.32 | **98.50** | +0.18 |
-| agentic | 12,164 | 0.004312 | **0.003392** | −21.3 % | 97.71 | **98.12** | +0.41 |
-| kimi31b | 6,369 | 0.005016 | **0.004043** | −19.4 % | 96.80 | **97.33** | +0.53 |
-| cp | 42,023 | 0.003072 | **0.002500** | −18.6 % | 98.20 | **98.45** | +0.25 |
-| opencode | 2,850 | 0.005124 | **0.004292** | −16.2 % | 97.51 | **97.82** | +0.32 |
-| ifchat_v1 | 11,374 | 0.007101 | **0.006086** | −14.3 % | 96.60 | **96.78** | +0.18 |
-| math | 16,691 | 0.002843 | **0.002473** | −13.0 % | 98.51 | **98.66** | +0.16 |
-| ifchat_v2 | 47,174 | 0.004916 | **0.004332** | −11.9 % | 97.66 | **97.88** | +0.22 |
-| science | 49,719 | 0.003814 | **0.003591** | −5.9 % | 98.04 | **98.08** | +0.04 |
-| multilingual | 48,985 | 0.004280 | **0.004048** | −5.4 % | 97.94 | **98.05** | +0.11 |
-| **all** | **252,634** | **0.004116** | **0.003621** | **−12.0 %** | **97.90** | **98.08** | **+0.18** |
+**Per family, Q4_K_M** (the published file: MLP + attention K-FAC ²; the middle column is the MLP rounding alone).
+The agentic and code families gain 29-45 % KL, while the two largest families (science, multilingual) gain 15-18 %
+and hold the pooled figure at -24 %. No family gets worse on either metric.
 
-Source: `runs/v6_kfac/ladder/<tier>/{ptq,kfac}.eval.json` (the twin scorer's pooled and `families` blocks).
+| family | positions | KL llama-quantize | KL MLP K-FAC | **KL MLP + attention K-FAC** | ΔKL | top-1 llama-quantize | **top-1 K-FAC** | Δtop-1 (pt) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| swe | 2,627 | 0.005310 | 0.003933 | **0.002900** | −45.4 % | 97.72 | **97.72** | +0.00 |
+| hermes | 12,658 | 0.003031 | 0.002252 | **0.001697** | −44.0 % | 98.32 | **98.72** | +0.40 |
+| agentic | 12,164 | 0.004312 | 0.003392 | **0.002714** | −37.1 % | 97.71 | **98.27** | +0.57 |
+| kimi31b | 6,369 | 0.005016 | 0.004043 | **0.003208** | −36.0 % | 96.80 | **97.85** | +1.05 |
+| cp | 42,023 | 0.003072 | 0.002500 | **0.002091** | −31.9 % | 98.20 | **98.57** | +0.36 |
+| ifchat_v1 | 11,374 | 0.007101 | 0.006086 | **0.005009** | −29.5 % | 96.60 | **96.91** | +0.31 |
+| opencode | 2,850 | 0.005124 | 0.004292 | **0.003633** | −29.1 % | 97.51 | **97.75** | +0.25 |
+| math | 16,691 | 0.002843 | 0.002473 | **0.002123** | −25.3 % | 98.51 | **98.83** | +0.32 |
+| ifchat_v2 | 47,174 | 0.004916 | 0.004332 | **0.003793** | −22.8 % | 97.66 | **98.06** | +0.40 |
+| science | 49,719 | 0.003814 | 0.003591 | **0.003132** | −17.9 % | 98.04 | **98.29** | +0.24 |
+| multilingual | 48,985 | 0.004280 | 0.004048 | **0.003632** | −15.1 % | 97.94 | **98.17** | +0.24 |
+| **all** | **252,634** | **0.004116** | **0.003621** | **0.003110** | **−24.4 %** | **97.90** | **98.24** | **+0.34** |
+
+Source: `runs/v6_kfac/ladder/<tier>/{ptq,kfac,attnk/kfac}.eval.json` (the twin scorer's pooled and `families` blocks).
+
+## 5. IQ2_XXS: the seeded QAD (in progress)
+
+The published IQ2_XXS is the MLP + attention K-FAC file with the attention template (0.06870 / 0.9232, re-published
+2026-11-30; before: MLP only, 0.07673 / 0.9186). It is the reference a QAD student must beat
+([kfac-rounding §5.1](../../docs/kfac-rounding.md#51-a-dense--hybrid-model-the-v6-iq2_xxs-qad)):
+- layout = the published file's types, tensor for tensor (`omk_qad.layout --ref`), qwen35 merged pairs kept split so
+  every quantized tensor is trained: dense MLP 17.11 B, linear attention 5.54 B, full attention 1.68 B, beta/alpha
+  0.02 B, MTP head, lm_head (the embedding alone is export-only);
+- seed = the K-FAC rounding of the MLP and of every attention tensor ([`quant/v6_qad_seed.sh`](quant/v6_qad_seed.sh)),
+  0.06892 / 0.9233;
+- trained on the v6 QAD cache with the bm-892 recipe ([`quant/v6_qad_iq2xxs.sh`](quant/v6_qad_iq2xxs.sh)); the QAD
+  reads the cache and the seed, never the factors.
 
 ## Known gaps
 
-- Only the MLP is re-rounded; the gated-deltanet and attention projections keep the `llama-quantize` rounding
-  (at IQ2_XS / IQ2_XXS with the attention template's types, see ¹).
-- All 23 published tiers are K-FAC rounded, the `_L` (embed/output Q8_0), Q3_K_XL/L/S and Q2_K tiers included;
-  the non-MLP tensors of every tier keep the stock rounding with the combined imatrix.
+- Embeddings, the output head and the MTP head keep the `llama-quantize` rounding (no factors).
+- IQ2_XXS still needs the anti-repetition sampling (set in its ollama tags) until the QAD student (§5) replaces it.
 
 ## Cards
 

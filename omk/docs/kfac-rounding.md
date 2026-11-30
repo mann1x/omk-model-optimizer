@@ -3,12 +3,14 @@
 **In one paragraph.** `llama-quantize` rounds each weight row so that `Σ imatrix[col] · Δ²` is small: a diagonal,
 input-side-only picture of how much a rounding error hurts. K-FAC rounding keeps the *whole* per-layer curvature of
 the model's loss around its full-precision weights, `H ≈ G ⊗ A`, and re-rounds the MLP tensors of a finished
-`llama-quantize` GGUF against it, with the real llama.cpp encoders, so the output is a GGUF of **exactly the same
-layout, types, size and metadata** as the stock tier — only the payload bytes of the MLP tensors differ — and it runs
-on stock llama.cpp and ollama. Measured on the two published Gemma-4 agentic models with a held-out top-256 KL twin
+`llama-quantize` GGUF against it — on a dense/hybrid model (Omnimerge-v6) **the attention projections too**, full and
+linear attention, with factors of their own — with the real llama.cpp encoders, so the output is a GGUF of **exactly
+the same layout, types, size and metadata** as the stock tier — only the payload bytes of the re-rounded tensors
+differ — and it runs on stock llama.cpp and ollama. Measured on the two published Gemma-4 agentic models with a held-out top-256 KL twin
 test (same bytes, same rows, same kernels), it removes 6 % (Q8_0) to 41 % (Q3_K_M) of the quantization KL at identical
 file size, 17 % at Q4_K_M and 24 % at IQ4_XS. The same machinery produces the **seed of a QAD run**: the 2-bit
-IQ2_XXS tiers start from the K-FAC rounding instead of round-to-nearest and train from there.
+IQ2_XXS tiers start from the K-FAC rounding instead of round-to-nearest and train from there; on v6 the seed covers
+every rounded tensor (MLP + attention) and the QAD trains every quantized tensor, attention included ([§5.1](#51-a-dense--hybrid-model-the-v6-iq2_xxs-qad)).
 
 New to the pipeline? [§9](#9-the-quantization-workflow-end-to-end) explains every stage (imatrix, QAD cache, factors,
 rounding, QAD): what it needs, what it produces, why, its limits, and what a new model needs.
@@ -109,29 +111,51 @@ Three things make this different from "GPTQ for GGUF":
 ## 3. How the pieces fit
 
 ```
-BF16/F16 base GGUF ──┬─► llama-quantize --imatrix (+ attention rule) ──► ptq.gguf  (the stock tier: floor + template)
-                     │                                                        │
-HF model + windows ──┴─► omk_qad.kfac  ──► factors/layer_NN.pt (A_e, G_e, n_e) │
-                                                      │                       ▼
-                                 omk_qad.kfac_round --stems all --qtype auto --ref ptq.gguf ──► kfac.gguf (same byte count)
-                                                      │                       │
-                                                      └─ --save-latents ──► QAD seed (IQ2_XXS)
-                                                                              ▼
-                              step0_gguf_student_eval on ptq.gguf and kfac.gguf ──► twin score (klk, top1) ──► publish the winner
+                         corpus windows (rendered, role masks)
+                                       │
+HF model (teacher) ───────────────────►├─► omk_qad.cache ──► QAD CACHE: teacher top-64 per scored position
+                                       │                     · eval rows (the twin-score reference) · cache imatrix
+                                       │                                   │
+                  same cache windows ──┴─► omk_qad.kfac --groups mlp ──► factors/        (A, G, n per MLP tensor)
+                                         └ omk_qad.kfac --groups attn ─► factors_attn/   (A, G per attention tensor;
+                                                                          --match-factors: identical positions)
+AC imatrix + cache imatrix ──► combined imatrix ──────────────────────────────────┐
+                                                                                  ▼
+BF16 base GGUF ──► llama-quantize --imatrix (+ attention template) ──► ptq.gguf  (the stock twin: floor + byte template)
+                                                                                  │
+   factors (+ factors_attn) ──► omk_qad.kfac_round --stems dense|all [then --stems attn] --ref ptq.gguf ──► kfac.gguf
+                                         │                                    (same byte count)       │
+                                         └─ --save-latents (every stem) ──► SEED latents               ▼
+                                                                                    twin score (klk, top1) ──► publish
+QAD (IQ2_XXS): layout (= the published file's types, split names) + QAD CACHE (targets, eval rows)
+               + combined imatrix + SEED latents ──► omk_qad.train ──► export ──► twin score ──► publish
 ```
+
+**What each artifact feeds.** The two expensive per-model collections are consumed differently:
+
+| artifact | made from | read by | not read by |
+|---|---|---|---|
+| **QAD cache** (teacher top-64, eval rows, cache imatrix) | the HF teacher over the rendered windows, once | the factor collection (its windows), the combined imatrix, the twin scorer (eval rows) and **the QAD at every step** (distillation targets + in-training eval) | — |
+| **factors** (`A`, `G`, `n`; MLP and, with `--groups attn`, attention) | forward + backward over 512 cache windows, labels sampled from the model | `kfac_round` only: every K-FAC tier and the QAD **seed** | the QAD trainer: it never loads a factor; the curvature reaches it only through the seed it starts from |
+| combined imatrix | AC + cache imatrix | `llama-quantize` (twin), `kfac_round` (encoders), the QAD (encoders) and its export — one file for all four | — |
+
+So a full QAD uses the cache directly and the factors indirectly: it trains on the cache, and starts from the K-FAC
+rounding the factors produced.
 
 | module / script | role |
 |---|---|
-| [`omk_qad/kfac.py`](../../omk_qad/kfac.py) | collects `A_e`, `G_e`, `n_e` per layer and expert (+ dense MLP) on cached windows; `--check` first proves the instrumented model reproduces the logits |
+| [`omk_qad/kfac.py`](../../omk_qad/kfac.py) | collects `A_e`, `G_e`, `n_e` per layer and expert (+ dense MLP) on cached windows; `--groups mlp\|attn\|mlp,attn` (attention: full-attention q/k/v/o and linear-attention qkv/z/b/a/out, collectable separately, `--match-factors` proves the same positions as an existing set); `--check` first proves the instrumented model reproduces the logits |
 | [`omk_qad/kfac_validate.py`](../../omk_qad/kfac_validate.py) | predicts the KL of any GGUF arm from its Δ alone (`Σ_e n_e/N · ½ tr(Δ_e A_e Δ_eᵀ G_e)` + dense), with the diagonal-Fisher and plain `Σ Δ²` baselines; the ranking gate |
 | [`omk_qad/kfac_probe.py`](../../omk_qad/kfac_probe.py) | measures one layer's true KL against the quadratics on live windows (Δ-scale scan, per-position diagnostics); how the collection recipe was fixed |
-| [`omk_qad/kfac_round.py`](../../omk_qad/kfac_round.py) | the rounder: `rtn` (= llama-quantize, the floor), `gptq` (block-wise error feedback on `A_e`), `--ste K` (refinement on `G Δ A`); writes `--out` as a byte copy of `--ref` with the MLP payloads replaced |
+| [`omk_qad/kfac_round.py`](../../omk_qad/kfac_round.py) | the rounder: `rtn` (= llama-quantize, the floor), `gptq` (block-wise error feedback on `A_e`), `--ste K` (refinement on `G Δ A`); writes `--out` as a byte copy of `--ref` with the rounded payloads replaced. `--stems gate_up\|routed\|down_dense\|dense\|attn\|all`; `attn` covers the fused and the split names (`attn_qkv`/`attn_gate`, `ssm_beta`/`ssm_alpha`) the published v6 files use. `--save-latents` writes the seed of every rounded stem (`layer_NN.pt` routed gate_up, `layer_NN.<stem>.pt` the rest) |
+| [`omk_qad/train.py`](../../omk_qad/train.py) `--init-latents` | installs a seed: routed gate_up by layer, every other stem through the layout's rows / column permutation; refuses a partial seed (a layer or a row left at `W0`). `build_student` refuses any quantized target it cannot train (`QAD_REFUSED`) and logs the trained parameters per class (`QAD_TRAINED`) |
 | `step0_gguf_student_eval.py` (`runs/g4_agentic_iq2_r16k/`, bs2) | the twin score: top-256 KL and top-1 of a GGUF against the reference set, llama.cpp kernels on both sides (`llama_topk`) |
 | [`quant/build_eval_from_gguf.py`](../models/gemma-4-20b-v9-agentic/quant/build_eval_from_gguf.py) | an eval reference set for a model without a QAD cache: its own F16 GGUF's top-K on the shared rows |
 | [`quant/kfac_ladder_twins.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_ladder_twins.sh) | **one tier end to end**: PTQ → rounding → twin score, sentinels `LT_PTQ / LT_KFAC / LT_TWIN / LT_DONE` |
 | [`quant/kfac_ladder_lane.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_ladder_lane.sh), [`kfac_lanes_after_cache.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_lanes_after_cache.sh) | a lane = a list of tiers for one model run back to back, disk-gated |
 | [`quant/kfac_ladder_archive.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_ladder_archive.sh), [`kfac_publish_bs2.py`](../models/gemma-4-20b-v9-agentic/quant/kfac_publish_bs2.py), [`kfac_ollama_bs2.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_ollama_bs2.sh) | sha-verified archive to the backup host, HF upload with card rendering, ollama tags |
 | [`kfac/qad_seeded_E_chain.sh`](../models/gemma-4-26b-a4b/kfac/qad_seeded_E_chain.sh), [`qad/qad20_seeded_E_chain.sh`](../models/gemma-4-20b-v9-agentic/qad/qad20_seeded_E_chain.sh) | the IQ2_XXS chain: layout → PTQ reference → K-FAC seed → seed gate → QAD → export |
+| v6 [`quant/v6_attn_kfac.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_attn_kfac.sh), [`v6_qad_seed.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_qad_seed.sh), [`v6_qad_iq2xxs.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_qad_iq2xxs.sh) | v6: attention factors + attention rounding per tier; the attention + MLP seed of the IQ2_XXS QAD; the QAD driver (split layout, seeded, every tensor trained) |
 
 ## 4. How to build a K-FAC ladder, step by step
 
@@ -373,8 +397,9 @@ At 2 bits a rounding is not enough ([§7](#7-limits-and-what-the-probes-taught))
    (`gguf_tensor_diff.py`; the 20B relaxed attention to ≤ 5e-4 of bytes for f16-subnormal weights, bug-957),
    (c) |Δ klk| ≤ 0.0005 against the reference's twin score. The seed is exact only if **one imatrix** is shared by PTQ
    reference, rounder, trainer and export, and the trainer's layout types match the reference's.
-5. **QAD**: `omk_qad.train --phase train … --init-latents round/E_latents` — only the routed gate_up is seeded, the
-   trainer re-encodes everything else from bf16. The published recipe: `--seq 4096 --bs 1 --steps 600 --lr 2e-6
+5. **QAD**: `omk_qad.train --phase train … --init-latents round/E_latents` — on the Gemma MoE runs only the routed
+   gate_up was seeded (the other rounded stems were re-encoded from bf16); since 2026-11-30 every rounded stem can be
+   seeded (§5.1). The published recipe: `--seq 4096 --bs 1 --steps 600 --lr 2e-6
    --min-lr 1e-7 --warmup 50 --beta1 0 --beta2 0.999 --clip 1.0 --loss kl --anchor-as-teacher --mtp train
    --mtp-weight 0.3 --refresh 4 --ggml-refresh 4 --latent-dtype fp16 --export-only embedding --topk 64`, the
    quantizer in the loop at every step, ~39 s/step on one Blackwell (26B), 35 s/step (20B).
@@ -386,6 +411,41 @@ to 600 by [`qad_seeded_E_chain_resume600.sh`](../models/gemma-4-26b-a4b/kfac/qad
 [`qad/qad20_seeded_E_chain.sh`](../models/gemma-4-20b-v9-agentic/qad/qad20_seeded_E_chain.sh) (20B: cache → layout →
 PTQ reference → seed → gate → train → export, disk-gated). The 20B run's cache, K-FAC rounding, latents and seed
 gate are published in [omk-qad-artifacts-gemma4-agentic](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-gemma4-agentic/tree/main/20b_v9agentic_iq2).
+
+### 5.1 A dense / hybrid model: the v6 IQ2_XXS QAD
+
+*In progress (2026-11-30); the numbers below are filled in as each gate passes.*
+
+Omnimerge-v6 has no experts: the K-FAC tensors are the dense MLP **and every attention projection** of all 64 layers
+— the 16 full-attention layers (q/k/v/output) and the 48 linear-attention (gated-deltanet) layers (qkv, gate,
+beta, alpha, ssm_out). The QAD follows the same rule: the student trains **every quantized tensor** of the published
+IQ2_XXS layout, attention included, starting from the K-FAC rounding of all of them.
+
+1. **Layout = the published file.** `omk_qad.layout --ref <published IQ2_XXS>` takes every type from the shipped
+   GGUF; a plan that differs is refused. The converter passes keep llama.cpp b12386's qwen35 merges
+   (`attn_qkv_gate`, `ssm_beta_alpha`) **split**: a merged tensor has two HF sources, which the trainer cannot map to
+   one latent, so the merged layout had left 96 targets (in_proj_qkv/z/b/a, 4.05 B parameters) export-only, i.e.
+   untrained. Split and merged are the same bytes (rows quantize independently) and the split names are what the
+   published files carry. Trained, per class: dense MLP 17.11 B, linear attention 5.54 B, full attention 1.68 B,
+   beta/alpha 0.02 B, MTP head and lm_head; only the embedding is export-only, on purpose.
+2. **Seed** ([`v6_qad_seed.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_qad_seed.sh)):
+   `kfac_round --stems dense --save-latents` with the ladder's exact factors, base and imatrix, then
+   `--stems attn --save-latents` on top with the attention factors. `--save-latents` runs GPTQ with fp16 latents, so
+   the saved seed re-encodes to exactly what the fp16 student holds; that flips 10–18 % of the IQ2 codebook bytes
+   relative to the published file at an identical predicted K-FAC loss (rtn 0.06783 → final 0.04120, 0.607x, the
+   ladder's figure to five digits). Gates: the predicted loss equals the ladder's; the MLP-only seed scores within 1 %
+   of the MLP-only K-FAC file (0.07699 vs 0.07673); adding the attention rounding does not make it worse. Result:
+   **0.06892 / 0.9233**, within 0.3 % of the published IQ2_XXS with attention K-FAC (0.06870 / 0.9232, §6.3 ²).
+3. **One imatrix.** PTQ twin, K-FAC tiers, seed and QAD all read `imatrix_combined.gguf` (AC + cache). It stores the
+   linear-attention pairs under their fused names; a split target reads its fused entry (both halves project the same
+   input, so the statistics are identical).
+4. **QAD** ([`v6_qad_iq2xxs.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_qad_iq2xxs.sh)): the bm-892 recipe
+   (`--lr 2e-6 --min-lr 1e-7 --warmup 50 --beta1 0 --clip 1 --loss kl --anchor-as-teacher --mtp train
+   --mtp-weight 0.3 --latent-dtype fp16 --export-only embedding --refresh 4 --ggml-refresh 4 --topk 64`) on the v6
+   QAD cache (768 × 16k windows), `--seq 16384 --bs 1`, `--init-latents` = the seed. Step 0 must reproduce the seed's
+   twin score (0.06892); the unseeded smoke had started at 0.0878 (a round-to-nearest start), above even the MLP-only
+   K-FAC file's 0.07673.
+5. **Export** with the same encoders, twin-scored against the published IQ2_XXS (0.06870 / 0.9232).
 
 ## 6. Results
 
@@ -505,8 +565,10 @@ through the quant; the quant's own quality is the twin KL above.
 ### 6.3 A dense model: the Omnimerge-v6 ladder (Qwen3.8-27B), tier by tier and per family
 
 [ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF):
-a dense/hybrid 64-layer model, so only the three dense FFN projections per layer are rounded (no experts). Factors
-512 windows x 2048, 3 layers/pass (3.0 h on one RTX PRO 6000); imatrix = combined AC + QAD-cache. Factors, QAD cache and
+a dense/hybrid 64-layer model (no experts): the three dense FFN projections per layer **and every attention
+projection** (16 full-attention layers: q/k/v/output; 48 linear-attention layers: qkv, gate, beta, alpha, ssm_out)
+are rounded (², since 2026-11-29). MLP factors 512 windows x 2048, 3 layers/pass (3.0 h on one RTX PRO 6000, 115 GB);
+attention factors on the same windows, seed and cut, 7 layers/pass (80 min, 40 GB); imatrix = combined AC + QAD-cache. Factors, QAD cache and
 eval set: [omk-qad-artifacts-qwen38-omnimerge-v6](https://huggingface.co/ManniX-ITA/omk-qad-artifacts-qwen38-omnimerge-v6). At Q4_K_M both files are
 17.00 GB (4.98 BPW), built from the same imatrix, scored on the same 252,634 assistant positions against the bf16
 teacher's top-256 logits. The rounding error fell from 0.00237 to 0.00145 (0.610x of RTN); the tier took 58 min end to
@@ -527,9 +589,11 @@ every tier against and the cache imatrix that is combined with the AC imatrix (�
 | base-GGUF gate (BF16 GGUF vs the HF teacher, 44 eval rows) | GPU | 7.2 min |
 | grow probe (64 windows x 2048) | GPU | 1.6 min |
 | **K-FAC dense factors**: 64 layers x 512 windows x 2048, 3 layers/pass | GPU | **3.0 h** (0.96 s/window, peak 92.0 GiB) |
-| **total before the first tier** | | **≈ 4.5 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 8.9 h GPU** from scratch |
+| **K-FAC attention factors** (`--groups attn --match-factors`): same windows, 7 layers/pass | GPU | **80 min** (0.93 s/window, peak 90.2 GiB) |
+| **total before the first tier** | | **≈ 5.8 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 10.2 h GPU** from scratch |
 
-Per tier (the ladder is complete: 23 tiers, every one published on HF and ollama; a row is replaced when its tier is re-published). KL / top-1 on the same 252,634
+Per tier (the ladder is complete: 23 tiers, every one published on HF and ollama; a row is replaced when its tier is re-published;
+all 23 carry the attention rounding ², IQ2_XXS since 2026-11-30; that file is also the reference of the IQ2_XXS QAD, [§5.1](#51-a-dense--hybrid-model-the-v6-iq2_xxs-qad)). KL / top-1 on the same 252,634
 positions; "rounding error" is the K-FAC objective after rounding relative to RTN (`KFACR_DONE`).
 
 | tier | size (GB) | llama-quantize + imatrix | **K-FAC** | ΔKL | rounding error vs RTN | tier wall time |
@@ -556,20 +620,55 @@ positions; "rounding error" is the K-FAC objective after rounding relative to RT
 | IQ2_M ¹ ² | 10.53 | 0.05280 / 0.9275 | **0.03301 / 0.9459** | −37.5 % | 0.586x | 57 min |
 | IQ2_S ¹ ² | 10.02 | 0.07416 / 0.9162 | **0.04727 / 0.9354** | −36.3 % | 0.600x | 63 min |
 | IQ2_XS ¹ ² | 9.75 | 0.08137 / 0.9127 | **0.05049 / 0.9331** | −37.9 % | 0.601x | 84 min |
-| IQ2_XXS ¹ | 9.22 | 0.11417 / 0.8971 | **0.07673 / 0.9186** | −32.8 % | 0.607x | 74 min |
+| IQ2_XXS ¹ ² | 9.22 | 0.11417 / 0.8971 | **0.06870 / 0.9232** | −39.8 % | 0.607x | 74 min |
 
-² The attention projections are K-FAC rounded too (attention factors collected on the same cache, windows, seed and cut as the MLP set; every attention tensor keeps the published file's type, so the size is unchanged). Re-published 2026-11-29/30 wherever it lowered KL by more than 0.2 %.
+² The attention projections are K-FAC rounded too: attention factors collected on the same cache, windows, seed and
+cut as the MLP set (`omk_qad.kfac --groups attn --match-factors`), then `kfac_round --stems attn` on top of the
+published MLP K-FAC file, every attention tensor at the type it has there (byte-identical size; every RTN code checked
+against the published bytes). Re-published 2026-11-29/30 wherever it lowered KL by more than 0.2 % (all 23 tiers).
+On top of the MLP rounding alone:
 
-As on the 20B ladder, the gain grows as the bit width falls: at 8 bits the quantization error is already near the
-scorer's floor, at 4 bits K-FAC removes an eighth of it, at the 3-bit K-quants a quarter (Q3_K_M/L/XL −25 to −27 %). The
-tier wall time is almost flat (rounding is ~38 min at every K-quant width; the PTQ step shrinks from 6 min at Q4_K_M to
-under 1 min at Q8_0, publishing grows with the file).
+| tier | size (GB) | MLP K-FAC (attention: llama-quantize bytes) | **+ attention K-FAC** | ΔKL | attention rounding error vs RTN | attention rounding time |
+|---|---:|---:|---:|---:|---:|---:|
+| Q8_0 | 29.05 | 0.00043 / 0.9917 | **0.00041 / 0.9919** | −4.6 % | 0.239x | 9.4 min |
+| Q6_K_L | 23.05 | 0.00070 / 0.9902 | **0.00060 / 0.9907** | −13.4 % | 0.400x | 8.2 min |
+| Q6_K | 22.43 | 0.00077 / 0.9899 | **0.00067 / 0.9903** | −12.3 % | 0.400x | 8.3 min |
+| Q5_K_L | 20.42 | 0.00123 / 0.9877 | **0.00107 / 0.9890** | −12.9 % | 0.550x | 8.1 min |
+| Q5_K_M | 19.64 | 0.00130 / 0.9876 | **0.00115 / 0.9883** | −12.0 % | 0.550x | 8.0 min |
+| Q5_K_S | 18.97 | 0.00142 / 0.9873 | **0.00125 / 0.9879** | −11.8 % | 0.567x | 8.0 min |
+| Q4_K_L | 17.95 | 0.00354 / 0.9811 | **0.00304 / 0.9827** | −14.3 % | 0.573x | 8.0 min |
+| Q4_K_M | 17.01 | 0.00362 / 0.9808 | **0.00311 / 0.9824** | −14.1 % | 0.573x | 7.8 min |
+| IQ4_NL | 16.23 | 0.00423 / 0.9791 | **0.00367 / 0.9806** | −13.1 % | 0.526x | 7.8 min |
+| Q4_K_S | 15.84 | 0.00425 / 0.9791 | **0.00367 / 0.9809** | −13.4 % | 0.581x | 7.7 min |
+| IQ4_XS | 15.64 | 0.00408 / 0.9795 | **0.00366 / 0.9807** | −10.5 % | 0.559x | 8.1 min |
+| Q3_K_L | 15.31 | 0.00739 / 0.9726 | **0.00714 / 0.9731** | −3.4 % | 0.606x | 8.2 min |
+| Q3_K_XL | 15.18 | 0.00874 / 0.9703 | **0.00821 / 0.9715** | −6.1 % | 0.580x | 7.7 min |
+| Q3_K_M | 14.07 | 0.00886 / 0.9701 | **0.00834 / 0.9714** | −5.8 % | 0.580x | 9.4 min |
+| IQ3_M | 13.33 | 0.01240 / 0.9664 | **0.01154 / 0.9677** | −7.0 % | 0.579x | 7.8 min |
+| IQ3_XS | 12.82 | 0.01437 / 0.9642 | **0.01358 / 0.9659** | −5.5 % | 0.515x | 8.2 min |
+| Q3_K_S | 12.44 | 0.01605 / 0.9604 | **0.01409 / 0.9632** | −12.2 % | 0.516x | 7.7 min |
+| IQ3_XXS | 11.52 | 0.02033 / 0.9563 | **0.01827 / 0.9584** | −10.2 % | 0.518x | 8.9 min |
+| Q2_K | 11.21 | 0.03290 / 0.9445 | **0.03107 / 0.9468** | −5.6 % | 0.516x | 7.9 min |
+| IQ2_M | 10.53 | 0.03505 / 0.9442 | **0.03301 / 0.9459** | −5.8 % | 0.518x | 7.9 min |
+| IQ2_S | 10.02 | 0.04974 / 0.9333 | **0.04727 / 0.9354** | −5.0 % | 0.518x | 7.9 min |
+| IQ2_XS | 9.75 | 0.05654 / 0.9291 | **0.05049 / 0.9331** | −10.7 % | 0.485x | 8.8 min |
+| IQ2_XXS | 9.22 | 0.07673 / 0.9186 | **0.06870 / 0.9232** | −10.5 % | 0.479x | 7.6 min |
 
-**Below 3.5 bits the gain stops growing, and attention is why.** On the 26B MoE ladder K-FAC took 24-29 % off the 2-bit
-tiers; here IQ3_M through IQ2_S gain only 13-17 %. The difference is what gets rounded: in this dense/hybrid model K-FAC
-rounds only the three FFN projections, and attention (linear-attention qkv/gate, ssm_out, the full-attention q/k/v/o)
-keeps llama-quantize's bytes. At the low tiers llama-quantize puts attention at the tier's own width, and that error is
-left untouched. Swapping only the attention tensors of the published IQ2_M K-FAC file (10.61 GB, KL 0.04386) shows how
+The attention rounding takes 7.6–9.4 min per tier, removes 39–76 % of the attention tensors' own predicted error, and
+lowers the measured KL by 3.4–14.3 %; the 4–6-bit tiers gain the most (−12 to −14 %), Q8_0 the least (−4.6 %).
+
+
+Against plain llama-quantize the whole recipe (MLP + attention K-FAC, plus the attention template below 4 bits) removes
+6.7 % of the KL at Q8_0, 17–21 % at the 5–6-bit tiers, 23–27 % at the 4-bit tiers, 48–53 % at the 3-bit K-quants
+(where the template does half the work, see the second table) and 30–38 % at IQ3 and the 2-bit tiers. The tier wall
+time is almost flat (MLP rounding ~38 min at every K-quant width, attention rounding 7.6–9.4 min; the PTQ step shrinks from
+6 min at Q4_K_M to under 1 min at Q8_0, publishing grows with the file); the "tier wall time" column is the MLP pass.
+
+**How attention entered the recipe.** With the MLP rounded alone, the gain stopped growing below 3.5 bits: on the 26B
+MoE ladder K-FAC took 24-29 % off the 2-bit tiers, here IQ3_M through IQ2_S gained only 13-17 %. The difference was what
+got rounded: K-FAC rounded only the three FFN projections, and attention (linear-attention qkv/gate, ssm_out, the
+full-attention q/k/v/o) kept llama-quantize's bytes at the tier's own width. That led to two steps: the attention
+template (¹, a type choice) and then the attention rounding (², the same K-FAC on attention factors). Swapping only the attention tensors of the published IQ2_M K-FAC file (10.61 GB, KL 0.04386) shows how
 much of its error sits there:
 
 | attention in the IQ2_M K-FAC file | size (GB) | KL |
@@ -593,7 +692,8 @@ ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0, attn_output at the t
 those tensors to the template type; **lift** only raises the ones below it (nothing goes narrower) and is used from
 IQ3_XS up, where llama-quantize already gives linear qkv/gate Q4_K or wider and the full template's IQ3_XXS would narrow
 them. IQ2_XS and IQ2_XXS were built with the template; the others were re-published with it spliced into their K-FAC
-files (K-FAC rounds only the MLP and keeps the twin's attention bytes, so that is the file a rebuild gives). In the main
+files (at that step K-FAC rounded only the MLP and kept the twin's attention bytes, so that is the file a rebuild
+gave; the attention rounding ² came after, on top of these files). In the main
 table their llama-quantize column is **plain** llama-quantize (stock attention, the default `llama-quantize --imatrix`
 build) and the K-FAC column is the published file, so ΔKL is the whole recipe; the size is the published file's. The
 second table compares the same files against llama-quantize **with the same attention**, so ΔKL there is the K-FAC gain
@@ -616,31 +716,32 @@ Against llama-quantize **with the same attention template** (both files of the r
 | IQ2_M (full) | 10.53 | 0.04412 / 0.9343 | **0.03301 / 0.9459** | −25.2 % |
 | IQ2_S (full) | 10.02 | 0.05967 / 0.9246 | **0.04727 / 0.9354** | −20.8 % |
 | IQ2_XS (full) | 9.75 | 0.06628 / 0.9206 | **0.05049 / 0.9331** | −23.8 % |
-| IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.07673 / 0.9186** | −17.2 % |
+| IQ2_XXS (full) | 9.22 | 0.09264 / 0.9070 | **0.06870 / 0.9232** | −25.8 % |
 
 Every template tier is published (2026-11-29): IQ2_S, IQ2_M, Q2_K, Q3_K_S, IQ3_XXS full; IQ3_XS, IQ3_M, Q3_K_M, IQ4_XS,
 Q3_K_L, Q3_K_XL lift (IQ2_XS and IQ2_XXS were built with it). IQ4_NL and Q4_K_S keep their K-FAC files: the lift moved
 their KL by under 2 % (IQ4_NL 0.00423 → 0.00417, Q4_K_S 0.00425 → 0.00423), so they were not re-published.
 
-**Per family, Q4_K_M.** The split shows where the gain lands: the agentic and code families gain 16-26 % KL, while the two largest
-families (science, multilingual) gain 5-6 % and hold the pooled figure at -12 %. No family gets worse on either metric.
+**Per family, Q4_K_M** (the published file: MLP + attention K-FAC ²; the middle column is the MLP rounding alone).
+The agentic and code families gain 29-45 % KL, while the two largest families (science, multilingual) gain 15-18 %
+and hold the pooled figure at -24 %. No family gets worse on either metric.
 
-| family | positions | KL llama-quantize | **KL K-FAC** | ΔKL | top-1 llama-quantize | **top-1 K-FAC** | Δtop-1 (pt) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| swe | 2,627 | 0.005310 | **0.003933** | −25.9 % | 97.72 | **97.79** | +0.08 |
-| hermes | 12,658 | 0.003031 | **0.002252** | −25.7 % | 98.32 | **98.50** | +0.18 |
-| agentic | 12,164 | 0.004312 | **0.003392** | −21.3 % | 97.71 | **98.12** | +0.41 |
-| kimi31b | 6,369 | 0.005016 | **0.004043** | −19.4 % | 96.80 | **97.33** | +0.53 |
-| cp | 42,023 | 0.003072 | **0.002500** | −18.6 % | 98.20 | **98.45** | +0.25 |
-| opencode | 2,850 | 0.005124 | **0.004292** | −16.2 % | 97.51 | **97.82** | +0.32 |
-| ifchat_v1 | 11,374 | 0.007101 | **0.006086** | −14.3 % | 96.60 | **96.78** | +0.18 |
-| math | 16,691 | 0.002843 | **0.002473** | −13.0 % | 98.51 | **98.66** | +0.16 |
-| ifchat_v2 | 47,174 | 0.004916 | **0.004332** | −11.9 % | 97.66 | **97.88** | +0.22 |
-| science | 49,719 | 0.003814 | **0.003591** | −5.9 % | 98.04 | **98.08** | +0.04 |
-| multilingual | 48,985 | 0.004280 | **0.004048** | −5.4 % | 97.94 | **98.05** | +0.11 |
-| **all** | **252,634** | **0.004116** | **0.003621** | **−12.0 %** | **97.90** | **98.08** | **+0.18** |
+| family | positions | KL llama-quantize | KL MLP K-FAC | **KL MLP + attention K-FAC** | ΔKL | top-1 llama-quantize | **top-1 K-FAC** | Δtop-1 (pt) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| swe | 2,627 | 0.005310 | 0.003933 | **0.002900** | −45.4 % | 97.72 | **97.72** | +0.00 |
+| hermes | 12,658 | 0.003031 | 0.002252 | **0.001697** | −44.0 % | 98.32 | **98.72** | +0.40 |
+| agentic | 12,164 | 0.004312 | 0.003392 | **0.002714** | −37.1 % | 97.71 | **98.27** | +0.57 |
+| kimi31b | 6,369 | 0.005016 | 0.004043 | **0.003208** | −36.0 % | 96.80 | **97.85** | +1.05 |
+| cp | 42,023 | 0.003072 | 0.002500 | **0.002091** | −31.9 % | 98.20 | **98.57** | +0.36 |
+| ifchat_v1 | 11,374 | 0.007101 | 0.006086 | **0.005009** | −29.5 % | 96.60 | **96.91** | +0.31 |
+| opencode | 2,850 | 0.005124 | 0.004292 | **0.003633** | −29.1 % | 97.51 | **97.75** | +0.25 |
+| math | 16,691 | 0.002843 | 0.002473 | **0.002123** | −25.3 % | 98.51 | **98.83** | +0.32 |
+| ifchat_v2 | 47,174 | 0.004916 | 0.004332 | **0.003793** | −22.8 % | 97.66 | **98.06** | +0.40 |
+| science | 49,719 | 0.003814 | 0.003591 | **0.003132** | −17.9 % | 98.04 | **98.29** | +0.24 |
+| multilingual | 48,985 | 0.004280 | 0.004048 | **0.003632** | −15.1 % | 97.94 | **98.17** | +0.24 |
+| **all** | **252,634** | **0.004116** | **0.003621** | **0.003110** | **−24.4 %** | **97.90** | **98.24** | **+0.34** |
 
-Source: `runs/v6_kfac/ladder/Q4_K_M/{ptq,kfac}.eval.json` (the twin scorer's `families` block; every tier of the
+Source: `runs/v6_kfac/ladder/Q4_K_M/{ptq,kfac,attnk/kfac}.eval.json` (the twin scorer's `families` block; every tier of the
 ladder writes the same split).
 
 ## 7. Limits and what the probes taught
@@ -660,8 +761,9 @@ ladder writes the same split).
   **absolute cut on the gate_up-output gradient norm**, `--drop-grow 10` (every legitimate position in every window of
   every layer stays below ~25; the void positions are 28–1,040). After it the whole-model prediction is within 2.5–8×
   of the measurement (ranking 4/4 arms correct), deep layers within 1.5×, early layers ~5× over on a few hot windows.
-- **Only same-attention arms are comparable** in the surrogate: attention and embeddings carry no factors. The
-  ladders keep attention at the family rule and re-round only the MLP.
+- **Only same-attention arms are comparable** in the surrogate unless attention factors exist: embeddings never carry
+  factors, attention only with `--groups attn`. The Gemma ladders keep attention at the family rule and re-round only
+  the MLP; the v6 ladder collects attention factors and re-rounds attention too (§6.3 ²).
 - **Experts that saw no token** in the collection windows (2/2/1/1 in layers 0/1/2/5 of the 26B) have zero factors
   and keep the stock rounding.
 - **What is not yet done**: `--ste` refinement on `G Δ A` is implemented but unused on the published ladders; a
@@ -697,18 +799,20 @@ and the measured numbers are in §4.0.1 and §6.
 corpus (11 families) ── render with the model's template ──► windows + role masks
                                                                    │
 HF checkpoint ──────────────┬──► QAD cache ──► teacher top-64 · eval rows · cache imatrix
-                            │         │
-                            │         └──► K-FAC factors (A, G, n per layer)
-                            │
-BF16 GGUF (convert) ────────┼──► AC imatrix (llama-imatrix, AtomicChat corpus) ─┐
-                            │                                                    ├─► combined imatrix
-                            │                               cache imatrix ───────┘          │
-                            ▼                                                               ▼
-                 llama-quantize ──► ptq.gguf (the stock twin: floor + byte template) ◄──────┘
-                            │
-       factors + ptq.gguf ──► kfac_round ──► kfac.gguf (same bytes, MLP re-rounded) ──► twin score ──► publish
-                            │
-                            └──► latents ──► seeded QAD (IQ2_XXS) ──► export ──► twin score ──► publish
+                            │         │                  │            │
+                            │         │                  │            └──────────────────────────┐
+                            │         ├──► K-FAC factors: MLP (--groups mlp) + attention (--groups attn)
+                            │         │          │                                               │
+BF16 GGUF (convert) ────────┼──► AC imatrix (llama-imatrix, AtomicChat corpus) ──► combined imatrix (AC + cache)
+                            ▼                    │                                               │
+                 llama-quantize ──► ptq.gguf (the stock twin: floor + byte template) ◄───────────┤
+                            │                    │                                               │
+       factors + ptq.gguf ──► kfac_round (MLP, then attention) ──► kfac.gguf ──► twin score ──► publish
+                            │                    │
+                            │                    └──► seed latents (every rounded stem)
+                            ▼                                  │
+            QAD (IQ2_XXS) ◄── QAD cache (targets + eval) + combined imatrix + seed ──► export ──► twin score ──► publish
+                (the QAD never reads the factors: their curvature reaches it through the seed)
 ```
 
 ### 9.1 The imatrix: what it is, how it is used, where it stops
@@ -721,7 +825,8 @@ one vector per expert. The ratio is `E[x²]` per column: how strongly each input
 types the codebook entry, that minimises `Σ_col imatrix[col] · Δ²`. A column that carries large activations gets a
 small error, and a column that is nearly silent absorbs a larger one. `kfac_round` uses the same weighting inside
 its encoders (§4.3). Every tensor K-FAC does not re-round keeps the imatrix-weighted rounding of the stock twin:
-attention, the linear-attention / SSM projections of a hybrid, the embeddings and the MTP head.
+the embeddings, the output head and the MTP head everywhere, and attention on the Gemma ladders (on v6 attention and
+the linear-attention / SSM projections are re-rounded too, ²).
 
 **Where it stops.**
 - **Diagonal.** It sees each column's energy but not the correlations between columns, the off-diagonal of
@@ -753,9 +858,9 @@ attention, the linear-attention / SSM projections of a hybrid, the embeddings an
 | BF16 GGUF | the HF checkpoint, the llama.cpp build of the ladder | `W0` for every quantized tensor | 4 min (v6) |
 | AC imatrix | the BF16 GGUF, the AtomicChat calib corpus for the model | `imatrix.dat` | 1 h 30 min (20B) – 4 h 23 min (v6 27B) |
 | QAD cache | HF checkpoint (teacher), layout, rendered windows, eval families | teacher top-64 per scored position, eval rows (4 per family), cache imatrix (first 256 windows) | 82 min (v6, 768 × 16k) – 3 h 47 min (20B) |
-| factors | HF checkpoint, cache windows | `layer_NN.pt`: `A`, `G`, `n` per MLP tensor (per expert for MoE) | 75 min – 3 h, ~63–123 GB |
-| quantization (per tier) | BF16 GGUF, combined imatrix, factors, the stock twin | `kfac.gguf` (same layout and size as the twin), report, optional latents | 45–80 min per tier |
-| QAD (per format) | layout, cache, imatrix, seed latents | a trained GGUF of that one layout | 600 steps × 35–39 s = 6–6.5 h (seeded) |
+| factors | HF checkpoint, cache windows | `layer_NN.pt`: `A`, `G`, `n` per MLP tensor (per expert for MoE); with `--groups attn` a second set for the attention projections | MLP 75 min – 3 h, ~63–123 GB; attention 80 min, 40 GB (v6) |
+| quantization (per tier) | BF16 GGUF, combined imatrix, factors, the stock twin | `kfac.gguf` (same layout and size as the twin), report, optional latents | 45–80 min per tier (+ 7.6–9.4 min attention, v6) |
+| QAD (per format) | layout, **cache** (teacher targets + eval rows), combined imatrix, seed latents — **not the factors** | a trained GGUF of that one layout | 600 steps × 35–39 s = 6–6.5 h (seeded) |
 
 **QAD cache.**
 - **What it does.** The teacher (the full-precision model) runs once over every training window and every eval row.
@@ -764,8 +869,9 @@ attention, the linear-attention / SSM projections of a hybrid, the embeddings an
   - The eval rows with their targets: the twin score's reference.
   - The cache imatrix, collected on the first 256 windows.
 - **Why it exists.** Without it a QAD would run the teacher at every step, and every tier would need its own
-  reference forward. With it, the teacher's cost is paid once and shared by the QAD, the factors (which reuse its
-  windows), the twin score and the imatrix.
+  reference forward. With it, the teacher's cost is paid once and shared by the QAD (its targets at every step and
+  its in-training eval), the factors (which reuse its windows, MLP and attention sets alike), the twin score and the
+  imatrix.
 - **Limits.**
   - Top-64 only: the tail mass is folded into one bucket.
   - Fixed windows: the context distribution is the corpus, not the model's own sampling.
@@ -773,10 +879,15 @@ attention, the linear-attention / SSM projections of a hybrid, the embeddings an
   - Disk grows with windows × positions × K.
 
 **Factors.**
-- **What they hold.** Per MLP tensor: `A = E[a aᵀ]`, the covariance of its input activations; `G = E[g gᵀ]`, the
-  covariance of the loss gradient at its output; and `n`, the token count per expert.
+- **What they hold.** Per MLP tensor (and, with `--groups attn`, per attention projection): `A = E[a aᵀ]`, the
+  covariance of its input activations; `G = E[g gᵀ]`, the covariance of the loss gradient at its output; and `n`, the
+  token count per expert. Attention tensors that share an input share one `A` (v6: `attn_in_A` for q/k/v and the
+  linear-attention qkv/z/b/a, `attn_out_A` for o_proj and ssm_out).
 - **How they are collected.** `omk_qad.kfac` runs forward + backward over 512 cache windows cropped to their densest
-  2,048 tokens, with hooks on every MLP linear.
+  2,048 tokens, with hooks on every MLP linear (`--groups mlp`), every attention linear (`--groups attn`) or both.
+  The two sets can be collected separately: `--match-factors <MLP set>` refuses an attention pass whose model,
+  cache, rows, windows, seed or cut differ, so both see the same positions.
+- **Who reads them.** `kfac_round` only — every K-FAC tier and the QAD seed. The QAD trainer never loads a factor.
   - The backward uses labels **sampled from the model**: the Fisher, not the corpus's empirical gradient. So the
     curvature is the model's own, whoever wrote the assistant turns.
   - Accumulators are fp32. A dense gate/up/down trio of the 27B is 3 × 17,408² × 4 B ≈ 3.6 GiB per layer, and a
@@ -787,33 +898,39 @@ attention, the linear-attention / SSM projections of a hybrid, the embeddings an
   - Kronecker independence of `a` and `g`.
   - Layers treated as independent: no cross-layer error build-up.
   - Curvature taken at `W0`, so valid while `Δ` is small: good at 4–8 bits, weak at 2.
-  - MLP only: attention, linear attention, embeddings and the MTP head carry no factors.
+  - MLP and attention only: embeddings, the output head and the MTP head carry no factors.
   - Experts with `n = 0` keep the stock rounding.
   - Attention-sink positions must be cut from `G` (§7).
 
 **Quantization (`kfac_round`).**
 - **How it works.**
   - It starts from the stock twin as a byte template.
-  - It re-rounds each MLP tensor with GPTQ error feedback on `A`, at the encoder's own block granularity, with the
-    real llama.cpp encoders.
+  - It re-rounds each MLP tensor (`--stems dense|routed|all`) and, in a second pass on top, each attention tensor
+    (`--stems attn`) with GPTQ error feedback on `A`, at the encoder's own block granularity, with the real llama.cpp
+    encoders.
   - It checks for every tensor that its RTN codes are byte-identical to `llama-quantize`'s.
 - **Why the output runs anywhere.** Only payload bytes change: same types, sizes and metadata. It runs on stock
   llama.cpp and ollama.
 - **Limits.**
   - The quadratic model: at 2 bits the rounding alone leaves 0.05–0.07 KL.
-  - MLP only.
+  - MLP + attention; embeddings and heads keep the stock rounding.
   - Valid only when the log ends with `KFACR_DONE`.
 
 **QAD.**
 - **How it works.**
-  - Every weight the GGUF stores quantized is an fp16 latent.
+  - Every weight the GGUF stores quantized is an fp16 latent — MLP **and attention** (full and linear). The
+    trainer refuses a quantized target it cannot map to one parameter (`QAD_REFUSED`; qwen35's merged pairs are kept
+    split for this) and logs the trained parameters per class (`QAD_TRAINED`). Only classes named in `--export-only`
+    (the embedding) are quantized at export without training.
+  - It starts from the seed (`--init-latents`): the K-FAC rounding of every rounded stem, so step 0 already equals the
+    K-FAC file's quality; the seeded step-0 eval must reproduce the seed's twin score.
   - Each forward pass sees it fake-quantized in the exact GGUF type, and the encoders are re-run at every refresh.
   - The loss is KL to the cached teacher top-64. Gradients flow through the quantizer straight-through.
 - **What it buys.** It recovers what a rounding cannot, because the remaining weights move to compensate the
   quantization of the others: training, not rounding.
 - **Limits.**
   - GPU hours per **format**: one run trains one layout.
-  - It needs the cache.
+  - It needs the cache (its training targets) and the seed (made from the factors); it does not need the factors.
   - It can overfit the cache corpus.
   - The export refuses any imatrix other than the one training used, so PTQ reference, seed, trainer and export
     share one.
@@ -880,24 +997,25 @@ is not where the gain comes from.
   between layers, the QAD at step boundaries. Outputs appear only when complete, so a crash costs one unit, not the
   stage.
 - **Sentinels, not exit codes.**
-  - `KFAC_CHECK OK` / `KFAC_DONE`, `KFACR_DONE`, `ENCODER_MATCH`, `LT_TWIN`, `SEED_LATENTS`.
+  - `KFAC_CHECK OK` / `KFAC_DONE` / `KFAC_MATCH`, `KFACR_DONE`, `ENCODER_MATCH`, `LT_TWIN`, `AK_RESULT`,
+    `SEED_LATENTS`, `QAD_TRAINED` (and `QAD_REFUSED` as a hard stop).
   - A `kfac.gguf` without `KFACR_DONE` is partly the stock file.
 
 ### 9.6 What to customize, consider, replay, filter and validate for a new model
 
 | aspect | what to do | v6 / Gemma example |
 |---|---|---|
-| architecture | MoE: per-expert factors, `--down-g diag`; dense or hybrid: `--dense`. Linear attention and SSM stay at the stock rounding | Gemma 26B: 128 experts + dense MLP; v6: 64 dense layers, gated-deltanet untouched |
+| architecture | MoE: per-expert factors, `--down-g diag`; dense or hybrid: `--dense`. Attention and linear attention: `--groups attn` factors + `--stems attn`. A QAD layout must give every quantized GGUF target one source parameter (keep fused pairs split) | Gemma 26B: 128 experts + dense MLP; v6: 64 dense layers + 16 full / 48 gated-deltanet attention layers, all rounded and all QAD-trained |
 | GPU memory | size the fp32 accumulators per layer and set `--layers-per-pass`; peak = model + LPP × layer accumulators + one in flight | v6: 3 layers = 92.0 GiB of 95; 4 does not fit |
 | tokenizer + template | re-render the corpus with the model's own template. Role masks score assistant tokens only. Strip or keep earlier turns' reasoning as the template does. Check the eos/turn-end tokens | v6: `rollouts --history-reasoning strip --seq 16384 --pack`; Gemma eos 106 |
 | corpus | pick families and weights for what the model is for. Assistant turns written by another model are context only: every label (cache top-64, factor samples) comes from the model itself | the 11 agentic-program families, Gemma-written, relabelled by v6 |
 | filter | at render, drop refusal-prefixed rows and rows that do not round-trip (render → tokenize → decode). Pack to the window length. Decontaminate any generated data against the acceptance benches (13-gram gate) | v6 render logs both counts per family: 0 refusals, 1 round-trip mismatch (swe.train) |
 | replay | when the data must be on-policy (bf16 recovery, a QAD whose cache context should be the model's own outputs), regenerate the answers with the model at its deployment sampler (`omk_qad.replay`). The K-FAC factors do not need it: their labels are sampled from the model anyway | used for the Gemma 128e recovery, not for v6 K-FAC |
 | sink cut | `--drop-grow` is an absolute gradient norm, so it is model-specific. Run `--probe-grow` and use the pooled p99 | Gemma: 10 (fixed); v6: probe p99 = 1.475 |
-| imatrix | compute AC with `--parse-special`, remap names to the ladder's build, prove coverage, combine with the cache imatrix | v6: fused `attn_qkv_gate` / `ssm_beta_alpha` remap, coverage check |
+| imatrix | compute AC with `--parse-special`, remap names to the ladder's build, prove coverage, combine with the cache imatrix; the same combined file for twin, K-FAC, seed and QAD | v6: fused `attn_qkv_gate` / `ssm_beta_alpha` remap, coverage check; the split QAD targets read the fused entries |
 | family rules | the per-tier tensor overrides the family needs, applied to the stock twin, so K-FAC inherits them | Gemma: attention Q8_0 (≥ Q4_K_M) / Q6_K below; v6: MTP head `blk.64` Q4_K floor at IQ2/IQ3_XXS/IQ3_XS, `_L` tiers embed/output Q8_0 |
 | tier set | K-FAC covers every MLP type the encoders implement (K-quants, IQ1–IQ4, Q8_0, legacy), so a tier is K-FAC'd whatever its non-MLP overrides are | v6: all 22 published tiers, including `_L` (embed/output Q8_0), Q3_K_XL/L/S and Q2_K |
-| validate | `kfac --check` (logits reproduced) → base-GGUF gate → `ENCODER_MATCH` → `KFACR_DONE` → twin score (K-FAC must beat the twin pooled; read the per-family split for a systematic regression) → seed gate before a QAD → post-publish sha and manifest checks | every gate is a hard stop in the chain scripts |
+| validate | `kfac --check` (logits reproduced) → base-GGUF gate → `ENCODER_MATCH` → `KFACR_DONE` → twin score (K-FAC must beat the twin pooled; read the per-family split for a systematic regression) → before a QAD: layout = published file (`--ref`), `QAD_TRAINED` census with no export-only quantized class except the embedding, seed gate (step 0 = the seed's score) → post-publish sha and manifest checks | every gate is a hard stop in the chain scripts |
 
 ### 9.7 Reading the KL / top-1 results: targeted families, the rest, and a code-leaning corpus
 

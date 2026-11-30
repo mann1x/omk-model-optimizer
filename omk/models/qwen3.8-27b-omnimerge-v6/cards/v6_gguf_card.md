@@ -56,11 +56,11 @@ features:
 
 GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6) — a task-arithmetic merge of three Qwen3.6 fine-tunes onto the **Qwen3.8-27B** base — with the **MTP head retained** (`blk.64.*`, 866 tensors) and the F16 vision projector published alongside.
 
-23 tiers, every one rounded with K-FAC (Hessian-aware rounding of the MLP and, on 22 tiers, of the attention projections too; see the table). `imatrix.dat` is archived in this repo, so the imatrix tiers are reproducible and auditable.
+23 tiers, every one rounded with K-FAC (Hessian-aware rounding of the MLP and of every attention projection, full and linear attention, on every tier). `imatrix.dat` is archived in this repo, so the imatrix tiers are reproducible and auditable.
 
 ## Available Quantizations
 
-> **IQ2_XXS works, but needs anti-repetition sampling.** It is usable (not exceptional) and without a repetition penalty it tends to loop. Use `repeat_last_n 128` and `repeat_penalty 1.043` (llama.cpp: `--repeat-last-n 128 --repeat-penalty 1.043`; the ollama `:IQ2_XXS` / `:vision-IQ2_XXS` tags carry them). This is the mitigation until a full QAD (quantization-aware distillation) run replaces the file. The smallest file that needs no extra sampling is **IQ2_XS** (9.75 GB).
+> **IQ2_XXS works, but needs anti-repetition sampling.** It is usable (not exceptional) and without a repetition penalty it tends to loop. Use `repeat_last_n 128` and `repeat_penalty 1.043` (llama.cpp: `--repeat-last-n 128 --repeat-penalty 1.043`; the ollama `:IQ2_XXS` / `:vision-IQ2_XXS` tags carry them). This is the mitigation until a full QAD (quantization-aware distillation) run replaces the file. Since 2026-11-30 its attention is K-FAC rounded too (KL 0.07673 → 0.06870, same size). The smallest file that needs no extra sampling is **IQ2_XS** (9.75 GB).
 
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
 |---|---|---|---|---|---|
@@ -86,13 +86,13 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 | IQ2_M ² | 10.53 GB | 0.05280 | **0.03301** | −37.5 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_S ² | 10.02 GB | 0.07416 | **0.04727** | −36.3 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_XS ² | 9.75 GB | 0.08137 | **0.05049** | −37.9 % | **smallest recommended — 12 GB cards**; attention template ¹ |
-| IQ2_XXS | 9.22 GB | 0.11417 | **0.07673** | −32.8 % | usable, needs anti-repetition sampling (set in the tag) — see the note above; attention template ¹ |
+| IQ2_XXS ² | 9.22 GB | 0.11417 | **0.06870** | −39.8 % | usable, needs anti-repetition sampling (set in the tag) — see the note above; attention template ¹ |
 
 KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better). The K-FAC column is the file published here; the middle column is what a plain `llama-quantize` + imatrix build of the same tier gives.
 
 ¹ These tiers keep the most error-sensitive attention tensors wider than a plain `llama-quantize` build (template: linear-attention qkv/gate IQ3_XXS, ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0). **full** = those tensors take the template types; **lift** = a tensor is only raised where the template has more bits (from IQ3_XS up the files already carry wider linear-attention tensors). ΔKL counts the template and K-FAC together. The template tiers were re-published on 2026-11-29 (IQ2_XS and IQ2_XXS were built with it).
 
-² The attention projections are K-FAC rounded too (attention factors collected on the same cache, windows, seed and cut as the MLP set; every attention tensor keeps the type it had, so the size is unchanged). Re-published 2026-11-29/30 on every tier where it lowered KL by more than 0.2 % (all of them except IQ2_XXS, which waits for its QAD run).
+² The attention projections are K-FAC rounded too (attention factors collected on the same cache, windows, seed and cut as the MLP set; every attention tensor keeps the type it had, so the size is unchanged). Re-published 2026-11-29/30 on every tier where it lowered KL by more than 0.2 % (all 23; IQ2_XXS on 2026-11-30, −10.5 %).
 
 ### Tensor names: re-download a file fetched on 2026-11-28 before the fix
 
@@ -205,7 +205,7 @@ ollama run mannix/omnimerge-v6
 
 ## K-FAC rounding — how these files were built
 
-The MLP tensors of each `llama-quantize` tier are re-rounded against the model's Kronecker-factored curvature with
+The MLP tensors and every attention projection (16 full-attention layers: q/k/v/o; 48 linear-attention layers: qkv, gate, beta, alpha, ssm_out) of each `llama-quantize` tier are re-rounded against the model's Kronecker-factored curvature with
 llama.cpp's own encoders, so each file keeps the stock layout, size and metadata
 ([method and results](https://github.com/mann1x/omk-model-optimizer/blob/omk-main/omk/docs/kfac-rounding.md#63-a-dense-model-the-omnimerge-v6-ladder-qwen38-27b-tier-by-tier-and-per-family)).
 
@@ -218,7 +218,7 @@ audited or re-rounded without repeating the GPU stages below.
 ### Preparation time (once per model)
 
 Clean run on one RTX PRO 6000 96 GB with 16 CPU threads; failed attempts and idle gaps excluded. Each tier then takes
-56–58 min end to end (PTQ + K-FAC rounding + twin score + HF/ollama publish).
+56–58 min end to end (PTQ + K-FAC rounding + twin score + HF/ollama publish), plus 7.6–9.4 min for the attention rounding.
 
 | stage | device | wall time |
 |---|---|---:|
@@ -231,7 +231,8 @@ Clean run on one RTX PRO 6000 96 GB with 16 CPU threads; failed attempts and idl
 | base-GGUF gate (BF16 GGUF vs the HF teacher, 44 eval rows) | GPU | 7.2 min |
 | grow probe (64 windows x 2048) | GPU | 1.6 min |
 | **K-FAC dense factors**: 64 layers x 512 windows x 2048, 3 layers/pass | GPU | **3.0 h** (0.96 s/window, peak 92.0 GiB) |
-| **total before the first tier** | | **≈ 4.5 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 8.9 h GPU** from scratch |
+| **K-FAC attention factors**: same windows, 7 layers/pass | GPU | **80 min** (0.93 s/window, peak 90.2 GiB) |
+| **total before the first tier** | | **≈ 5.8 h GPU + 16 min CPU** with the AC imatrix in hand; **≈ 10.2 h GPU** from scratch |
 
 ## Benchmark Results
 
