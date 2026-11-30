@@ -56,7 +56,7 @@ features:
 
 GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6) — a task-arithmetic merge of three Qwen3.6 fine-tunes onto the **Qwen3.8-27B** base — with the **MTP head retained** (`blk.64.*`, 866 tensors) and the F16 vision projector published alongside.
 
-23 tiers, every one rounded with K-FAC (Hessian-aware rounding of the MLP; see the table). `imatrix.dat` is archived in this repo, so the imatrix tiers are reproducible and auditable.
+23 tiers, every one rounded with K-FAC (Hessian-aware rounding of the MLP and, on 22 tiers, of the attention projections too; see the table). `imatrix.dat` is archived in this repo, so the imatrix tiers are reproducible and auditable.
 
 ## Available Quantizations
 
@@ -64,33 +64,35 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
 |---|---|---|---|---|---|
-| Q8_0 | 29.05 GB | 0.00044 | **0.00043** | −2.2 % | near-lossless |
-| Q6_K_L | 23.05 GB | 0.00074 | **0.00070** | −6.3 % | Q6_K with Q8_0 output/embed |
-| **Q6_K** | 22.43 GB | 0.00081 | **0.00077** | −5.4 % | **the eval reference tier** — every benchmark below was measured on the 2026-09 stock Q6_K |
-| Q5_K_L | 20.42 GB | 0.00137 | **0.00123** | −9.7 % |  |
-| Q5_K_M | 19.64 GB | 0.00143 | **0.00130** | −9.0 % |  |
-| Q5_K_S | 18.97 GB | 0.00157 | **0.00142** | −9.5 % |  |
-| Q4_K_L | 17.95 GB | 0.00405 | **0.00354** | −12.5 % |  |
-| **Q4_K_M** ⭐ | 17.01 GB | 0.00412 | **0.00362** | −12.0 % | ollama `:latest` — 24 GB cards |
-| IQ4_NL | 16.23 GB | 0.00496 | **0.00423** | −14.8 % |  |
-| Q4_K_S | 15.84 GB | 0.00481 | **0.00425** | −11.7 % |  |
-| IQ4_XS | 15.64 GB | 0.00504 | **0.00408** | −19.0 % | smallest 4-bit; attention template ¹ (lift, re-published 2026-11-29) |
-| Q3_K_L | 15.31 GB | 0.01459 | **0.00739** | −49.4 % | not much sense: IQ4_XS is 0.33 GB larger with 45 % less KL (0.00408); attention template ¹ (lift, re-published 2026-11-29) |
-| Q3_K_XL | 15.18 GB | 0.01599 | **0.00874** | −45.3 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.00739), Q3_K_M is 1.1 GB smaller at about the same KL (0.00886); attention template ¹ (lift, re-published 2026-11-29) |
-| Q3_K_M | 14.07 GB | 0.01614 | **0.00886** | −45.1 % | attention template ¹ (lift, re-published 2026-11-29) |
-| IQ3_M | 13.33 GB | 0.01692 | **0.01240** | −26.7 % | attention template ¹ (lift, re-published 2026-11-29) |
-| IQ3_XS | 12.82 GB | 0.01946 | **0.01437** | −26.2 % | attention template ¹ (lift, re-published 2026-11-29) |
-| Q3_K_S | 12.44 GB | 0.03003 | **0.01605** | −46.6 % | attention template ¹ (full, re-published 2026-11-29) |
-| IQ3_XXS | 11.52 GB | 0.02690 | **0.02033** | −24.4 % | attention template ¹ (full, re-published 2026-11-29) |
-| Q2_K | 11.21 GB | 0.04667 | **0.03290** | −29.5 % | attention template ¹ (full, re-published 2026-11-29) |
-| IQ2_M | 10.53 GB | 0.05280 | **0.03505** | −33.6 % | attention template ¹ (full, re-published 2026-11-29) |
-| IQ2_S | 10.02 GB | 0.07416 | **0.04974** | −32.9 % | attention template ¹ (full, re-published 2026-11-29) |
-| IQ2_XS | 9.75 GB | 0.08137 | **0.05654** | −30.5 % | **smallest recommended — 12 GB cards**; attention template ¹ |
+| Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
+| Q6_K_L ² | 23.05 GB | 0.00074 | **0.00060** | −18.9 % | Q6_K with Q8_0 output/embed |
+| **Q6_K** ² | 22.43 GB | 0.00081 | **0.00067** | −17.0 % | **the eval reference tier** — every benchmark below was measured on the 2026-09 stock Q6_K |
+| Q5_K_L ² | 20.42 GB | 0.00137 | **0.00107** | −21.4 % |  |
+| Q5_K_M ² | 19.64 GB | 0.00143 | **0.00115** | −20.0 % |  |
+| Q5_K_S ² | 18.97 GB | 0.00157 | **0.00125** | −20.1 % |  |
+| Q4_K_L ² | 17.95 GB | 0.00405 | **0.00304** | −25.0 % |  |
+| **Q4_K_M** ⭐ ² | 17.01 GB | 0.00412 | **0.00311** | −24.4 % | ollama `:latest` — 24 GB cards |
+| IQ4_NL ² | 16.23 GB | 0.00496 | **0.00367** | −26.0 % |  |
+| Q4_K_S ² | 15.84 GB | 0.00481 | **0.00367** | −23.6 % |  |
+| IQ4_XS ² | 15.64 GB | 0.00504 | **0.00366** | −27.4 % | smallest 4-bit; attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_L ² | 15.31 GB | 0.01459 | **0.00714** | −51.1 % | not much sense: IQ4_XS is 0.33 GB larger with 49 % less KL (0.00366); attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_XL ² | 15.18 GB | 0.01599 | **0.00821** | −48.6 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.00714), Q3_K_M is 1.1 GB smaller at about the same KL (0.00834); attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_M ² | 14.07 GB | 0.01614 | **0.00834** | −48.3 % | attention template ¹ (lift, re-published 2026-11-29) |
+| IQ3_M ² | 13.33 GB | 0.01692 | **0.01154** | −31.8 % | attention template ¹ (lift, re-published 2026-11-29) |
+| IQ3_XS ² | 12.82 GB | 0.01946 | **0.01358** | −30.2 % | attention template ¹ (lift, re-published 2026-11-29) |
+| Q3_K_S ² | 12.44 GB | 0.03003 | **0.01409** | −53.1 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ3_XXS ² | 11.52 GB | 0.02690 | **0.01827** | −32.1 % | attention template ¹ (full, re-published 2026-11-29) |
+| Q2_K ² | 11.21 GB | 0.04667 | **0.03107** | −33.4 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ2_M ² | 10.53 GB | 0.05280 | **0.03301** | −37.5 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ2_S ² | 10.02 GB | 0.07416 | **0.04727** | −36.3 % | attention template ¹ (full, re-published 2026-11-29) |
+| IQ2_XS ² | 9.75 GB | 0.08137 | **0.05049** | −37.9 % | **smallest recommended — 12 GB cards**; attention template ¹ |
 | IQ2_XXS | 9.22 GB | 0.11417 | **0.07673** | −32.8 % | usable, needs anti-repetition sampling (set in the tag) — see the note above; attention template ¹ |
 
 KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better). The K-FAC column is the file published here; the middle column is what a plain `llama-quantize` + imatrix build of the same tier gives.
 
 ¹ These tiers keep the most error-sensitive attention tensors wider than a plain `llama-quantize` build (template: linear-attention qkv/gate IQ3_XXS, ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0). **full** = those tensors take the template types; **lift** = a tensor is only raised where the template has more bits (from IQ3_XS up the files already carry wider linear-attention tensors). ΔKL counts the template and K-FAC together. The template tiers were re-published on 2026-11-29 (IQ2_XS and IQ2_XXS were built with it).
+
+² The attention projections are K-FAC rounded too (attention factors collected on the same cache, windows, seed and cut as the MLP set; every attention tensor keeps the type it had, so the size is unchanged). Re-published 2026-11-29/30 on every tier where it lowered KL by more than 0.2 % (all of them except IQ2_XXS, which waits for its QAD run).
 
 ### Tensor names: re-download a file fetched on 2026-11-28 before the fix
 
