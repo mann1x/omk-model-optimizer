@@ -77,20 +77,24 @@ class Collector:
             self._bases[width] = HadamardBasis(width, block=self.block)
         return self._bases[width]
 
+    CHUNK = 8192
+
     def _add(self, name: str, x: torch.Tensor, expert: int, n_expert: int) -> None:
         x = x.detach().reshape(-1, x.shape[-1])
-        xd = x.double()
         if name not in self.sums:
             self.sums[name] = torch.zeros(n_expert, x.shape[-1], dtype=torch.float64, device=x.device)
             self.counts[name] = torch.zeros(n_expert, dtype=torch.int64, device=x.device)
             if name in self.folded:
                 self.fsums[name] = torch.zeros(n_expert, x.shape[-1], dtype=torch.float64, device=x.device)
-        self.sums[name][expert] += xd.square().sum(0)
         self.counts[name][expert] += x.shape[0]
-        if name in self.folded:
-            perm = self.folded[name][0]
-            xf = x.float()[:, perm.to(x.device)] if perm is not None else x.float()
-            self.fsums[name][expert] += self.basis(x.shape[-1]).fold(xf).double().square().sum(0)
+        # row chunks: a 4 x 16k cache batch of a 17k-wide input is 8.5 GiB as float64 (v6 cache OOM 2026-11-28)
+        perm = self.folded[name][0] if name in self.folded else None
+        for i in range(0, x.shape[0], self.CHUNK):
+            xc = x[i : i + self.CHUNK]
+            self.sums[name][expert] += xc.double().square().sum(0)
+            if name in self.folded:
+                xf = xc.float()[:, perm.to(x.device)] if perm is not None else xc.float()
+                self.fsums[name][expert] += self.basis(x.shape[-1]).fold(xf).double().square().sum(0)
 
     def _linear_hook(self, name: str):
         def hook(module, args):
@@ -244,6 +248,20 @@ def load(path: Path) -> dict:
     return rec
 
 
+# qwen35 (llama.cpp >= b12386) fuses these pairs; the QAD layout keeps them split (bm-903). Both halves project the same
+# input, so a split target's statistics ARE the fused tensor's (an AtomicChat imatrix remapped to the fused names).
+FUSED_OF = {"attn_qkv": "attn_qkv_gate", "attn_gate": "attn_qkv_gate", "ssm_beta": "ssm_beta_alpha",
+            "ssm_alpha": "ssm_beta_alpha"}
+
+
+def fused_name(g: str) -> str | None:
+    """``blk.N.attn_qkv.weight`` -> ``blk.N.attn_qkv_gate.weight`` (None for a tensor that is never fused)."""
+    parts = g.split(".")
+    if len(parts) == 4 and parts[0] == "blk" and parts[2] in FUSED_OF:
+        return ".".join([parts[0], parts[1], FUSED_OF[parts[2]], parts[3]])
+    return None
+
+
 def from_gguf(path: Path, layout: dict, llama_cpp: Path) -> dict:
     """A llama.cpp GGUF imatrix as an ``imatrix.pt`` record (by HF parameter name, through the layout).
 
@@ -263,16 +281,17 @@ def from_gguf(path: Path, layout: dict, llama_cpp: Path) -> dict:
     mapped = set()
     for g, t in sorted(layout["targets"].items()):
         p = t["src"]
-        if p is None or f"{g}.in_sum2" not in ten:
+        k = g if p is not None and f"{g}.in_sum2" in ten else fused_name(g) if p is not None else None
+        if k is None or f"{k}.in_sum2" not in ten:
             continue
-        c = np.asarray(ten[f"{g}.counts"].data, dtype=np.float64).reshape(-1)
-        sm = np.asarray(ten[f"{g}.in_sum2"].data, dtype=np.float64).reshape(c.shape[0], -1)
+        c = np.asarray(ten[f"{k}.counts"].data, dtype=np.float64).reshape(-1)
+        sm = np.asarray(ten[f"{k}.in_sum2"].data, dtype=np.float64).reshape(c.shape[0], -1)
         if t["colperm"] is not None:
             back = np.empty_like(sm)
             back[:, t["colperm"].long().numpy()] = sm
             sm = back
         e = {"sums": torch.from_numpy(sm), "counts": torch.from_numpy(np.rint(c).astype(np.int64))}
-        mapped |= {f"{g}.in_sum2", f"{g}.counts"}
+        mapped |= {f"{k}.in_sum2", f"{k}.counts"}
         if p in entries:
             o = entries[p]
             if o["sums"].shape != e["sums"].shape or not torch.equal(o["counts"], e["counts"]) or not torch.allclose(

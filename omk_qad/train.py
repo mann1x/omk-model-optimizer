@@ -806,6 +806,21 @@ def build_student(a, layout: dict):
             p.data = p.data.float()
             p.requires_grad_(True)
             fp_params.append(p)
+    # bm-903, owner 2026-11-30 "make sure the full QAD trains the attention layer": every quantized GGUF target must
+    # be trained. A target the layout cannot map (e.g. a merged tensor with two sources) would be export-only: trained
+    # in full precision, quantized only at export. Refused unless its class is --export-only on purpose (embedding).
+    untrained = sorted(g for g, t in layout["targets"].items()
+                       if t["type"] not in ("F32", "F16", "BF16") and t["mapping"] != "direct"
+                       and t.get("cls") not in export_only)
+    if untrained:
+        raise SystemExit(f"QAD_REFUSED {len(untrained)} quantized targets would NOT be trained (not direct-mapped), "
+                         f"e.g. {untrained[:4]}; rebuild the layout (omk_qad.layout keeps qwen35 merges split)")
+    census = collections.Counter()
+    for n, lat in latents.items():
+        if lat.segments:
+            census[layout["classes"].get(n, "?")] += lat.param.numel()
+    say("QAD_TRAINED " + ", ".join(f"{c} {v / 1e9:.3f}B" for c, v in sorted(census.items()))
+        + (f" | export-only classes: {sorted(export_only)}" if export_only else ""))
     if getattr(a, "imatrix", "") and a.imatrix != "none":
         from .imatrix import load as load_imatrix
         from .imatrix import mean_sq
@@ -1455,12 +1470,14 @@ def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, result
     del sd
 
 
-def seed_latents(src: str, latents, say) -> str:
-    """Start the routed gate_up latents from a K-FAC rounding instead of W0 (bm-892).
+def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
+    """Start latents from a K-FAC rounding instead of W0 (bm-892; dense / attention stems bm-903).
 
-    ``src`` holds ``omk_qad.kfac_round --save-latents`` files: ``layer_NN.pt`` with ``latent`` = W_adj [E, R, C] fp16
-    in GGUF order, which for Gemma-4 experts is the HF order (kfac_validate.identity_check). Every routed layer of the
-    student must have a file and every file a latent -- a partial seed would be a silent mix of two roundings.
+    ``src`` holds ``omk_qad.kfac_round --save-latents`` files: ``layer_NN.pt`` (routed gate_up, ``latent`` = W_adj
+    [E, R, C] fp16 in GGUF order, which for Gemma-4 experts is the HF order) and ``layer_NN.<stem>.pt`` for every other
+    rounded stem ([1, R, C], GGUF order), mapped back through the layout target ``blk.NN.<stem>.weight`` (rows /
+    colperm of a ``direct`` mapping; a merged or unsupported target is refused). Every layer of a seeded stem must have
+    a file and a seeded parameter must be covered entirely -- a partial seed would be a silent mix of two roundings.
     """
     import re
 
@@ -1473,25 +1490,64 @@ def seed_latents(src: str, latents, say) -> str:
     if not files:
         raise SystemExit(f"SEED_FAIL {src}: no layer_NN.pt")
     seen, mx, qt = set(), 0.0, set()
+    stems = collections.defaultdict(set)  # stem -> layers seeded
+    cover = {}  # dense param -> rows written
+    full_w = {}
     for f in files:
         ck = torch.load(f, map_location="cpu", weights_only=False)
-        j, w = int(ck["layer"]), ck["latent"]
-        n = by_layer.get(j)
-        if n is None or ck.get("stem", "ffn_gate_up_exps") != "ffn_gate_up_exps":
-            raise SystemExit(f"SEED_FAIL {f.name}: layer {j} stem {ck.get('stem')} has no gate_up latent here")
-        lat = latents[n]
-        if tuple(w.shape) != lat.shape or lat.basis is not None:
-            raise SystemExit(f"SEED_FAIL {f.name}: {tuple(w.shape)} vs latent {lat.shape} "
-                             f"(folded: {lat.basis is not None})")
-        mx = max(mx, (w.float() - lat.param.data.float().cpu()).abs().max().item())
-        lat.set_model_weight(w)
-        seen.add(j)
+        j, w, stem = int(ck["layer"]), ck["latent"], ck.get("stem", "ffn_gate_up_exps")
         qt.add(f"{ck.get('qtype')}/{ck.get('method')}")
+        if stem == "ffn_gate_up_exps":
+            n = by_layer.get(j)
+            if n is None:
+                raise SystemExit(f"SEED_FAIL {f.name}: layer {j} stem {stem} has no gate_up latent here")
+            lat = latents[n]
+            if tuple(w.shape) != lat.shape or lat.basis is not None:
+                raise SystemExit(f"SEED_FAIL {f.name}: {tuple(w.shape)} vs latent {lat.shape} "
+                                 f"(folded: {lat.basis is not None})")
+            mx = max(mx, (w.float() - lat.param.data.float().cpu()).abs().max().item())
+            lat.set_model_weight(w)
+            seen.add(j)
+            del w, ck
+            continue
+        if layout is None:
+            raise SystemExit(f"SEED_FAIL {f.name}: stem {stem} needs the layout to map GGUF -> HF")
+        g = f"blk.{j}.{stem}.weight"
+        t = layout["targets"].get(g)
+        if t is None or t["mapping"] != "direct" or t["src"] not in latents:
+            raise SystemExit(f"SEED_FAIL {f.name}: {g} is not a direct-mapped latent "
+                             f"({None if t is None else t['mapping']})")
+        p, lat = t["src"], latents[t["src"]]
+        x = w.float().reshape(-1, w.shape[-1])
+        if p not in full_w:
+            full_w[p] = lat.model_weight().cpu().reshape(-1, x.shape[1]).clone()
+            cover[p] = torch.zeros(full_w[p].shape[0], dtype=torch.bool)
+        rows = t["rows"].long()
+        if x.shape[0] != rows.numel():
+            raise SystemExit(f"SEED_FAIL {f.name}: {x.shape[0]} rows vs layout {rows.numel()} ({g})")
+        if t["colperm"] is not None:  # GGUF columns = HF columns[colperm] -> back to the HF order
+            x = x[:, torch.argsort(t["colperm"].long())]
+        mx = max(mx, (x - full_w[p][rows]).abs().max().item())
+        full_w[p][rows] = x
+        cover[p][rows] = True
+        stems[stem].add(j)
         del w, ck
-    missing = sorted(set(by_layer) - seen)
-    if missing:
-        raise SystemExit(f"SEED_FAIL {src}: routed layers without a seed file: {missing}")
-    what = f"{src}: {len(seen)} gate_up latents <- K-FAC {','.join(sorted(qt))} W_adj (max|W_adj-W0| {mx:.4g})"
+    for p, wf in full_w.items():
+        if not bool(cover[p].all()):
+            raise SystemExit(f"SEED_FAIL {p}: seed covers {int(cover[p].sum())}/{cover[p].numel()} rows")
+        latents[p].set_model_weight(wf.reshape(latents[p].shape))
+    if seen:
+        missing = sorted(set(by_layer) - seen)
+        if missing:
+            raise SystemExit(f"SEED_FAIL {src}: routed layers without a seed file: {missing}")
+    for stem, js in stems.items():
+        pat = re.compile(rf"blk\.(\d+)\.{re.escape(stem)}\.weight$")
+        want = {int(m.group(1)) for g in layout["targets"] if (m := pat.match(g))}
+        if js != want:
+            raise SystemExit(f"SEED_FAIL {src}: {stem} seeded for {len(js)} layers, the layout has {len(want)}")
+    what = (f"{src}: {len(seen)} gate_up latents + {len(full_w)} dense/attention latents "
+            f"({', '.join(f'{k} x{len(v)}' for k, v in sorted(stems.items()))}) <- K-FAC {','.join(sorted(qt))} W_adj "
+            f"(max|W_adj-W0| {mx:.4g})")
     say(f"SEED_LATENTS {what}")
     return what
 
@@ -2137,7 +2193,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             load_state(src, latents, student, None, weights_only=True)
             origin["init_from"] = src
         elif a.init_latents:  # a QAD that starts at a K-FAC rounding, not at W0 (the export gate must reproduce it)
-            origin["init_from"] = seed_latents(a.init_latents, latents, say)
+            origin["init_from"] = seed_latents(a.init_latents, latents, say, layout)
         elif bf16 and (meta["args"].get("teacher_gguf") or not same_model(meta["args"]["model"], a.model)):
             # another teacher: KL is the gap, not ~0. With --teacher-gguf the cache's --model only gave the tokenizer
             # (bm-889: the 31B GGUF cache carries the 26B student's dir there and would have failed the gate)

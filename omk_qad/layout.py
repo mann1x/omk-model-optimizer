@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -183,6 +184,11 @@ def _converter_pass(
 
     class ProbeModel(base_cls):  # type: ignore[misc, valid-type]
         model_arch = base_cls.model_arch
+        # bm-903: keep llama.cpp >= b12386's qwen35 shared-input merges (attn_qkv_gate = attn_qkv|attn_gate,
+        # ssm_beta_alpha = ssm_beta|ssm_alpha) SPLIT: a merged target has two source tensors, which the layout
+        # cannot map (it left 4.05B linear-attention params untrained). Rows quantize independently, so split and
+        # merged are the same bytes; the split names are what older loaders read and b12386 still loads.
+        _SHARED_INPUT_MERGES = ()
         no_mtp = not mtp  # MTP tensors present -> the converter maps them to blk.<n_layer>.nextn.*
 
         def index_tensors(self, remote_hf_model_id=None):
@@ -397,8 +403,11 @@ def retype(layout: dict, cls_types: dict[str, str]) -> dict:
 
 def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None = None,
                 overrides: dict[str, str] | None = None, regex: dict[str, str] | None = None,
-                mtp_type: str = DEFAULT_MTP_TYPE, allow_low: bool = False) -> dict:
+                mtp_type: str = DEFAULT_MTP_TYPE, allow_low: bool = False, ref: dict[str, str] | None = None) -> dict:
     """The layout for one preset: ``fixed`` classes at their trained format, everything else per llama.cpp.
+
+    ``ref`` (GGUF name -> type, from :func:`ref_types`) pins every named tensor to the type a published GGUF carries:
+    it wins over fixed / overrides / regex / floors, and the plan is refused unless it reproduces ``ref`` exactly.
 
     ``rest`` is the llama.cpp ftype whose rules plan the non-fixed tensors (or ``bolt`` = Q8_0 rest);
     ``overrides`` force a type per census class, ``regex`` per GGUF-name pattern. Precedence (llama.cpp applies
@@ -407,8 +416,8 @@ def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None =
     """
     t0 = time.time()
     fixed = DEFAULT_FIXED if fixed is None else fixed
-    if not fixed:
-        raise SystemExit("no fixed class: a pure llama.cpp mix is not a QAD layout (set --fixed)")
+    if not fixed and not ref:
+        raise SystemExit("no fixed class: a pure llama.cpp mix is not a QAD layout (set --fixed or --ref)")
     rest_ftype = REST_ALIASES.get(rest.lower(), rest.upper())
     lc = probe["llama_cpp"]
     fixed = {c: _check_type(t, lc) for c, t in fixed.items()}
@@ -419,13 +428,14 @@ def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None =
     if set(fixed) & set(overrides):
         raise SystemExit(f"classes both fixed and overridden: {sorted(set(fixed) & set(overrides))}")
     shapes, source, classes = probe["shapes"], probe["source"], probe["classes"]
-    exact: dict[str, str] = {}
+    exact: dict[str, str] = {g: _check_type(t, lc) for g, t in (ref or {}).items()
+                             if g in shapes and len(shapes[g]) >= 2}
     for table in (fixed, overrides):
         for g in shapes:
             p = source.get(g)
             if p is not None and classes.get(p) in table and len(shapes[g]) >= 2 and g not in exact:
                 exact[g] = table[classes[p]]
-    if not any(classes.get(source.get(g)) in fixed for g in exact):
+    if not ref and not any(classes.get(source.get(g)) in fixed for g in exact):
         raise SystemExit(f"no tensor of the fixed classes {sorted(fixed)} exists in this model")
     if any(t in TERNARY_TYPES for t in regex.values()):
         raise SystemExit("ternary types are set per class (--fixed / --override), not by --override-regex")
@@ -447,6 +457,10 @@ def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None =
     missing = sorted(set(shapes) - set(plan))
     if missing:
         raise SystemExit(f"llama-quantize plan lacks {len(missing)} tensors, e.g. {missing[:5]}")
+    if ref:
+        off = [(g, plan[g], t) for g, t in ref.items() if g in plan and plan[g].upper() != t.upper()]
+        if off:
+            raise SystemExit(f"RUN_REFUSED layout: the plan differs from --ref on {len(off)} tensors, e.g. {off[:5]}")
 
     targets = {}
     for g, shape in shapes.items():
@@ -482,6 +496,7 @@ def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None =
         "sizes_mib": sizes,
         "hadamard_block": block,
         "allow_low_bits": bool(allow_low),
+        "ref": bool(ref),
         "seconds": round(probe["seconds"] + time.time() - t0, 1),
     }
     low = low_bit_violations(layout, allow_low)
@@ -500,6 +515,43 @@ def build_layout(model_dir: Path, llama_cpp: Path, rest: str = "IQ2_M", fixed: d
         return plan_layout(probe, rest, fixed, overrides, regex, mtp_type)
     finally:
         probe["sparse"].unlink(missing_ok=True)
+
+
+MERGED_STEMS = {"attn_qkv_gate": ("attn_qkv", "attn_gate"), "ssm_beta_alpha": ("ssm_beta", "ssm_alpha")}
+
+
+def ref_types(ref_gguf: Path, llama_cpp: Path, names) -> dict[str, str]:
+    """Per-tensor types of a published GGUF, keyed by the probe's GGUF names (``names``).
+
+    A file written with split names (attn_qkv + attn_gate, ssm_beta + ssm_alpha: older loaders) maps onto the merged
+    names llama.cpp >= b12386 converts to; the two halves must carry the same type. Every name must be found and every
+    tensor of the file used, else refused: a --ref layout reproduces the file or is not made.
+    """
+    sys.path.insert(0, str(Path(llama_cpp) / "gguf-py"))
+    from gguf import GGUFReader
+
+    pub = {t.name: t.tensor_type.name for t in GGUFReader(str(ref_gguf)).tensors}
+    out, used, bad = {}, set(), []
+    for g in names:
+        m = re.match(r"(blk\.\d+)\.(attn_qkv_gate|ssm_beta_alpha)\.weight$", g)
+        if m and g not in pub:
+            parts = [f"{m.group(1)}.{p}.weight" for p in MERGED_STEMS[m.group(2)]]
+            ts = [pub.get(x) for x in parts]
+            if None in ts or ts[0] != ts[1]:
+                bad.append((g, ts))
+                continue
+            out[g] = ts[0]
+            used.update(parts)
+        elif g in pub:
+            out[g] = pub[g]
+            used.add(g)
+        else:
+            bad.append((g, "not in --ref"))
+    extra = sorted(set(pub) - used)
+    if bad or extra:
+        raise SystemExit(f"RUN_REFUSED --ref {ref_gguf}: {len(bad)} layout tensors unmapped (e.g. {bad[:3]}), "
+                         f"{len(extra)} --ref tensors unused (e.g. {extra[:3]})")
+    return out
 
 
 def summary(layout: dict) -> dict:
@@ -546,6 +598,9 @@ def main() -> None:
     ap.add_argument("--override", default="", help="class=type pairs for non-fixed classes, e.g. linear_attn=q4_k")
     ap.add_argument("--override-regex", action="append", default=[],
                     help="GGUF-name regex=type (repeatable), e.g. 'attn_v\\.weight$=q6_k'")
+    ap.add_argument("--ref", type=Path, default=None,
+                    help="published GGUF whose per-tensor types the layout reproduces exactly (wins over --fixed / "
+                         "--override / --override-regex; refused unless every tensor matches)")
     ap.add_argument("--no-mtp", action="store_true", help="leave the MTP (nextn) head out even if declared")
     ap.add_argument("--mtp-type", default=DEFAULT_MTP_TYPE, help="type of the MTP head tensors, or 'rest'")
     ap.add_argument("--compare", default="", help="comma list of rest presets: print a size table, save --rest only")
@@ -557,6 +612,7 @@ def main() -> None:
     regex = dict(r.rsplit("=", 1) for r in a.override_regex)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     probe = probe_model(a.model, a.llama_cpp, a.out.parent, not a.no_mtp)
+    ref = ref_types(a.ref, a.llama_cpp, probe["shapes"]) if a.ref else None
     try:
         if a.compare:
             rows = []
@@ -566,7 +622,8 @@ def main() -> None:
                 types = Counter(t["type"] for t in lay["targets"].values() if t["cls"] not in fixed)
                 rows.append(f"{rest:8s} {gb:7.2f} GB   rest types: {dict(types.most_common())}")
             print("\n".join(rows))
-        layout = plan_layout(probe, a.rest, fixed, overrides, regex, a.mtp_type, a.allow_low_attention)
+        layout = plan_layout(probe, a.rest, fixed, overrides, regex, a.mtp_type,
+                             a.allow_low_attention or bool(ref), ref)
     finally:
         probe["sparse"].unlink(missing_ok=True)
     if a.out.exists():  # a layout may be in use by a run (its identity names this file): never replaced by another

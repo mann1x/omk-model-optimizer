@@ -52,9 +52,13 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_kquant_native.py": ("kernels", "kquant", "kfac"),  # Q4_K / Q5_K / Q6_K CUDA encoders (bm-901)
     "test_kfac_round_ggml.py": ("kfac", "kernels"),
     "test_kfac_cpu.py": ("kfac",),
+    "test_kfac_dense_cpu.py": ("kfac",),
+    "test_kfac_attn_cpu.py": ("kfac",),
     "test_seed_latents.py": ("kfac", "qad"),
     "test_ternary.py": ("ternary",),
     "test_layout_floors.py": ("layout",),
+    "test_layout_ref.py": ("layout",),
+    "test_imatrix_fused.py": ("imatrix", "qad"),
     "test_losses.py": ("losses",),
     "test_qad_cpu.py": ("qad",),
     "test_run_safety_cpu.py": ("qad", "runctl"),

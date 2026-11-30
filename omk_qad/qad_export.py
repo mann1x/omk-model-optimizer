@@ -130,6 +130,11 @@ def converter_names(base_cls, model_dir: Path, gguf, no_mtp: bool) -> set[str]:
     import os
 
     class NamesOnly(base_cls):  # type: ignore[misc, valid-type]
+        # bm-903: keep llama.cpp >= b12386's qwen35 shared-input merges (attn_qkv_gate = attn_qkv|attn_gate,
+        # ssm_beta_alpha = ssm_beta|ssm_alpha) SPLIT: a merged target has two source tensors, which the layout
+        # cannot map (it left 4.05B linear-attention params untrained). Rows quantize independently, so split and
+        # merged are the same bytes; the split names are what older loaders read and b12386 still loads.
+        _SHARED_INPUT_MERGES = ()
         model_arch = base_cls.model_arch
 
     NamesOnly.no_mtp = no_mtp
@@ -210,6 +215,11 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
 
     class LiveModel(base_cls):  # type: ignore[misc, valid-type]
         model_arch = base_cls.model_arch
+        # bm-903: keep llama.cpp >= b12386's qwen35 shared-input merges (attn_qkv_gate = attn_qkv|attn_gate,
+        # ssm_beta_alpha = ssm_beta|ssm_alpha) SPLIT: a merged target has two source tensors, which the layout
+        # cannot map (it left 4.05B linear-attention params untrained). Rows quantize independently, so split and
+        # merged are the same bytes; the split names are what older loaders read and b12386 still loads.
+        _SHARED_INPUT_MERGES = ()
         no_mtp = not any(n.startswith("mtp.") for n in names)  # model.mtp (omk_qad.mtp) -> blk.<n>.nextn.*
 
         def index_tensors(self, remote_hf_model_id=None):

@@ -36,7 +36,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -60,9 +62,40 @@ STEMS = {
     "ffn_gate": ("dense_mlp_in_A", "dense_gate_G", False),
     "ffn_up": ("dense_mlp_in_A", "dense_up_G", False),
     "ffn_down": ("dense_down_A", "dense_down_G", False),
+    # attention (omk_qad.kfac --groups attn; 2026-11-29): factors in HF order, mapped to GGUF order by hf_perm.
+    # Linear attention (Qwen3.5 GatedDeltaNet) in linear layers, full attention in the others; a stem a layer does
+    # not have is skipped for that layer.
+    "attn_qkv_gate": ("attn_in_A", "attn_qkvz_G", False),
+    "ssm_beta_alpha": ("attn_in_A", "attn_ba_G", False),
+    "ssm_out": ("attn_out_A", "attn_out_G", False),
+    "attn_q": ("attn_in_A", "attn_q_G", False),
+    "attn_k": ("attn_in_A", "attn_k_G", False),
+    "attn_v": ("attn_in_A", "attn_v_G", False),
+    "attn_output": ("attn_out_A", "attn_out_G", False),
+    # the split names older loaders / the published v6 files use (v6_unmerge.py: a byte slice of whole rows, so each
+    # half can carry its own type): W0, the imatrix and the permutation come from the merged tensor, G is the
+    # matching block of the fused G (the cross terms between the halves are not seen by a separate rounding)
+    "attn_qkv": ("attn_in_A", "attn_qkvz_G", False),
+    "attn_gate": ("attn_in_A", "attn_qkvz_G", False),
+    "ssm_beta": ("attn_in_A", "attn_ba_G", False),
+    "ssm_alpha": ("attn_in_A", "attn_ba_G", False),
 }
+ATTN_STEMS = ["attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output",
+              "attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"]
+# split stem -> (merged GGUF stem, which half); the first half's row count is read from the --ref tensor
+SPLIT_OF = {"attn_qkv": ("attn_qkv_gate", 0), "attn_gate": ("attn_qkv_gate", 1),
+            "ssm_beta": ("ssm_beta_alpha", 0), "ssm_alpha": ("ssm_beta_alpha", 1)}
+SPLIT_FIRST = {"attn_qkv_gate": "attn_qkv", "ssm_beta_alpha": "ssm_beta"}
+# GGUF stem -> (which axis llama.cpp may have permuted, the HF projections concatenated along it, in order)
+HF_SOURCES = {"attn_qkv_gate": ("rows", ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z"]),
+              "ssm_beta_alpha": ("rows", ["linear_attn.in_proj_b", "linear_attn.in_proj_a"]),
+              "ssm_out": ("cols", ["linear_attn.out_proj"]),
+              "attn_q": ("rows", ["self_attn.q_proj"]), "attn_k": ("rows", ["self_attn.k_proj"]),
+              "attn_v": ("rows", ["self_attn.v_proj"]), "attn_output": ("cols", ["self_attn.o_proj"])}
 STEM_SETS = {"gate_up": ["ffn_gate_up_exps"], "routed": ["ffn_gate_up_exps", "ffn_down_exps"], "all": list(STEMS),
-             "down_dense": ["ffn_down_exps", "ffn_gate", "ffn_up", "ffn_down"]}  # on top of a gate_up-rounded --ref
+             "down_dense": ["ffn_down_exps", "ffn_gate", "ffn_up", "ffn_down"],  # on top of a gate_up-rounded --ref
+             "dense": ["ffn_gate", "ffn_up", "ffn_down"],  # a dense / hybrid model (Qwen3.5-3.8 qwen35): no experts
+             "attn": ATTN_STEMS}  # the attention projections (factors from omk_qad.kfac --groups attn)
 METHODS = ("rtn", "gptq")
 # Encoded by libggml (ggml_quantize_chunk, the code llama-quantize runs); need --llama-cpp: IQ1_S / IQ1_M only.
 # Every other llama.cpp type a published ladder puts on an MLP tensor has a project CUDA kernel, byte-identical to
@@ -164,6 +197,8 @@ def layer_qtypes(qtype: str, ref: Gguf | None, layers: list[int], stems: list[st
     out = {}
     for j in layers:
         for stem in stems:
+            if f"blk.{j}.{stem}.weight" not in ref.t and stem in ATTN_STEMS:
+                continue  # linear vs full attention: the other kind's stems are absent from this layer
             t = ref.t[f"blk.{j}.{stem}.weight"].tensor_type.name
             if t not in QTYPES:
                 raise SystemExit(f"KFACR_FAIL --ref layer {j} {stem} is {t}: not a type this rounder encodes "
@@ -181,8 +216,11 @@ def load_imatrix(path: str, layers: list[int], stems: list[str] | None = None) -
     out = {}
     for j in layers:
         for stem in stems or [STEM]:
-            c = np.asarray(t[f"blk.{j}.{stem}.weight.counts"].data, dtype=np.float64).reshape(-1, 1)  # [E, 1]
-            s = np.asarray(t[f"blk.{j}.{stem}.weight.in_sum2"].data, dtype=np.float64).reshape(c.shape[0], -1)
+            name = SPLIT_OF.get(stem, (stem,))[0]  # a split half reads its merged tensor's entry (one shared input)
+            if f"blk.{j}.{name}.weight.counts" not in t and stem in ATTN_STEMS:
+                continue
+            c = np.asarray(t[f"blk.{j}.{name}.weight.counts"].data, dtype=np.float64).reshape(-1, 1)  # [E, 1]
+            s = np.asarray(t[f"blk.{j}.{name}.weight.in_sum2"].data, dtype=np.float64).reshape(c.shape[0], -1)
             m = s / np.maximum(c, 1.0)  # [E, C]; the dense tensors have E = 1
             m[(c == 0)[:, 0]] = 1.0
             out[(j, stem)] = torch.from_numpy(m.astype(np.float32))
@@ -196,14 +234,14 @@ def factors_of(path: Path, device, stems: list[str] | None = None) -> dict:
     the positions the dense factors sum over; ``meta`` the layer meta.
     """
     f = torch.load(path, map_location="cpu", weights_only=False)
-    out = {"n": f["n"].double(), "meta": f["meta"], "dense_n": f.get("dense_n")}
+    out = {"n": f["n"].double(), "meta": f["meta"], "dense_n": f.get("dense_n"), "attn_n": f.get("attn_n")}
     for stem in stems or [STEM]:
         for k in STEMS[stem][:2]:
             if k in out:
                 continue
             if k not in f:
                 raise SystemExit(f"KFACR_FAIL {path.name} has no {k} (collect with omk_qad.kfac --dense for the "
-                                 f"dense MLP; the routed down needs dn_A)")
+                                 f"dense MLP, --groups attn for the attention; the routed down needs dn_A)")
             t = f[k].to(device).float()
             s = f[k + "_scale"].to(device).float()
             if STEMS[stem][2]:  # routed: scale per expert, G may be diagonal [E, R]
@@ -211,6 +249,86 @@ def factors_of(path: Path, device, stems: list[str] | None = None) -> dict:
             else:
                 out[k] = t[None] * s
     return out
+
+
+class HfWeights:
+    """The HF checkpoint the factors were collected on (its safetensors index), one tensor at a time."""
+
+    def __init__(self, model_dir: str):
+        """Index ``model_dir``'s safetensors shards."""
+        self.dir = Path(model_dir)
+        idx = self.dir / "model.safetensors.index.json"
+        if idx.exists():
+            self.map = json.loads(idx.read_text())["weight_map"]
+        else:
+            from safetensors import safe_open
+
+            with safe_open(str(self.dir / "model.safetensors"), "pt") as fh:
+                self.map = dict.fromkeys(fh.keys(), "model.safetensors")
+
+    def get(self, layer: int, name: str) -> torch.Tensor:
+        """float32 ``…layers.<layer>.<name>.weight`` (the text model's: a vision tower's layers are skipped)."""
+        from safetensors import safe_open
+
+        suf = f"layers.{layer}.{name}.weight"
+        keys = [k for k in self.map
+                if k.endswith(suf) and (k == suf or k[: -len(suf)].endswith(".")) and "visual" not in k]
+        if len(keys) != 1:
+            raise SystemExit(f"KFACR_FAIL {self.dir}: {len(keys)} tensors end in {suf}: {keys[:4]}")
+        with safe_open(str(self.dir / self.map[keys[0]]), "pt") as fh:
+            return fh.get_tensor(keys[0]).float()
+
+
+def hf_perm(w_gguf: torch.Tensor, w_hf: torch.Tensor) -> torch.Tensor:
+    """Idx [R] with ``w_gguf[i] == w_hf[idx[i]]`` bit for bit: the row permutation llama.cpp's converter applied.
+
+    The BF16 GGUF holds the very bf16 values of the checkpoint, so every row has exactly one exact match; anything
+    else (a missing row, two GGUF rows on one HF row) is refused rather than guessed.
+    """
+    if w_gguf.shape != w_hf.shape:
+        raise SystemExit(f"KFACR_FAIL hf_perm: GGUF {tuple(w_gguf.shape)} vs HF {tuple(w_hf.shape)}")
+    g = w_gguf.contiguous().numpy().view(np.uint8).reshape(w_gguf.shape[0], -1)
+    h = w_hf.contiguous().numpy().view(np.uint8).reshape(w_hf.shape[0], -1)
+    pos = {h[i].tobytes(): i for i in range(h.shape[0])}
+    if len(pos) != h.shape[0]:
+        raise SystemExit("KFACR_FAIL hf_perm: the HF tensor has duplicate rows (permutation ambiguous)")
+    idx = [pos.get(g[i].tobytes(), -1) for i in range(g.shape[0])]
+    if min(idx) < 0 or len(set(idx)) != len(idx):
+        raise SystemExit(f"KFACR_FAIL hf_perm: {sum(i < 0 for i in idx)} GGUF rows have no exact HF match")
+    return torch.tensor(idx, dtype=torch.long)
+
+
+_PERM: dict = {}  # (id(hf), layer, merged stem) -> idx: both halves of a split tensor share one match
+
+
+def to_gguf_order(stem: str, w0: torch.Tensor, hf: HfWeights, layer: int, a: torch.Tensor, g: torch.Tensor,
+                  rows: slice | None = None):
+    """The attention factors of ``stem`` (HF order) reordered to the GGUF tensor ``w0`` [R, C]: (A, G, moved).
+
+    ``stem`` is a merged / unsplit GGUF stem and ``w0`` its whole tensor; ``rows`` selects a split half's rows (its G
+    is then the matching block of the fused G).
+    """
+    axis, parts = HF_SOURCES[stem]
+    key = (id(hf), layer, stem)
+    if key not in _PERM:
+        w_hf = torch.cat([hf.get(layer, p) for p in parts], 0)
+        if len(_PERM) > 8:
+            _PERM.clear()
+        # the output projection: its INPUT columns (value heads) are the reordered axis
+        _PERM[key] = hf_perm(w0, w_hf) if axis == "rows" else hf_perm(w0.T, w_hf.T)
+    idx = _PERM[key]
+    if axis == "rows":
+        start = rows.start if rows is not None else 0
+        if rows is not None:
+            idx = idx[rows]
+        moved = int((idx != torch.arange(start, start + len(idx))).sum())
+        idx = idx.to(g.device)
+        return a, g[idx][:, idx], moved
+    if rows is not None:
+        raise SystemExit(f"KFACR_FAIL {stem}: a column-permuted stem has no split halves")
+    moved = int((idx != torch.arange(len(idx))).sum())
+    idx = idx.to(a.device)
+    return a[idx][:, idx], g, moved
 
 
 def encode_decode(qtype: str, x: torch.Tensor, imp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -395,6 +513,10 @@ def main(argv=None) -> None:
                     "re-encoding it block by block reproduces the payload -- the seed of a QAD that starts at this "
                     "rounding instead of W0 (bm-892)")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--control", default="", help="run-control file (run | pause | drain, or SIGUSR2 / SIGUSR1 / "
+                    "SIGTERM): checked between layers. With --out the work goes to OUT.partial plus a per-layer "
+                    "progress file OUT.partial.json, so a drained or killed run relaunched with the same command "
+                    "resumes at the first unfinished layer; OUT appears only when every layer is done")
     a = ap.parse_args(argv)
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -423,6 +545,9 @@ def main(argv=None) -> None:
         if a.experts:
             raise SystemExit("KFACR_FAIL --experts is a smoke option; no --out with it")
     imat = load_imatrix(a.imatrix, layers, stems)
+    hfw = None
+    if any(st in ATTN_STEMS for st in stems):
+        hfw = HfWeights(json.loads((fdir / "meta.json").read_text())["args"]["model"])
     meta0 = torch.load(fdir / f"layer_{layers[0]:02d}.pt", map_location="cpu", weights_only=False)["meta"]
     n_scored = float(meta0["scored"])
     rep = {"factors": str(fdir), "base": a.base, "imatrix": a.imatrix, "qtype": a.qtype, "stems": stems,
@@ -431,43 +556,93 @@ def main(argv=None) -> None:
     print(f"KFACR_START {a.qtype} {a.method}{f'+ste{a.ste}' if a.ste else ''} stems {stems} layers {layers} "
           f"factors {fdir} "
           f"ref {a.ref} out {a.out}", flush=True)
-    if a.out:
-        t0 = time.time()
-        shutil.copyfile(a.ref, a.out)
-        print(f"copied {a.ref} -> {a.out} in {time.time() - t0:.0f}s", flush=True)
     t_all = time.time()
     tot = {"rtn": [0.0, 0.0, 0.0], a.method: [0.0, 0.0, 0.0], "final": [0.0, 0.0, 0.0]}
     tot_stem = {st: {k: [0.0, 0.0, 0.0] for k in tot} for st in stems}
+    work = a.out + ".partial" if a.out else None  # resumable: per-layer progress beside it, renamed to OUT at the end
+    prog_path = Path(work + ".json") if work else None
+    ident = {k: str(getattr(a, k)) for k in ("factors", "base", "imatrix", "qtype", "ref", "stems", "method", "damp",
+                                              "ste", "lr", "layers")}
+    done: set[int] = set()
+    if work and Path(work).exists() and prog_path.exists():
+        prog = json.loads(prog_path.read_text())
+        if prog.get("identity") != ident:
+            raise SystemExit(f"KFACR_FAIL {work} belongs to another run: {prog.get('identity')} != {ident}")
+        done = {int(j) for j in prog["done"]}
+        rep["per_layer"] = {int(k): v for k, v in prog["per_layer"].items()}
+        tot, tot_stem = prog["tot"], prog["tot_stem"]
+        print(f"KFACR_RESUME {len(done)}/{len(layers)} layers already in {work}", flush=True)
+    elif work:
+        t0 = time.time()
+        shutil.copyfile(a.ref, work)
+        print(f"copied {a.ref} -> {work} in {time.time() - t0:.0f}s", flush=True)
+    ctl = None
+    if a.control:
+        from .runctl import Control as RunControl
+
+        ctl = RunControl(a.control, name=f"kfac_round {Path(a.out or a.qtype).name}",
+                         log=lambda m: print(m, flush=True))
+
+    def save_progress() -> None:
+        if not work:
+            return
+        flush_payloads(work)  # the layer's tensors reach the disk before the progress file claims them
+        tmp = prog_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"identity": ident, "done": sorted(done), "per_layer": rep["per_layer"],
+                                   "tot": tot, "tot_stem": tot_stem}))
+        os.replace(tmp, prog_path)
+
     for j in layers:
-        if a.out:
-            flush_payloads(a.out)  # the previous layer's tensors reach the disk (0.5 s; a re-open was 17 s)
-        fac = factors_of(fdir / f"layer_{j:02d}.pt", device, stems)
+        if j in done:
+            continue
+        if ctl is not None and ctl.boundary() == "drain":
+            print(f"KFACR_DRAINED {len(done)}/{len(layers)} layers in {work}; relaunch the same command to resume",
+                  flush=True)
+            sys.exit(75)
+        lstems = [st for st in stems if (j, st) in qtypes]  # a hybrid layer has one attention kind
+        fac = factors_of(fdir / f"layer_{j:02d}.pt", device, lstems)
         if int(fac["meta"]["scored"]) != int(n_scored):
             raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
         rep["per_layer"][j] = {"stems": {}}
-        for stem in stems:
+        for stem in lstems:
             t0 = time.time()
             qt = qtypes[(j, stem)]
             a_key, g_key, routed = STEMS[stem]
-            w0_all = torch.from_numpy(base.dequant(j, stem))  # [E, R, C] float32 (dense: [R, C])
+            merged, part = SPLIT_OF.get(stem, (stem, None))
+            w0_all = torch.from_numpy(base.dequant(j, merged))  # [E, R, C] float32 (dense: [R, C])
+            rows = None
+            if part is not None:  # a split half: rows of the merged base tensor
+                if ref is None:
+                    raise SystemExit(f"KFACR_FAIL {stem} (a split half) needs --ref for its row count")
+                r1 = int(ref.t[f"blk.{j}.{SPLIT_FIRST[merged]}.weight"].shape[1])
+                rows = slice(0, r1) if part == 0 else slice(r1, w0_all.shape[0])
+            w0_merged = w0_all
+            if rows is not None:
+                w0_all = w0_all[rows]
             if w0_all.dim() == 2:
                 w0_all = w0_all[None]
             group = group_of(w0_all.shape[2])
             n_exp = w0_all.shape[0] if not a.experts else min(a.experts, w0_all.shape[0])
             if routed:
                 w_e = (fac["n"] / n_scored).tolist()  # weight of each expert's quadratic in the per-scored-token mean
+            elif stem in ATTN_STEMS:
+                w_e = [float(fac["attn_n"] or n_scored) / n_scored]  # the attention sees every position too
             else:
                 w_e = [float(fac["dense_n"] or n_scored) / n_scored]  # the dense MLP sees every position
             acc = {k: [0.0, 0.0, 0.0] for k in ("rtn", a.method, "final")}
             payloads, match, ste_steps, ste_gain, floored = [], 0, [], 0.0, 0
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
-            save_lat = bool(a.save_latents) and stem == STEM  # the trainer seeds the gate_up only (seed_latents)
+            save_lat = bool(a.save_latents)  # every rounded stem: train.seed_latents maps it back through the layout
             lat_out = [] if save_lat else None
             latent_dtype = torch.float16 if save_lat else None  # a saved seed must re-encode to this very payload
             for e in range(n_exp):
                 w0 = w0_all[e].to(device)
                 a_e, g_e = fac[a_key][e], fac[g_key][e]
+                if stem in ATTN_STEMS:
+                    a_e, g_e, moved = to_gguf_order(merged, w0_merged, hfw, j, a_e, g_e, rows)
+                    if moved:
+                        print(f"KFACR_PERM layer {j} {stem}: {moved} rows/cols reordered HF -> GGUF", flush=True)
                 imp = imat[(j, stem)][e].to(device)
                 p_rtn, q_rtn, _ = rtn_expert(w0, imp, qt)
                 terms = loss_terms(q_rtn - w0, a_e, g_e)
@@ -482,8 +657,9 @@ def main(argv=None) -> None:
                 else:
                     p_m, q_m, latent = p_rtn, q_rtn, w0
                 terms = loss_terms(q_m - w0, a_e, g_e)
-                for i in range(3):
-                    acc[a.method][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
+                if a.method != "rtn":  # acc["rtn"] IS acc[a.method] then: it was counted twice (rtn 2x, final 0.5x)
+                    for i in range(3):
+                        acc[a.method][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
                 p_f, q_f, full_f = p_m, q_m, terms[0]
                 if a.ste:
                     p_s, q_s, full_s, step = ste_refine(latent, w0, a_e, g_e, imp, qt, a.ste, a.lr)
@@ -515,13 +691,13 @@ def main(argv=None) -> None:
                     tot[k][i] += acc[k][i]
                     tot_stem[stem][k][i] += acc[k][i]
             if a.out:
-                write_payload(a.out, j, np.concatenate(payloads), stem)
+                write_payload(work, j, np.concatenate(payloads), stem)
             if lat_out is not None:
                 Path(a.save_latents).mkdir(parents=True, exist_ok=True)
-                lp = Path(a.save_latents) / f"layer_{j:02d}.pt"
+                lp = Path(a.save_latents) / (f"layer_{j:02d}.pt" if stem == STEM else f"layer_{j:02d}.{stem}.pt")
                 if lp.exists():
                     raise SystemExit(f"KFACR_FAIL {lp} exists (never overwritten)")
-                torch.save({"stem": STEM, "layer": j, "qtype": qt, "method": a.method, "ref": a.ref,
+                torch.save({"stem": stem, "layer": j, "qtype": qt, "method": a.method, "ref": a.ref,
                             "latent": torch.stack(lat_out)}, lp)  # [E, R, C] fp16, GGUF tensor order
             r, m, f = out_j["rtn"]["kfac"], out_j[a.method]["kfac"], out_j["final"]["kfac"]
             print(f"KFACR_LAYER {j} {stem} {qt} {time.time() - t0:.0f}s experts {n_exp} kfac rtn {r:.5f} {a.method} "
@@ -535,6 +711,8 @@ def main(argv=None) -> None:
             del w0_all
         del fac
         torch.cuda.empty_cache()
+        done.add(j)
+        save_progress()
     rep["total"] = {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in tot.items()}
     rep["total_by_stem"] = {st: {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in ts.items()}
                             for st, ts in tot_stem.items()}
@@ -545,7 +723,9 @@ def main(argv=None) -> None:
         Path(a.report).write_text(json.dumps(rep, indent=1))
     r, f = rep["total"]["rtn"]["kfac"], rep["total"]["final"]["kfac"]
     if a.out:
-        flush_payloads(a.out, close=True)
+        flush_payloads(work, close=True)
+        os.replace(work, a.out)  # complete: OUT appears only now
+        prog_path.unlink(missing_ok=True)
     print(f"KFACR_DONE {len(layers)} layers {time.time() - t_all:.0f}s kfac rtn {r:.5f} final {f:.5f} "
           f"({f / max(r, 1e-30):.3f}x) out {a.out}", flush=True)
 
