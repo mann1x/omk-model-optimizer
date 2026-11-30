@@ -90,7 +90,7 @@ ollama; a row is replaced when its tier is re-published.
 <!-- tier table: updated by scripts/omnimerge_v6_kfac/v6_tier_row.py -->
 | tier | size (GB) | llama-quantize + imatrix | **K-FAC** | ΔKL | rounding error vs RTN | tier wall time |
 |---|---:|---:|---:|---:|---:|---:|
-| Q8_0 | 29.05 | 0.00044 / 0.9915 | **0.00043 / 0.9917** | −2.2 % | 0.475x | 56 min |
+| Q8_0 ² | 29.05 | 0.00044 / 0.9915 | **0.00041 / 0.9919** | −6.7 % | 0.475x | 56 min |
 | Q6_K_L ² | 23.05 | 0.00074 / 0.9901 | **0.00060 / 0.9907** | −18.9 % | 0.563x | 59 min |
 | Q6_K ² | 22.43 | 0.00081 / 0.9899 | **0.00067 / 0.9903** | −17.0 % | 0.563x | 58 min |
 | Q5_K_L ² | 20.42 | 0.00137 / 0.9873 | **0.00107 / 0.9890** | −21.4 % | 0.601x | 56 min |
