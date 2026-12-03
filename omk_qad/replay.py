@@ -260,7 +260,8 @@ def generate(a) -> None:
     root.mkdir(parents=True, exist_ok=True)
     run_lock = RunLock(_side(root, "lock"), "replay generate")
     check_identity(_side(root, "identity.json"),
-                   {"model": a.model, "sampler": SAMPLER, "prompts": file_id(a.prompts), "limit": a.limit},
+                   {"model": a.model, "sampler": {**SAMPLER, **(a.sampler_override or {})},
+                    "prompts": file_id(a.prompts), "limit": a.limit},
                    parse_allow(a.allow_change), what="replay generate")
     atomic_write(_side(root, "pid"), f"{os.getpid()}\n")
     ctl = Control(_side(root, "control"), name="replay generate")
@@ -306,7 +307,10 @@ def generate(a) -> None:
                         move_aside(src, _side(root, "capped") / str(cap), r["id"], suf)
                 with lock:
                     redo[f"redo_capped_{cap}"] += 1
-        body = {"model": a.model, "max_tokens": a.max_tokens, **SAMPLER, **r["body"], "stream": False}
+        # --sampler-override goes LAST: prompt rows carry their own sampler keys (the v6 rows: temp 1, top_k 20,
+        # top_p .95, min_p .05), which otherwise win over SAMPLER and over the server's generation config
+        body = {"model": a.model, "max_tokens": a.max_tokens, **SAMPLER, **r["body"], **(a.sampler_override or {}),
+                "stream": False}
         req_f.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(req_f, json.dumps({"at": _now(), "url": url, "method": "POST", "sessionId": r["id"],
                                          "body": body}))
@@ -420,6 +424,9 @@ def main() -> None:
     q.add_argument("--log-every", type=int, default=10)
     q.add_argument("--allow-change", nargs="*", default=[], metavar="KEY[=VALUE]",
                    help="identity keys (model sampler prompts limit) allowed to differ from the capture")
+    q.add_argument("--sampler-override", type=json.loads, default=None, metavar="JSON",
+                   help="sampler keys forced on every request after the prompt row's own "
+                        "(e.g. a model card's settings); recorded in the capture identity")
     q.add_argument("--redo-capped", action="store_true",
                    help="re-ask complete responses capped below --max-tokens (the old pair is archived)")
     c = sub.add_parser("control", help="pause / resume / drain a running generate, or print its state")
