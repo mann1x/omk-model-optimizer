@@ -419,13 +419,26 @@ def token_roles(tok, text: str, roles: np.ndarray) -> tuple[list[int], np.ndarra
     """Token ids of ``text`` and each token's role (highest-priority role among its characters)."""
     enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
     ids = enc["input_ids"]
-    if tok.decode(ids) != text:
-        raise ValueError("tokenization does not round-trip the rendered text")
     out = np.zeros(len(ids), np.int8)
     for t, (s, e) in enumerate(enc["offset_mapping"]):
         if e > s:
             r = roles[s:e]
             out[t] = r[PRIORITY[r].argmax()]
+    if tok.decode(ids) != text:
+        # v6 2026-12-02: tool output holding binary (an agent cat'ing a file) is Unicode-normalised by the tokenizer
+        # ("A" + U+0300 -> "À"), exactly as the server tokenised it. Only SCORED text must round-trip: every run of
+        # scored tokens must decode to its own characters, else the char <-> token role map would be wrong.
+        off, t, n = enc["offset_mapping"], 0, len(ids)
+        while t < n:
+            if out[t] <= 0:
+                t += 1
+                continue
+            u = t
+            while u + 1 < n and out[u + 1] > 0:
+                u += 1
+            if tok.decode(ids[t: u + 1]) != text[off[t][0]: off[u][1]]:
+                raise ValueError("tokenization does not round-trip the scored text")
+            t = u + 1
     return ids, out
 
 
@@ -727,6 +740,115 @@ def refuse_live_capture(root: Path) -> None:
                              "(replay generate) or pass --allow-live-capture")
 
 
+def _served_order(o):
+    """Tool-call arguments as a ``| dictsort`` template prints them (case-insensitive key sort), recursively."""
+    if isinstance(o, dict):
+        return {k: _served_order(o[k]) for k in sorted(o, key=lambda k: str(k).lower())}
+    if isinstance(o, list):
+        return [_served_order(v) for v in o]
+    return o
+
+
+_ARG_SORTS = ("function['arguments'] | dictsort", "argument | dictsort")  # Gemma-4: top-level and nested arguments
+
+
+def generated_order_template(template: str | None) -> str | None:
+    """The chat template printing tool-call arguments in their own order, or None if it does not sort them.
+
+    bm-898 2026-11-30 (sft17 gate 2: tool_call 1.81x off-policy): Gemma-4's template iterates tool-call arguments
+    with ``| dictsort``. That is right for HISTORY (it is what the server sends) but a re-render of the GENERATED turn
+    then trains keys in an order the model never produced (22 % of multi-key argument dicts in the 26B rollouts).
+    """
+    if not template or not any(x in template for x in _ARG_SORTS):
+        return None
+    return template.replace(_ARG_SORTS[0], "function['arguments'].items()").replace(_ARG_SORTS[1], "argument.items()")
+
+
+def _key_dfs(o, out):
+    """Argument keys in the order a template prints them: each key, then its value's keys (depth first)."""
+    if isinstance(o, dict):
+        for k, v in o.items():
+            out.append(k)
+            _key_dfs(v, out)
+    elif isinstance(o, list):
+        for v in o:
+            _key_dfs(v, out)
+    return out
+
+
+def _fidelity(gen: str, m: dict, reasoning: str, cut: bool) -> list[str]:
+    """Fields of the generated turn ``m`` that the rendered ``gen`` does NOT reproduce as generated (empty = faithful).
+
+    The scored text must be what the model emitted: its reasoning (followed directly by the close tag when the
+    template has a thinking channel), its content, and every tool call with its argument keys in generated order.
+    """
+    bad = []
+    if reasoning:
+        r = reasoning.rstrip() if cut else reasoning
+        if r not in gen or (not cut and THOUGHT_CLOSE in gen and r + THOUGHT_CLOSE not in gen):
+            bad.append("reasoning")
+    c = (m.get("content") or "").strip()
+    if c and c not in gen:
+        bad.append("content")
+    calls = [tc.get("function", tc) for tc in m.get("tool_calls") or []]
+    starts, at = [], (gen.find(THOUGHT_CLOSE) + len(THOUGHT_CLOSE)) if THOUGHT_CLOSE in gen else 0  # calls follow it
+    for fn in calls:  # each call's span: from its name to the next call's name
+        name = fn.get("name") or ""
+        j = gen.find(f"call:{name}", at)
+        j = gen.find(name, at) if j < 0 else j
+        if j < 0:
+            bad.append("tool_call_name")
+            return bad
+        starts.append(j)
+        at = j + 1
+    for i, fn in enumerate(calls):
+        end = starts[i + 1] if i + 1 < len(calls) else len(gen)
+        q = starts[i]
+        for k in _key_dfs(fn.get("arguments") or {}, []):  # in generated order, never searching backwards
+            hits = [h for h in (gen.find(f"{k}:", q, end), gen.find(f'"{k}"', q, end)) if h >= 0]
+            if not hits:
+                bad.append("tool_call_args")
+                return bad
+            q = min(hits) + len(k)
+    return bad
+
+
+TOOL_KEYS = {"mode": "train"}  # --tool-keys: "context" = argument key names are not scored (see _keys_as_context)
+
+
+def _keys_as_context(text: str, roles, g0: int, m: dict) -> int:
+    """Tool-call argument key names of the generated turn become context (role 0); their values stay scored.
+
+    --tool-keys context, for captures whose argument key order is NOT the generated one (bm-898 2026-11-30: the
+    sft14_build schema augmentation renamed keys in their original order; 17 % of multi-key calls were neither
+    alphabetical nor schema order and the init model put ~100 % on another key). Key names come from the tool schema;
+    the values (paths, code, numbers) carry what the call says. Default (train): keys scored in generated order.
+    """
+    calls = [tc.get("function", tc) for tc in m.get("tool_calls") or []]
+    at = text.find(THOUGHT_CLOSE, g0)
+    at = at + len(THOUGHT_CLOSE) if at >= 0 else g0
+    starts = []
+    for fn in calls:
+        name = fn.get("name") or ""
+        j = text.find(f"call:{name}", at)
+        j = text.find(name, at) if j < 0 else j
+        if j < 0:
+            return 0
+        starts.append(j)
+        at = j + 1
+    n = 0
+    for i, fn in enumerate(calls):
+        end = starts[i + 1] if i + 1 < len(calls) else len(text)
+        for k in dict.fromkeys(_key_dfs(fn.get("arguments") or {}, [])):
+            q = starts[i]
+            while (h := text.find(f"{k}:", q, end)) >= 0:
+                if text[h - 1] in "{,":  # a key position, not text inside a value
+                    roles[h:h + len(k) + 1] = 0
+                    n += 1
+                q = h + 1
+    return n
+
+
 def render_captured(tok, body: dict, resp: dict, spans: list, server_kwargs: dict, code_args=CODE_ARGS,
                     stats=None, verify=None):
     """(text, char roles) of one captured request + response, or a refusal reason (str)."""
@@ -751,6 +873,34 @@ def render_captured(tok, body: dict, resp: dict, spans: list, server_kwargs: dic
         p, gen = _prompt_and_generated(tok, msgs, m, kw, len(msgs))
     except NotPrefixError:
         return "not_prefix"
+    # The template serializes HISTORY; re-rendering the generated turn through it can rewrite what the model emitted
+    # (bm-898 2026-11-30: sorted tool arguments; '\n' written between the reasoning and <channel|>, which the model
+    # never generates: reasoning_content keeps the model's own trailing text). Undo the known rewrites, then the scored
+    # turn must reproduce every generated field, else the request is refused (counted, never trained).
+    reasoning = m.get("reasoning_content") or ""
+    bad = _fidelity(gen, m, reasoning, cut)
+    fixed = []
+    if "tool_call_args" in bad and (t := generated_order_template(getattr(tok, "chat_template", None))):
+        msgs2 = [{**q, "tool_calls": [{**tc, "function": {**tc["function"], "arguments": _served_order(
+            tc["function"].get("arguments") or {})}} if "function" in tc else tc for tc in q["tool_calls"]]}
+                 if q.get("tool_calls") else q for q in msgs]  # context printed in served (sorted) order
+        try:
+            p2, gen = _prompt_and_generated(tok, msgs2, m, {**kw, "chat_template": t}, len(msgs2))
+        except NotPrefixError:
+            return "not_prefix"
+        if p2 != p:
+            return "generated_fix_changed_prompt"
+        fixed.append("arg_order")
+    if reasoning and not cut and (k := gen.find(reasoning + "\n" + THOUGHT_CLOSE)) >= 0:
+        gen = gen[: k + len(reasoning)] + gen[k + len(reasoning) + 1:]  # drop the template's separator
+        fixed.append("reasoning_newline")
+    if fixed:
+        bad = _fidelity(gen, m, reasoning, cut)
+    if bad:
+        return "generated_mismatch_" + "_".join(bad)
+    if fixed and stats is not None:
+        for f in fixed:
+            stats.setdefault("generated_fixed", {})[f] = stats.setdefault("generated_fixed", {}).get(f, 0) + 1
     if verify is not None:
         vbody, want = {k: v for k, v in body.items() if k != "stream"}, p.removeprefix(tok.bos_token or "")
         ok = verify.matches(vbody, want) if isinstance(verify, TemplateVerifier) else verify(vbody) == want
@@ -759,6 +909,9 @@ def render_captured(tok, body: dict, resp: dict, spans: list, server_kwargs: dic
     text = p + gen
     roles = np.zeros(len(text), np.int8)
     _label_turn(text, roles, len(p), len(text), m, code_args, stats)
+    n_keys = _keys_as_context(text, roles, len(p), m) if TOOL_KEYS["mode"] == "context" else 0
+    if n_keys and stats is not None:
+        stats["tool_arg_keys_context"] = stats.get("tool_arg_keys_context", 0) + n_keys
     if cut:
         last = (m["content"] or m["reasoning_content"]).rstrip()
         at = text.rfind(last, len(p))
@@ -803,6 +956,84 @@ def build_capture(tok, items, seq: int, stride: int, server_kwargs: dict, code_a
     return out, stats
 
 
+def _same_request(a: dict, b: dict) -> bool:
+    """Two request bodies that ask the same thing (a retry): same messages and tools."""
+    return a.get("messages") == b.get("messages") and a.get("tools") == b.get("tools")
+
+
+def build_trajectory(tok, items, seq: int, stride: int, server_kwargs: dict, code_args=CODE_ARGS, pack: bool = False):
+    """``--trajectory``: one example per prefix CHAIN of a session instead of one per request.
+
+    Requests of one session (``<session>/``) are taken in send order. A run of consecutive requests with the same
+    body (messages + tools) is a retry (a failed stream, or an SDK compaction call answered again after its output
+    was rejected): only the LAST of the run is kept, the others are counted (``retry_dropped``). Request k+1
+    continues request k's chain when request k's render (prompt + generated turn) is a string prefix of request
+    k+1's render, i.e. the template showed the model its own turn verbatim; the chain is then rendered once (its last
+    request) with the scored characters of every request laid onto it, and windowed with ``stride`` like any long
+    example, so every generated token is scored once with at least ``seq - stride`` tokens of context. A request whose
+    render does not continue the chain (a compaction call, a changed tool list) starts a new chain.
+    """
+    stats = {"requests": 0, "examples": 0, "chains": 0, "chained_requests": 0, "retry_dropped": 0, "cut": 0,
+             "windows": 0, "code_args_not_found": 0, "loop_spans_not_found": 0, "refused": {},
+             "tokens_by_role": [0] * N_ROLES}
+    pad = tok.pad_token_id if tok.pad_token_id is not None else 0
+    out, packer = [], (Packer(seq, pad) if pack else None)
+
+    def emit(done):
+        for name, x, r in done:
+            out.append({"id": name, "ids": x, "role": r.tolist()})
+            for q in range(N_ROLES):
+                stats["tokens_by_role"][q] += int((r == q).sum())
+
+    def close(chain):
+        if not chain:
+            return
+        name, last = chain[-1][0], chain[-1][1]
+        u = np.zeros(len(last), np.int8)
+        for _, text, roles in chain:
+            u[: len(roles)] = np.where(PRIORITY[roles] > PRIORITY[u[: len(roles)]], roles, u[: len(roles)])
+        try:
+            ids, troles = token_roles(tok, last, u)
+        except ValueError:
+            stats["refused"]["no_roundtrip"] = stats["refused"].get("no_roundtrip", 0) + len(chain)
+            return
+        stats["chains"] += 1
+        stats["chained_requests"] += len(chain)
+        if packer is not None and len(ids) <= seq:
+            emit(packer.add(name, ids, troles))
+        else:
+            emit([(f"{name}/w{w}", x, r) for w, (x, r) in enumerate(windows(ids, troles, seq, stride, pad))])
+
+    sessions: dict = {}
+    for rid, req, resp, spans in items:
+        sessions.setdefault(str(Path(rid).parent), []).append((rid, req, resp, spans))
+    for sess in sorted(sessions):
+        reqs = sessions[sess]
+        keep = [x for i, x in enumerate(reqs)
+                if not (i + 1 < len(reqs) and _same_request(x[1]["body"], reqs[i + 1][1]["body"]))]
+        stats["retry_dropped"] += len(reqs) - len(keep)
+        stats["requests"] += len(reqs)
+        chain, prev = [], None
+        for rid, req, resp, spans in keep:
+            got = render_captured(tok, req["body"], resp, spans, server_kwargs, code_args, stats)
+            if isinstance(got, str):
+                stats["refused"][got] = stats["refused"].get(got, 0) + 1
+                continue
+            text, roles = got
+            stats["examples"] += 1
+            stats["cut"] += int(not resp.get("complete", False) or parse_response(resp["body"])[1] not in FINISHED)
+            if prev is not None and text.startswith(prev):
+                chain.append((rid, text, roles))
+            else:
+                close(chain)
+                chain = [(rid, text, roles)]
+            prev = text
+        close(chain)
+    emit(packer.flush() if packer is not None else [])
+    stats["windows"] = len(out)
+    return out, stats
+
+
 def main() -> None:
     """CLI entry point."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -821,6 +1052,9 @@ def main() -> None:
                     "segment); strip = none; last-inline = only the newest, as <think>..</think> in its text "
                     "(Cerebriline SDK >= 4.100.260, automaticum's opencoti provider). strip / last-inline: one "
                     "example per assistant turn")
+    ap.add_argument("--tool-keys", choices=("train", "context"), default="train",
+                    help="--capture: score tool-call argument key names (train) or keep them as context, values scored "
+                    "(bm-898 2026-11-30: for captures whose generated key order is not recorded)")
     ap.add_argument("--template-kwargs", help="--capture: the server's --chat-template-kwargs JSON (request "
                     "kwargs override it), e.g. '{\"enable_thinking\": true}'; '{}' when the server sets none")
     ap.add_argument("--loop-spans", help="--capture: JSONL {request, field, start, end} or {request, field: "
@@ -838,6 +1072,8 @@ def main() -> None:
                     "(an SFT corpus's per-document cap); 0 = whole")
     ap.add_argument("--verify-server", help="--capture: llama-server URL; refuse examples whose /apply-template "
                     "prompt differs from the builder's render (answers cached in <out>.verify.jsonl)")
+    ap.add_argument("--trajectory", action="store_true", help="--capture: one example per prefix chain of a session "
+                    "(retries dropped, see build_trajectory) instead of one per request")
     ap.add_argument("--allow-live-capture", action="store_true", help="--capture: build from a capture dir that "
                     "a replay generate still holds or did not finish (a partial dataset)")
     a = ap.parse_args()
@@ -850,6 +1086,8 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(a.model)
+    TOOL_KEYS["mode"] = a.tool_keys
+    print(f"OMK_TOOL_KEYS {a.tool_keys}", flush=True)
     REASONING_CAP.update(n=a.score_reasoning_cap, tok=tok)
     code_args, stride = tuple(a.code_args.split(",")), a.stride or a.seq // 2
     if a.capture:
@@ -858,7 +1096,13 @@ def main() -> None:
         items = read_capture(Path(a.capture), Path(a.loop_spans) if a.loop_spans else None, a.loop_lead_chars,
                              a.loop_drop_code_detector)
         verify = (TemplateVerifier(a.verify_server, Path(a.out + ".verify.jsonl")) if a.verify_server else None)
-        out, stats = build_capture(tok, items, a.seq, stride, json.loads(a.template_kwargs), code_args, verify, a.pack)
+        if a.trajectory:
+            if verify is not None:
+                raise SystemExit("--trajectory does not take --verify-server (chains are checked by render prefix)")
+            out, stats = build_trajectory(tok, items, a.seq, stride, json.loads(a.template_kwargs), code_args, a.pack)
+        else:
+            out, stats = build_capture(tok, items, a.seq, stride, json.loads(a.template_kwargs), code_args, verify,
+                                       a.pack)
     else:
         rows = [json.loads(ln) for ln in Path(a.inp).open() if ln.strip()]
         for m in (m for r in rows for m in r.get("messages") or []):

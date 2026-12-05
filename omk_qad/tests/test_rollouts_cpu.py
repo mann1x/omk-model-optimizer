@@ -303,8 +303,8 @@ def test_request_capture(tok, tmp_path):
     kw = {"enable_thinking": True}
     body = {"model": "g", "messages": _wire(CONV[:4]), "tools": TOOLS, "stream": True}
     done = {"status": 200, "complete": True,
-            "body": _sse({"reasoning_content": "Do"}, {"reasoning_content": "ne."}, {"content": "Fixed it."},
-                         finish="stop")}
+            "body": _sse({"reasoning_content": "Do"}, {"reasoning_content": "ne.\n"}, {"content": "Fixed it."},
+                         finish="stop")}  # llama-server keeps the model's own '\n' before <channel|>
     call = {"status": 200, "complete": True, "body": _sse(
         {"tool_calls": [{"index": 0, "id": "c9",
                          "function": {"name": "write_file", "arguments": '{"path": "a.js", '}}]},
@@ -325,14 +325,40 @@ def test_request_capture(tok, tmp_path):
     assert items[2][3] == [{"field": "reasoning_content", "start": 14, "end": 14 + len(loop), "source": "guard",
                             "lead": 0}]
 
-    text, roles = render_captured(tok, body, done, [], kw)
+    st0 = {}
+    text, roles = render_captured(tok, body, done, [], kw, stats=st0)
     sp = _spans(tok, text, roles)
     scored = "".join(s for q, s in sp if q != IGNORE)
     assert scored.startswith("Done.") and scored.endswith("Fixed it.<turn|>")  # gen prompt is context
+    # bm-898 2026-11-30: the template adds '\n' before <channel|> itself -> exactly the generated newline, not two
+    assert "Done.\n<channel|>" in text and "Done.\n\n<channel|>" not in text
+    assert st0["generated_fixed"] == {"reasoning_newline": 1}
+    no_nl = {**done, "body": _sse({"reasoning_content": "Done."}, {"content": "Fixed it."}, finish="stop")}
+    text2, _ = render_captured(tok, body, no_nl, [], kw)  # the model closed right after its text: no '\n' scored
+    assert "Done.<channel|>" in text2 and "Done.\n<channel|>" not in text2
     assert "<tool_response|><|channel>thought\n" in "".join(s for q, s in sp if q == IGNORE)
-    text, roles = render_captured(tok, body, call, [], kw)
+    from omk_qad import rollouts as R
+
+    st1 = {}
+    R.TOOL_KEYS["mode"] = "context"
+    try:
+        text, roles = render_captured(tok, body, call, [], kw, stats=st1)
+    finally:
+        R.TOOL_KEYS["mode"] = "train"
+    st2 = {}
+    t_train, r_train = render_captured(tok, body, call, [], kw, stats=st2)
+    assert t_train == text and r_train[t_train.index("path:", int((r_train > 0).argmax()))] > 0  # default: keys scored
+    # bm-898 2026-11-30: generated {"path", "content"}; the template's dictsort would score content before path
+    g = t_train[int((r_train > 0).argmax()):]
+    assert 0 <= g.index("path:") < g.index("content:") and st2["generated_fixed"] == {"arg_order": 1}
     sp = _spans(tok, text, roles)
     by = {q: "".join(s for r, s in sp if r == q) for q in (TEACHER, ANCHOR)}
+    # --tool-keys context: key names are context, values scored (captures whose key order is not the generated one)
+    g0 = int((roles > 0).argmax())
+    for key in ("path:", "content:"):
+        at = text.index(key, g0)
+        assert (roles[at:at + len(key)] == 0).all()
+    assert roles[text.index("a.js", g0)] > 0 and st1["tool_arg_keys_context"] == 2
     assert "let a = 1;" in by[ANCHOR] and by[TEACHER].endswith("<|tool_response>")
     assert "<tool_response|><|channel>thought\n<channel|><|tool_call>" in text  # empty thought: closed at once
     assert by[TEACHER].startswith("<channel|><|tool_call>")  # the close tag is generated, so scored
@@ -381,13 +407,21 @@ def test_code_detector_spans_are_dropped_and_d117_calls_are_read(tok, tmp_path):
     (_, _, _, got), = read_capture(root, spans, drop_code=True)
     assert [g.get("drop_code", False) for g in got] == [True, True, False, False]
     assert got[3]["field"] == "tool_calls" and got[3]["index"] == 1 and "start" not in got[3]
+    from omk_qad import rollouts as R
+
     st = {"code_args_not_found": 0, "loop_spans_not_found": 0}
-    text, roles = render_captured(tok, body, resp, got, {"enable_thinking": True}, stats=st)
+    R.TOOL_KEYS["mode"] = "context"
+    try:
+        text, roles = render_captured(tok, body, resp, got, {"enable_thinking": True}, stats=st)
+    finally:
+        R.TOOL_KEYS["mode"] = "train"
     sp = _spans(tok, text, roles)
     loop = [s for q, s in sp if q == LOOP]
     assert st.get("loop_spans_code_dropped") == 1 and st["loop_spans_not_found"] == 0
     assert any(x.strip() == "Plan." for x in loop) and any("let a = 1" in x for x in loop)  # prose + guard
-    assert any(x.startswith("<|tool_call>") for x in loop) and len(loop) == 3
+    # the repeated call is loop-scored around its key names, which are context (bm-898 2026-11-30 keys as context)
+    assert any(x.startswith("<|tool_call>") for x in loop) and len(loop) == 5
+    assert not any("content:" in x or "path:" in x for x in loop)
     (_, _, _, kept), = read_capture(root, spans)  # without the flag nothing is marked
     assert not any("drop_code" in g for g in kept)
 
@@ -479,3 +513,54 @@ def test_plain_text_rows_score_every_token_after_bos(tok):
     want = [tok.bos_token_id, *tok(text, add_special_tokens=False).input_ids]
     assert ids[: len(want)] == want and role[0] == 0 and all(r == 1 for r in role[1 : len(want)])
     assert "<|turn>" not in tok.decode(ids[: len(want)])
+
+
+def test_generated_turn_fidelity_guard_units(tok):
+    """bm-898 2026-11-30: the generated turn is checked per field; tool-call keys must sit inside their own call."""
+    from omk_qad.rollouts import _fidelity
+
+    m = {"content": "", "tool_calls": [{"function": {"name": "edit", "arguments": {"path": "x", "line": 3}}}]}
+    assert _fidelity("<|tool_call>call:edit{path:x,line:3}", m, "", False) == []
+    assert _fidelity("<|tool_call>call:edit{line:3,path:x}", m, "", False) == ["tool_call_args"]  # generated order
+    assert _fidelity("<|tool_call>call:edit{path:x}", m, "", False) == ["tool_call_args"]
+    view = {"name": "view", "arguments": {"files": [{"path": "a", "line": 1}]}}
+    m2 = {"content": "", "tool_calls": [{"function": view},
+                                        {"function": {"name": "edit", "arguments": {"path": "b", "line": 2}}}]}
+    # a key missing from its own call must not pass because another call (or the reasoning) prints it
+    assert _fidelity("view path line<channel|><|tool_call>call:view{files:[{path:a}]}<tool_call|>"
+                     "<|tool_call>call:edit{path:b,line:2}", m2, "", False) == ["tool_call_args"]
+    assert _fidelity("plan\n\n<channel|>", {"content": ""}, "plan\n", False) == ["reasoning"]
+    assert _fidelity("plan\n<channel|>", {"content": ""}, "plan\n", False) == []
+
+
+def test_trajectory_chains_and_drops_retries(tok, tmp_path, monkeypatch):
+    """--trajectory: continuing requests chain, retries are dropped, a non-continuation starts a new chain.
+
+    A request continuing the previous render joins its chain (scored once, one example); a retry
+    (same body as the next request) is dropped; a request that does not continue the render starts a new chain.
+    """
+    import numpy as np
+
+    from omk_qad import rollouts as R
+
+    def fake_render(tok_, body, resp, spans, kw, code_args=None, stats=None, verify=None):
+        """Prompt = the messages joined; generated = the response content (scored)."""
+        p = "".join(f"<{m['role']}>{m['content']}" for m in body["messages"]) + "<assistant>"
+        g = R.parse_response(resp["body"])[0]["content"]
+        roles = np.zeros(len(p) + len(g), np.int8)
+        roles[len(p):] = R.TEACHER
+        return p + g, roles
+
+    monkeypatch.setattr(R, "render_captured", fake_render)
+    m1 = [{"role": "system", "content": "agent"}, {"role": "user", "content": "say A"}]
+    m2 = [*m1, {"role": "assistant", "content": "AAA"}, {"role": "user", "content": "say B"}]
+    m3 = [{"role": "system", "content": "summary"}, {"role": "user", "content": "go on"}]
+    ok = lambda c: {"status": 200, "complete": True, "body": _sse({"content": c}, finish="stop")}  # noqa: E731
+    fake_render(None, {"messages": m1}, ok("AAA"), [], {})[0]
+    root = _capture(tmp_path, [({"messages": m1}, ok("AAA")), ({"messages": m2}, ok("XXX")),
+                               ({"messages": m2}, ok("BBB")), ({"messages": m3}, ok("CCC"))])
+    out, st = R.build_trajectory(tok, list(R.read_capture(root)), 4096, 2048, {})
+    assert st["retry_dropped"] == 1 and st["chains"] == 2 and st["chained_requests"] == 3 and st["windows"] == 2
+    scored = [tok.decode([i for i, r in zip(w["ids"], w["role"], strict=True) if r > 0]) for w in out]
+    assert "AAA" in scored[0] and "BBB" in scored[0] and "XXX" not in scored[0]  # both turns once, retry gone
+    assert "say A" not in scored[0] and "CCC" in scored[1]

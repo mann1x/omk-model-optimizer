@@ -74,6 +74,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_replay_cpu.py": ("recovery", "runctl"),
     "test_rollouts_cpu.py": ("recovery", "rollouts"),
     "test_rollouts_safety_cpu.py": ("recovery", "rollouts"),
+    "test_grpo_merge_cpu.py": ("recovery",),  # omk-grpo env: no pytest, run as a module (bm-898)
     "test_runctl_cpu.py": ("runctl",),
 }
 SUITE_DOC = {
