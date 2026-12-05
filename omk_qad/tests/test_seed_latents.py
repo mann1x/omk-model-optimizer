@@ -122,3 +122,32 @@ def test_dense_missing_layer_refused(tmp_path):
     _dense_file(tmp_path, 0, "attn_qkv", torch.ones(rows, cols, dtype=torch.float16))
     with pytest.raises(SystemExit, match="SEED_FAIL"):
         seed_latents(str(tmp_path), lats, print, layout)
+
+
+def test_an_mtp_layer_outside_the_seed_starts_from_w0(tmp_path):
+    """bm-903 2026-11-30: K-FAC is trunk-only; the MTP layer (class mtp) is exempt and logged; trunk stays strict."""
+    rows, cols = 3, 5
+    layout, perm = _layout(2, rows, cols)  # layer 1 plays the MTP block
+    layout["classes"] = {"model.layers.0.linear_attn.in_proj.weight": "linear_attn",
+                         "model.layers.1.linear_attn.in_proj.weight": "mtp"}
+    lats = {f"model.layers.{j}.linear_attn.in_proj.weight": DLat((2 * rows, cols)) for j in range(2)}
+    w0 = lats["model.layers.1.linear_attn.in_proj.weight"].param.clone()
+    hf = torch.arange(2 * rows * cols, dtype=torch.float32).reshape(2 * rows, cols)
+    _dense_file(tmp_path, 0, "attn_qkv", hf[:rows].half())
+    _dense_file(tmp_path, 0, "attn_gate", hf[rows:][:, perm].half())
+    what = seed_latents(str(tmp_path), lats, print, layout)
+    assert "MTP layers [1] start from W0" in what
+    assert torch.equal(lats["model.layers.1.linear_attn.in_proj.weight"].param, w0)
+    layout["classes"]["model.layers.1.linear_attn.in_proj.weight"] = "linear_attn"  # a trunk layer: refused
+    with pytest.raises(SystemExit, match="seeded for 1 layers, the layout has 2"):
+        seed_latents(str(tmp_path), lats, print, layout)
+
+
+def test_cache_epochs_repeat_every_row_once_per_pass():
+    """bm-903 2026-11-30: --cache-epochs N = N passes, each its own permutation; pass 0 = the single-pass order."""
+    from omk_qad.train import CacheRows
+
+    one = CacheRows("/nonexistent", 8, 4, "shuffle", 3).rows
+    two = CacheRows("/nonexistent", 8, 4, "shuffle", 3, epochs=2).rows
+    assert len(two) == 16 and two[:8] == one and sorted(two[8:]) == list(range(8)) and two[8:] != one
+    assert CacheRows("/nonexistent", 4, 4, "cache", 3, epochs=2).rows == [0, 1, 2, 3, 0, 1, 2, 3]

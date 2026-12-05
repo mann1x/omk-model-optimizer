@@ -46,3 +46,23 @@ def test_split_targets_read_the_fused_entry(tmp_path):
     assert set(rec["entries"]) == set(tg.values()) and rec["unmapped"] == 0
     for p in ("model.layers.0.linear_attn.in_proj_qkv.weight", "model.layers.0.linear_attn.in_proj_z.weight"):
         assert torch.equal(rec["entries"][p]["sums"].float(), torch.from_numpy(sums))
+
+
+
+@pytest.mark.skipif(not (LLAMA_CPP / "gguf-py").is_dir(), reason="needs llama.cpp gguf-py")
+def test_the_trainer_loads_a_gguf_imatrix_through_the_layout(tmp_path):
+    """bm-903 2026-11-30: build_student / export read --imatrix with load_any; a bare .gguf crashed in torch.load."""
+    import inspect
+
+    from omk_qad import train
+    from omk_qad.imatrix import load_any
+
+    test_split_targets_read_the_fused_entry(tmp_path)  # writes tmp_path / "ac.gguf"
+    tg = {"blk.0.attn_qkv.weight": "model.layers.0.linear_attn.in_proj_qkv.weight",
+          "blk.0.attn_q.weight": "model.layers.0.self_attn.q_proj.weight"}
+    layout = {"targets": {g: {"src": p, "colperm": None} for g, p in tg.items()}}
+    rec = load_any(tmp_path / "ac.gguf", layout, LLAMA_CPP)
+    assert set(rec["entries"]) == set(tg.values()) and rec["unmapped"] == 0
+    for fn in (train.build_student, train.phase_export):
+        src = inspect.getsource(fn)
+        assert "load_any(Path(a.imatrix)" in src and "load_imatrix(Path(a.imatrix))" not in src

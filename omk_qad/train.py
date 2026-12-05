@@ -823,9 +823,11 @@ def build_student(a, layout: dict):
         + (f" | export-only classes: {sorted(export_only)}" if export_only else ""))
     if getattr(a, "imatrix", "") and a.imatrix != "none":
         from .imatrix import load as load_imatrix
-        from .imatrix import mean_sq
+        from .imatrix import load_any, mean_sq
 
-        rec = load_imatrix(Path(a.imatrix))
+        # a GGUF imatrix (llama-imatrix / AtomicChat / --imatrix-combine's .gguf) maps through the layout; bm-903
+        # 2026-11-30: a bare .gguf --imatrix reached torch.load and the v6 QAD crashed at startup
+        rec = load_any(Path(a.imatrix), layout, Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"]))
         missing = [n for n, lat in latents.items() if lat.segments and n not in rec["entries"]]
         for n, lat in latents.items():
             if lat.segments and n in rec["entries"]:
@@ -1540,14 +1542,22 @@ def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
         missing = sorted(set(by_layer) - seen)
         if missing:
             raise SystemExit(f"SEED_FAIL {src}: routed layers without a seed file: {missing}")
+    # MTP layers the seed does not cover start from W0: K-FAC factors are trunk-only, so the shipped tier's MTP block
+    # is the plain imatrix encode of W0 -- exactly what an unseeded latent encodes to (bm-903 2026-11-30)
+    w0 = set()
     for stem, js in stems.items():
         pat = re.compile(rf"blk\.(\d+)\.{re.escape(stem)}\.weight$")
         want = {int(m.group(1)) for g in layout["targets"] if (m := pat.match(g))}
-        if js != want:
-            raise SystemExit(f"SEED_FAIL {src}: {stem} seeded for {len(js)} layers, the layout has {len(want)}")
+        mtp = {j for j in want - js
+               if layout.get("classes", {}).get(layout["targets"][f"blk.{j}.{stem}.weight"]["src"]) == "mtp"}
+        if js != want - mtp:
+            raise SystemExit(f"SEED_FAIL {src}: {stem} seeded for {len(js)} layers, the layout has {len(want)}"
+                             + (f" ({len(mtp)} MTP)" if mtp else ""))
+        w0 |= mtp
     what = (f"{src}: {len(seen)} gate_up latents + {len(full_w)} dense/attention latents "
             f"({', '.join(f'{k} x{len(v)}' for k, v in sorted(stems.items()))}) <- K-FAC {','.join(sorted(qt))} W_adj "
-            f"(max|W_adj-W0| {mx:.4g})")
+            f"(max|W_adj-W0| {mx:.4g})" + (f"; MTP layers {sorted(w0)} start from W0 (not K-FAC rounded)" if w0 else "")
+            )
     say(f"SEED_LATENTS {what}")
     return what
 
@@ -1687,6 +1697,8 @@ def train_identity(a) -> dict:
             ident.pop(k, None)
     if ident.get("loop_weight") == 1.0:  # likewise every run before --loop-weight
         ident.pop("loop_weight", None)
+    if ident.get("cache_epochs") == 1:  # likewise every run before --cache-epochs
+        ident.pop("cache_epochs", None)
     ident["id_model"] = _model_id(a.model)
     cmeta = json.loads((Path(a.cache) / "cache.json").read_text())
     ident["id_cache"] = ({k: cmeta.get(k) for k in ("identity", "n_seq", "anchor_model")} if "identity" in cmeta
@@ -1897,15 +1909,21 @@ class CacheRows:
 
     KEYS = ("x", "idx", "val", "role", "aidx", "aval")
 
-    def __init__(self, cache: str, n_seq: int, shard: int, order: str, seed: int, anchor_teacher: bool = False):
+    def __init__(self, cache: str, n_seq: int, shard: int, order: str, seed: int, anchor_teacher: bool = False,
+                 epochs: int = 1):
         """Fix the order of all ``n_seq`` cached rows (``shard`` rows per file).
 
         ``anchor_teacher`` (``--anchor-as-teacher``): anchor-role positions (2) are distilled from the teacher (1).
+        ``epochs`` > 1 (``--cache-epochs``, bm-903 2026-11-30): passes over every cached row one after the other, each
+        its own permutation (pass e seeded ``seed + e``; pass 0 is exactly the single-pass order), as --sft-epochs.
         """
         self.cache, self.shard, self.order, self.anchor_teacher = cache, shard, order, anchor_teacher
-        self.rows = list(range(n_seq))
-        if order == "shuffle":
-            random.Random(seed).shuffle(self.rows)
+        self.rows = []
+        for e in range(max(1, epochs)):
+            p = list(range(n_seq))
+            if order == "shuffle":
+                random.Random(seed + e).shuffle(p)
+            self.rows += p
         self.open: dict[int, dict] = {}
 
     def _shard(self, k: int) -> dict:
@@ -2067,8 +2085,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         sft_ev = SftRows(sft_eval_files(a, sft), sft_seq, "cache", a.seed)
         say(f"SFT_EVAL {len(sft_ev)} held-out rows, {int((sft_ev.role[:, 1:] > 0).sum())} scored positions: "
             + json.dumps(collections.Counter(sft_ev.source)))
-    elif meta["n_seq"] < last * a.bs * a.accum:
-        raise SystemExit(f"cache holds {meta['n_seq']} sequences, the run needs {last * a.bs * a.accum}")
+    elif meta["n_seq"] * max(1, getattr(a, "cache_epochs", 1)) < last * a.bs * a.accum:
+        raise SystemExit(f"cache holds {meta['n_seq']} sequences x {max(1, getattr(a, 'cache_epochs', 1))} epoch(s), "
+                         f"the run needs {last * a.bs * a.accum} (--cache-epochs)")
     if not sft and sh % a.bs:
         raise SystemExit("--bs must divide the cache shard size")
     final = run / "final.pt"
@@ -2221,7 +2240,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
     st.update(status="running", step=start - 1, steps=a.steps, last=last)
     if not sft:
         rows = CacheRows(a.cache, meta["n_seq"], sh, a.data_order, a.seed,
-                         anchor_teacher=getattr(a, "anchor_as_teacher", False))
+                         anchor_teacher=getattr(a, "anchor_as_teacher", False), epochs=getattr(a, "cache_epochs", 1))
     src = f"sft {len(rows)} rows, " if sft else ""
     how = f" (seed {a.seed}): first rows {rows.rows[:8]}" if a.data_order == "shuffle" else ": cache rows in sequence"
     say(f"DATA {src}order {a.data_order}{how}")
@@ -2421,14 +2440,16 @@ def phase_export(a) -> None:
     if a.load:
         load_state(a.load, latents, student, None, weights_only=True)
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
-        seed_latents(a.init_latents, latents, say)
+        seed_latents(a.init_latents, latents, say, layout)
     from .imatrix import load as load_imatrix
+    from .imatrix import load_any
 
-    imatrix = load_imatrix(Path(a.imatrix)) if a.imatrix != "none" else None
+    imatrix = load_any(Path(a.imatrix), layout, Path(a.llama_cpp)) if a.imatrix != "none" else None
     fpath = Path(a.imatrix).with_name("imatrix.folded.pt") if imatrix else None
     imatrix_folded = load_imatrix(fpath) if fpath is not None and fpath.exists() else None
     report = export_gguf(student, layout, Path(a.gguf), llama_cpp=Path(a.llama_cpp), device=a.device,
-                         imatrix=imatrix, latents=latents, imatrix_folded=imatrix_folded)
+                         imatrix=imatrix, latents=latents, imatrix_folded=imatrix_folded,
+                         file_type=a.file_type or None)
     if imatrix_folded is not None and report.get("prism_hadamard"):  # provenance of the ternary encodings
         import shutil
 
@@ -2604,6 +2625,9 @@ def main(argv=None) -> None:
                     help="--loss ce: passes over --sft-data in ONE run, one after the other, each its own seeded "
                     "permutation (pass 0 = the single-pass order); the run may then take up to epochs x rows steps "
                     "(bm-889 sft10)")
+    ap.add_argument("--cache-epochs", type=int, default=1,
+                    help="passes over the KD cache in ONE run, each its own seeded permutation (pass 0 = the "
+                    "single-pass order); the run may then take up to epochs x n_seq / bs steps (bm-903)")
     ap.add_argument("--sft-weights", default="", help="--loss ce: name=weight,... per training source (names as "
                     "train/src/<name>); scales each row's CE for the gradient only (logged loss and guard unweighted)")
     ap.add_argument("--source-window", type=int, default=32,
