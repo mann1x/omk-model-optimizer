@@ -26,13 +26,16 @@
 # FPLR (--fp-lr): 1e-4 by default; with FPSCALE=rms it is the relative step of every scale tensor.
 # Usage: RUN_TAG=bf16st_rlr sft11r_base_mlk8noa_train.sh   (bf16 storage, relative fp lr, lb 0)
 #        FPLR=3e-5 RUN_TAG=bf16st_rlr3e5 sft11r_base_mlk8noa_train.sh
+#        attention arm (owner 2026-11-20 21:00 CET, + q/k/input/post-attention norm scales, code with attn_norms):
+#          CODE=omk_sft11ra_code SCOPE=classes:attention,dense_mlp,router_full,routed_experts,attn_norms FPLR=3e-5 RUN_TAG=attn_rlr3e5 ...
 #        LB=0.01 RUN_TAG=lb sft11r_base_mlk8noa_train.sh   (second run after a gate trip: its own run dir)
 set -uo pipefail
 cd /mnt/sdc/omk-model-optimizer/g4_recovery || exit 1
 PY=/mnt/sdc/omk-model-optimizer/venv/bin/python
-export PYTHONPATH=/mnt/sdc/omk-model-optimizer/g4_recovery/omk_sft11r_code CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH=/mnt/sdc/omk-model-optimizer/g4_recovery/${CODE:-omk_sft11r_code} CUDA_VISIBLE_DEVICES=0
 GPU=0
 LB=${LB:-0}; RUN_TAG=${RUN_TAG:-}; STORAGE=${STORAGE:-bf16}; FPSCALE=${FPSCALE:-rms}; FPLR=${FPLR:-1e-4}
+SCOPE=${SCOPE:-classes:attention,dense_mlp,router_full,routed_experts}
 M=/mnt/sdc/ml/v9a_base/mlk8-noa/gemma-4-20B-v9-agentic-base-mlk8-noa; CACHE=cache_teacher_r4
 RUN=runs/g4_bf16_sft11r_base_mlk8noa${RUN_TAG:+_$RUN_TAG}; R=sft11_build/render; LOG=train_sft11r_base_mlk8noa${RUN_TAG:+_$RUN_TAG}.log
 fail(){ echo "SFTR_FAIL $*" | tee -a $LOG; exit 1; }
@@ -59,13 +62,14 @@ N=$(cat $R/*.train.roles.stats.json | grep -o '"windows": [0-9]*' | awk '{s+=$2}
 STEPS=$(( N / 2 ))
 LR=$(awk -v s=$STEPS 'BEGIN { printf "%.3g", (s > 1000 ? 1e-2 / s : 1e-5) }')
 free=$(df --output=avail -BG /mnt/sdc | tail -1 | tr -dc 0-9)
-[ "$free" -ge 300 ] || fail "only ${free}G free on /mnt/sdc"
+# a run holds 2 snapshots + last.pt + one being written = 4 x 36G = 145G; MIN_FREE is the margin on top (default 300G)
+[ "$free" -ge "${MIN_FREE:-300}" ] || fail "only ${free}G free on /mnt/sdc (MIN_FREE ${MIN_FREE:-300})"
 used=$(nvidia-smi -i $GPU --query-gpu=memory.used --format=csv,noheader,nounits)
 [ "$used" -lt 2000 ] || fail "GPU$GPU not free ($used MiB used)"
 if [ -e "$RUN" ]; then echo "SFTR_RESUME $(date -u +%FT%TZ) windows $N steps $STEPS lr $LR lb $LB" | tee -a $LOG
 else echo "SFTR_START $(date -u +%FT%TZ) model $M windows $N steps $STEPS lr $LR fp-lr $FPLR lb $LB fp-lr-scale $FPSCALE storage $STORAGE gate 1.5,0.85,0.25 train $(echo $DATA | tr , '\n' | wc -l) eval $(echo $EVAL | tr , '\n' | wc -l)" | tee -a $LOG; fi
 $PY -m omk_qad.train --phase train --mode bf16 --model $M --cache $CACHE --out $RUN \
-  --train-scope classes:attention,dense_mlp,router_full,routed_experts --bs 2 --steps $STEPS --lr $LR --fp-lr $FPLR --warmup 10 \
+  --train-scope $SCOPE --bs 2 --steps $STEPS --lr $LR --fp-lr $FPLR --warmup 10 \
   --lb-weight $LB --router-gate 1.5,0.85,0.25 --router-telemetry on --bf16-latent $STORAGE --fp-lr-scale $FPSCALE \
   --seq 16384 --loss ce --sft-data "$DATA" --sft-eval "$EVAL" --mtp freeze --eval-every 200 \
   --save-every 100 --snapshot-every 100 --snapshot-keep 2 --guard-ratio 3 --wandb-project omk-sft-20b-base-mlk8noa \
