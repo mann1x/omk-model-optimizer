@@ -271,6 +271,8 @@ class Control:
     dummy: torch.Tensor = field(default_factory=lambda: torch.zeros((), requires_grad=True))
     stats: dict = field(default_factory=lambda: {"encodes": 0, "updates": 0, "undelivered": 0})
     opt: dict = field(default_factory=dict)  # per weight class: device sums of this step's updates (opt_metrics)
+    track_move: bool = True  # compare every re-encoded payload with the one it replaces (move_metrics)
+    move: dict = field(default_factory=dict)  # per weight class: device sums of served-weight movement (move_metrics)
 
 
 def weight_class(name: str) -> str:
@@ -314,6 +316,48 @@ def opt_metrics(ctl: Control) -> dict:
         out["opt/grad_norm"] = math.sqrt(tot["gsq"])
         out["opt/update_ratio"] = math.sqrt(tot["dsq"] / max(tot["wsq"], 1e-30))
     ctl.opt = {}
+    return out
+
+
+def _bytes_changed(a, b) -> tuple[torch.Tensor, int]:
+    """(number of differing bytes, total bytes) of two payloads of the same chunk (torch uint8 or numpy)."""
+    ta = torch.from_numpy(np.ascontiguousarray(a)) if isinstance(a, np.ndarray) else a
+    tb = torch.from_numpy(np.ascontiguousarray(b)) if isinstance(b, np.ndarray) else b
+    ta = ta.reshape(-1).view(torch.uint8) if ta.dtype != torch.uint8 else ta.reshape(-1)
+    tb = tb.reshape(-1).view(torch.uint8) if tb.dtype != torch.uint8 else tb.reshape(-1)
+    if ta.numel() != tb.numel():
+        return torch.tensor(float(max(ta.numel(), tb.numel()))), max(ta.numel(), tb.numel())
+    return (ta != tb.to(ta.device)).sum(), ta.numel()
+
+
+def move_metrics(ctl: Control) -> dict:
+    """Movement of the SERVED (quantized) weights since the last call, per weight class, then reset the sums.
+
+    Every re-encode of a payload chunk is compared with the payload it replaces (owner 2026-12-05, bm-903: the latent
+    update_ratio says how far the trainable latents travel, not whether the model a user downloads changes -- a latent
+    can move and still round to the same grid point). Per class ``c``: ``move/c/changed_frac`` share of compared
+    weights whose dequantized value changed, ``move/c/rel_l2`` ||served_new - served_old|| / ||served_old||,
+    ``move/c/byte_frac`` share of payload bytes that changed, ``move/c/reencodes`` chunks compared. Totals without the
+    class. Cumulative counts go to ``ctl.stats`` (``moved_weights`` / ``compared_weights``, saved in checkpoints).
+    A chunk refreshed every N steps (``ggml_refresh``) reports the N steps of movement at once.
+    """
+    out, tot = {}, {"chg": 0.0, "n": 0.0, "dsq": 0.0, "wsq": 0.0, "bchg": 0.0, "bytes": 0.0, "enc": 0.0}
+    for c, d in sorted(ctl.move.items()):
+        v = {k: float(x) for k, x in d.items()}
+        n = max(v.get("n", 0.0), 1.0)
+        out[f"move/{c}/changed_frac"] = v.get("chg", 0.0) / n
+        out[f"move/{c}/rel_l2"] = math.sqrt(v.get("dsq", 0.0) / max(v.get("wsq", 0.0), 1e-30))
+        out[f"move/{c}/byte_frac"] = v.get("bchg", 0.0) / max(v.get("bytes", 0.0), 1.0)
+        out[f"move/{c}/reencodes"] = v.get("enc", 0.0)
+        for k in tot:
+            tot[k] += v.get(k, 0.0)
+    if ctl.move:
+        out["move/changed_frac"] = tot["chg"] / max(tot["n"], 1.0)
+        out["move/rel_l2"] = math.sqrt(tot["dsq"] / max(tot["wsq"], 1e-30))
+        out["move/byte_frac"] = tot["bchg"] / max(tot["bytes"], 1.0)
+        ctl.stats["moved_weights"] = int(ctl.stats.get("moved_weights", 0) + tot["chg"])
+        ctl.stats["compared_weights"] = int(ctl.stats.get("compared_weights", 0) + tot["n"])
+    ctl.move = {}
     return out
 
 
@@ -417,9 +461,23 @@ class Latent:
                     payload = self.codec.encode(seg.qtype, w[rows].float(), self.importance(seg, expert))
                     self._cache[k] = (self.version, self.ctl.step, payload)
                     self.ctl.stats["encodes"] += 1
-                out[rows] = self._to_model(self.codec.decode(seg.qtype, payload, n, self.cols, w.device)).to(dtype)
+                d = self.codec.decode(seg.qtype, payload, n, self.cols, w.device)
+                if hit is not None and hit[2] is not payload and self.ctl.track_move:
+                    self._track_move(seg.qtype, hit[2], payload, d)
+                out[rows] = self._to_model(d).to(dtype)
                 k += 1
         return out.reshape(self.shape)
+
+    @torch.no_grad()
+    def _track_move(self, qtype: str, old, new, d_new: torch.Tensor) -> None:
+        """Add one re-encode's movement (payload ``old`` -> ``new``, ``d_new`` = decode(new)) to ``ctl.move``."""
+        d_old = self.codec.decode(qtype, old, d_new.shape[0], d_new.shape[1], d_new.device)
+        s = self.ctl.move.setdefault(self.kind, {})
+        diff = d_new.float() - d_old.float()
+        bchg, nbytes = _bytes_changed(old, new)
+        for k, x in (("chg", (diff != 0).sum()), ("n", d_new.numel()), ("dsq", diff.square().sum()),
+                     ("wsq", d_old.float().square().sum()), ("bchg", bchg), ("bytes", nbytes), ("enc", 1)):
+            s[k] = s.get(k, 0) + (x.to(d_new.device) if isinstance(x, torch.Tensor) else x)
 
     def set_imatrix(self, msq: torch.Tensor | None, folded: bool = False) -> None:
         """E[x^2] [E, C] of this weight's inputs (omk_qad.imatrix.mean_sq); invalidates cached encodings.
@@ -478,6 +536,8 @@ class Latent:
                     self._cache[k] = (version, self.ctl.step, payload)
                     self.ctl.stats["encodes"] += 1
                 d = self.codec.decode(seg.qtype, payload, x.shape[0], self.cols, x.device)
+                if not fresh and hit is not None and self.ctl.track_move:
+                    self._track_move(seg.qtype, hit[2], payload, d)
                 if seg.inv is not None:
                     d = d[:, seg.inv.to(d.device)]
                 out[rows] = d.to(dtype)

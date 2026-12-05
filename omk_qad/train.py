@@ -44,6 +44,7 @@ from .fakequant import (
     cosine_lr,
     install,
     load_adafactor_state,
+    move_metrics,
     opt_metrics,
 )
 from .losses import jaccard_topk_rest, kl_topk_rest, rkl_topk_rest
@@ -789,6 +790,7 @@ def build_student(a, layout: dict):
 
     ctl = Control(compute_dtype=torch.bfloat16 if cuda else torch.float32, beta2=a.beta2, clip=a.clip,
                   ggml_refresh=a.ggml_refresh, refresh=getattr(a, "refresh", 1),
+                  track_move=not getattr(a, "no_track_move", False),
                   dummy=torch.zeros((), requires_grad=True, device=a.device),
                   hadamard_block=layout.get("hadamard_block"))
     lc = Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"])  # the CLI wins over the layout's record
@@ -2377,9 +2379,10 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             probe.mode = "off"
         rolled = guard.observe(step, loss)
         om = opt_metrics(ctl)
+        mm = move_metrics(ctl)
         rl = info.get("row_loss") or [loss]
         row = {"train/loss": loss, "train/lr": ctl.lr, "train/tokens": info.get("tokens", 0),
-               "train/row_loss_max": max(rl), "train/row_loss_min": min(rl), **om,
+               "train/row_loss_max": max(rl), "train/row_loss_min": min(rl), **om, **mm,
                **({"opt/fp_grad_norm": info["fp_grad_norm"]} if "fp_grad_norm" in info else {}),
                **({"train/loop_share": info["loop_loss"] / max(1e-12, info["role_loss"]),
                    "train/loop_tokens": info["loop_tokens"], "train/lead_tokens": info["lead_tokens"]}
@@ -2403,6 +2406,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             say(f"step {step} loss={loss:.5f} lr={ctl.lr:.2e} {sps:.2f}s/step "
                 f"{mem:.1f}GiB {json.dumps(ctl.stats)} rows {ids} tokens {info.get('tokens', 0)} "
                 f"grad_norm {om.get('opt/grad_norm', 0):.4g} update_ratio {om.get('opt/update_ratio', 0):.3g}"
+                + (f" served_changed {mm['move/changed_frac']:.3g} served_l2 {mm['move/rel_l2']:.3g}"
+                   if "move/changed_frac" in mm else "")
                 + (f" loop_share {row['train/loop_share']:.3f}" if "train/loop_share" in row else "")
                 + "".join(f" tp_{nm} n {n} p {ps / max(1, n):.5f}"
                           for nm, (n, ps, _ul) in (info.get("token_penalty") or {}).items())
@@ -2684,6 +2689,9 @@ def main(argv=None) -> None:
     ap.add_argument("--ternary-method", default="top:86", help="ternarizer of PQ2_0 / PTQ1_0 tensors: top:K | opt")
     ap.add_argument("--export-only", default="embedding", help="classes quantized at export only, not in training")
     ap.add_argument("--ggml-refresh", type=int, default=1, help="re-encode libggml-typed segments every N steps")
+    ap.add_argument("--no-track-move", action="store_true",
+                    help="do not compare re-encoded payloads with the ones they replace (move/* served-weight "
+                         "movement metrics, moved_weights / compared_weights stats; on by default, bm-903)")
     ap.add_argument("--refresh", type=int, default=1,
                     help="re-encode GPU-typed segments (ModelOpt IQ1_S/IQ1_M, native IQ2/IQ3/IQ4/Q8_0) every N steps "
                          "instead of every update")

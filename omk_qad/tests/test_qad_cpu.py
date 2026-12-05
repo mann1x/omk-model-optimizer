@@ -1450,3 +1450,52 @@ def test_update_telemetry_matches_the_applied_step(monkeypatch, chunk):
     assert m["opt/grad_norm"] == pytest.approx(float(g.norm()), rel=1e-4)
     assert 0.0 <= m["opt/experts/clip_frac"] <= 1.0 and m["opt/experts/u_rms"] > 0
     assert ctl.opt == {} and fq.opt_metrics(ctl) == {}
+
+
+def test_move_metrics_measure_the_served_change(setup):
+    """move_metrics (bm-903, owner 2026-12-05): every re-encode is compared with the payload it replaces.
+
+    After a real optimizer update, the share of changed weights and the relative L2 must equal what the served
+    (dequantized) weights actually did; a served() with no update in between must add nothing; the cumulative counts
+    land in ctl.stats; --no-track-move turns it off.
+    """
+    from omk_qad import fakequant as fq
+    from omk_qad import train as T
+
+    model, lay = setup["moe"]
+    a = _args(model, mtp="freeze", imatrix=str(setup["cache"] / "imatrix.pt"))
+    student, lats, fp, ctl, head = T.build_student(a, torch.load(lay, weights_only=False))
+    full = {n: lat for n, lat in lats.items() if lat.segments and sum(s.n_rows for s in lat.segments) == lat.rows}
+    assert full
+    before = {n: lat.served().float().clone() for n, lat in full.items()}
+    fq.move_metrics(ctl)  # first encodes: nothing to compare against
+    assert ctl.move == {}
+    torch.manual_seed(0)
+    ctl.lr = 5e-2
+    w0 = {n: lat.param.data.clone() for n, lat in full.items()}
+    for lat in full.values():
+        lat.update(torch.randn(lat.shape) * lat.param.data.float().abs().mean())
+    assert any(not torch.equal(lat.param.data, w0[n]) for n, lat in full.items())
+    ctl.step += 1  # payloads re-encode once the step advances (the refresh window), as in training
+    after = {n: lat.served().float().clone() for n, lat in full.items()}
+    m = fq.move_metrics(ctl)
+    chg = sum(int((after[n] != before[n]).sum()) for n in full)
+    tot = sum(before[n].numel() for n in full)
+    dsq = sum(float((after[n] - before[n]).square().sum()) for n in full)
+    wsq = sum(float(before[n].square().sum()) for n in full)
+    assert chg > 0
+    assert m["move/changed_frac"] == pytest.approx(chg / tot, rel=1e-6)
+    assert m["move/rel_l2"] == pytest.approx((dsq / wsq) ** 0.5, rel=1e-4)
+    assert 0 < m["move/byte_frac"] <= 1
+    assert ctl.stats["moved_weights"] == chg and ctl.stats["compared_weights"] == tot
+    ctl.step += 1
+    for lat in full.values():
+        lat.served()  # no update: payloads are current, no re-encode, no movement
+    assert fq.move_metrics(ctl) == {} and ctl.stats["moved_weights"] == chg
+    ctl.track_move = False
+    for lat in full.values():
+        lat.update(torch.randn(lat.shape) * lat.param.data.float().abs().mean())
+    ctl.step += 1
+    for lat in full.values():
+        lat.served()
+    assert fq.move_metrics(ctl) == {}
