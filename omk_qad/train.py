@@ -2165,6 +2165,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             say("ROUTER", json.dumps(r["router"]))
         return r
 
+    from .fakequant import preload_modelopt
+
+    preload_modelopt()  # bm-903: never first inside a forward (its frames stay pinned): before init eval / resume
     if a.load and last_ck.exists() and Path(a.load).resolve() != last_ck.resolve() and "load" not in allow:
         raise SystemExit(f"RUN_REFUSED --load {a.load}: {last_ck} exists and would be overwritten by a resume from "
                          "another checkpoint (use a new --branch, or --allow-change load)")

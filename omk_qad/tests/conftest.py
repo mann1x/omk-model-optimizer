@@ -63,6 +63,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_qad_cpu.py": ("qad",),
     "test_run_safety_cpu.py": ("qad", "runctl"),
     "test_telemetry.py": ("qad",),
+    "test_import_pinning_cpu.py": ("qad",),  # lazy ModelOpt import must not pin train_step frames (bm-903)
     "test_e2e_cpu.py": ("qad", "gguf"),
     "test_gguf_eog_cpu.py": ("gguf", "qad"),
     "test_gguf_teacher_cpu.py": ("gguf",),
