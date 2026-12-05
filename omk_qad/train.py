@@ -28,6 +28,8 @@ import math
 import netrc
 import os
 import random
+import re
+import sys
 import time
 from pathlib import Path
 
@@ -1863,6 +1865,41 @@ def same_model(p: str, q: str) -> bool:
     return sig(a) == sig(b) and (a / "model.safetensors.index.json").exists()
 
 
+_CLI: dict = {}  # main() records argv + parser: a snapshot request carries the export command of THIS run
+# train-only options a snapshot's export must not inherit (the worker adds --load / --gguf / --device itself)
+SNAPSHOT_EXPORT_DROP = ("--phase", "--out", "--load", "--device", "--gguf", "--wandb-project", "--wandb-name",
+                        "--wandb-entity", "--no-wandb", "--allow-change", "--stop-at")
+
+
+def export_argv_of(argv: list[str] | None = None, parser: argparse.ArgumentParser | None = None) -> list[str]:
+    """The running trainer's command line as an ``--phase export`` command (train-run-only options removed).
+
+    Every other option is kept verbatim, so the export sees the run's model, layout, cache, imatrix, latent dtype,
+    MTP mode, top-k and export-only classes exactly as the trainer did.
+    """
+    argv = list(_CLI.get("argv", []) if argv is None else argv)
+    parser = parser or _CLI.get("parser")
+    if parser is None:
+        raise RuntimeError("export_argv_of: no parser recorded (main() was not the entry point)")
+    nargs = {o: act.nargs for act in parser._actions for o in act.option_strings}
+    out, i = [], 0
+    while i < len(argv):
+        tok = argv[i]
+        opt = tok.split("=", 1)[0]
+        i += 1
+        if opt not in SNAPSHOT_EXPORT_DROP:
+            out.append(tok)
+            continue
+        if "=" in tok or nargs.get(opt) == 0:
+            continue
+        if nargs.get(opt) in ("*", "+"):
+            while i < len(argv) and not argv[i].startswith("--"):
+                i += 1
+        else:
+            i += 1  # exactly one value
+    return ["--phase", "export", *out]
+
+
 def run_dir_of(a) -> Path:
     """Stage 1: <out>/stage1 ; stage 2: <out>/stage2/<branch>."""
     if a.stage == 1:
@@ -2260,6 +2297,46 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                    {**origin, "guard": guard.state()} if guard.on else origin)
         say(f"CHECKPOINT step {step} -> {path}")
 
+    def take_snapshot(step, label, saved_at, numbered_at):
+        """``snapshot`` request (control file / SIGRTMIN): pin this step's full state + an export request; keep going.
+
+        <run>/snapshots/snap_stepN[_label].pt is outside the numbered ckpt_step* rotation (never pruned). A checkpoint
+        written at this very step (numbered snapshot or last.pt) is hardlinked instead of written again (last.pt is
+        replaced by rename, so the link keeps this step's file). The .request.json is what omk_qad.snapshot_worker
+        exports when a GPU is free.
+        """
+        sd = run / "snapshots"
+        sd.mkdir(exist_ok=True)
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "-", label)[:40].strip("-.")
+        name = f"snap_step{step:07d}" + (f"_{tag}" if tag else "")
+        dst = sd / f"{name}.pt"
+        if dst.exists():
+            say(f"SNAPSHOT_SKIP step {step}: {dst} exists (never overwritten)")
+            return
+        src = run / f"ckpt_step{step:07d}.pt" if numbered_at == step else (last_ck if saved_at == step else None)
+        how = "saved"
+        if src is not None:
+            try:
+                os.link(src, dst)
+                os.link(src.with_suffix(".json"), dst.with_suffix(".json"))
+                how = f"hardlink of {src.name}"
+            except OSError as e:
+                for f in (dst, dst.with_suffix(".json")):
+                    f.unlink(missing_ok=True)
+                say(f"SNAPSHOT hardlink of {src} failed ({e}): writing a copy")
+                src = None
+        if src is None:
+            checkpoint(step, dst)
+        ev = next((r for r in reversed(results) if r.get("tag") == f"step{step}"), results[-1] if results else None)
+        eval_pt = Path(a.cache) / "eval.pt" if getattr(a, "cache", "") else None
+        atomic_json(sd / f"{name}.request.json", {
+            "step": step, "label": label, "ckpt": str(dst), "how": how, "status": "pending",
+            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "run": str(run),
+            "python": sys.executable, "pythonpath": str(Path(__file__).resolve().parents[1]),
+            "export_argv": export_argv_of(), "eval": str(eval_pt) if eval_pt and eval_pt.exists() else "",
+            "trainer_eval": {k: ev[k] for k in ("tag", "klk", "top1", "jaccard", "scored") if k in ev} if ev else None})
+        say(f"SNAPSHOT_REQUEST step {step} -> {dst} ({how}); {name}.request.json for omk_qad.snapshot_worker")
+
     def peak() -> str:  # read by omk_qad.multi preflight: what this student needs on its GPU
         if a.device == "cpu":
             return "PEAK_MEM allocated=0.0GiB reserved=0.0GiB (cpu)"
@@ -2267,6 +2344,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                 f"reserved={torch.cuda.max_memory_reserved(a.device) / 2**30:.2f}GiB")
 
     step = start - 1
+    numbered_at = None  # step of the numbered ckpt_step* written last (a snapshot request at that step hardlinks it)
     recent = collections.deque(maxlen=50)  # last losses: the median a SPIKE line is judged against
     guard.take(step)
     # bm-888: from_pretrained returns an eval-mode model and HF gradient checkpointing only runs while training; the
@@ -2367,8 +2445,14 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                     return
         if a.snapshot_every and step % a.snapshot_every == 0:
             checkpoint(step, run / f"ckpt_step{step:07d}.pt")
+            numbered_at = step
             for old in prune_snapshots(run, a.snapshot_keep):
                 say(f"SNAPSHOT pruned {old.name} (keep {a.snapshot_keep})")
+        hook = os.environ.get("OMK_QAD_SNAPSHOT_AT", "")  # tests only: "stepN[:label]" writes a request at step N
+        if hook.partition(":")[0] == f"step{step}":
+            control.path.write_text(f"snapshot {hook.partition(':')[2]}".strip() + "\n")
+        if not guard.bad and (label := control.take("snapshot")) is not None:  # held while the guard suspects a step
+            take_snapshot(step, label, saved_at, numbered_at)
         st.update(step=step, loss=loss)
         mode = control.mode()
         why = f"pause file {pause_file}" if pause_file.exists() else ("drain" if mode == "drain" else "")
@@ -2645,6 +2729,7 @@ def main(argv=None) -> None:
     ap.add_argument("--load", default="", help="train: resume from this full checkpoint (default: <run>/last.pt "
                     "if present); export: checkpoint whose weights to export")
     a = ap.parse_args(argv)
+    _CLI.update(argv=list(sys.argv[1:] if argv is None else argv), parser=ap)
     if a.token_penalty:
         if a.loss != "ce":
             raise SystemExit("--token-penalty needs --loss ce")

@@ -56,6 +56,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_kfac_attn_cpu.py": ("kfac",),
     "test_seed_latents.py": ("kfac", "qad"),
     "test_mtp_per_expert_cpu.py": ("qad", "mtp"),
+    "test_snapshot_cpu.py": ("qad", "runctl"),
     "test_ternary.py": ("ternary",),
     "test_layout_floors.py": ("layout",),
     "test_layout_ref.py": ("layout",),

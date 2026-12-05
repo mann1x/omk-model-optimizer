@@ -16,7 +16,10 @@ The rules (docs: backup_models/docs/plans/plan_omk_qad_run_safety.md):
   RunLock(path)                      flock; ``SystemExit("RUN_REFUSED ...")`` when another process holds it
   Control(path)                      ``<path>`` holds run | pause | drain; SIGUSR1 = drain, SIGUSR2 = toggle pause,
                                      SIGTERM / SIGINT = drain then (2nd) stop at once; ``boundary()`` blocks while
-                                     paused and returns the mode to act on; ``restore()`` puts the old handlers back
+                                     paused and returns the mode to act on; ``restore()`` puts the old handlers back.
+                                     One-shot REQUESTS (``REQUESTS``): ``snapshot [label]`` in the file, or SIGRTMIN
+                                     (``kill -s RTMIN <pid>``) = snapshot; ``take("snapshot")`` returns the label once
+                                     and resets the file to run (the run keeps going)
   State(path)                        ``update(status=..., **fields)`` -> atomic json with pid + time
   check_identity(path, current, allow)
                                      first run writes the manifest; later runs compare and refuse on a difference
@@ -33,11 +36,13 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 MODES = ("run", "pause", "drain")
+REQUESTS = ("snapshot",)  # one-shot: acted on once at a boundary, the run keeps its mode (run)
 
 
 def now() -> str:
@@ -46,7 +51,7 @@ def now() -> str:
 
 
 def _tmp(path: Path) -> Path:
-    return path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    return path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")  # threads share the pid
 
 
 def atomic_write(path: str | Path, data: str | bytes) -> None:
@@ -140,13 +145,17 @@ class Control:
         self.name, self.log = name, log
         self.term = 0
         self.pending: list[str] = []  # signal-handler log lines, printed at the next mode() (print is not reentrant)
+        self.requested: list[str] = []  # one-shot requests raised by a signal (list.append is signal-safe enough)
         if self.path.exists():
             old = self.path.read_text().strip()
             if old != "run":
                 self.log(f"{now()} {name}: control file said {old!r} at start -> reset to run (a restart is explicit)")
         atomic_write(self.path, "run\n")
-        self.prev = {s: signal.signal(s, h) for s, h in ((signal.SIGUSR1, self._drain), (signal.SIGUSR2, self._toggle),
-                                                         (signal.SIGTERM, self._term), (signal.SIGINT, self._term))}
+        handlers = [(signal.SIGUSR1, self._drain), (signal.SIGUSR2, self._toggle),
+                    (signal.SIGTERM, self._term), (signal.SIGINT, self._term)]
+        if hasattr(signal, "SIGRTMIN"):  # Linux: SIGRTMIN = snapshot request (no default action we would override)
+            handlers.append((signal.SIGRTMIN, self._snapshot))
+        self.prev = {s: signal.signal(s, h) for s, h in handlers}
 
     def restore(self) -> None:
         """Put back the signal handlers that were installed before this Control."""
@@ -164,6 +173,36 @@ class Control:
 
     def _drain(self, *_):
         self.set("drain", "SIGUSR1", True)
+
+    def _snapshot(self, *_):
+        self.requested.append("snapshot")
+        self.pending.append(f"{now()} {self.name}: SIGRTMIN -> snapshot requested (taken at the next boundary)")
+
+    def take(self, verb: str) -> str | None:
+        """A pending one-shot ``verb`` request: its label ("" without one) once, else None.
+
+        From a signal, or from the control file holding ``<verb> [label]`` -- which is then reset to run, unless a
+        pause / drain was written meanwhile (only a file that still holds the request is reset).
+        """
+        if verb not in REQUESTS:
+            raise ValueError(f"unknown request {verb!r} (known: {REQUESTS})")
+        while self.pending:
+            self.log(self.pending.pop(0))
+        if verb in self.requested:
+            self.requested.remove(verb)
+            return ""
+        try:
+            raw = self.path.read_text().strip()
+        except OSError:
+            return None
+        head, _, label = raw.partition(" ")
+        if head != verb:
+            return None
+        if self.path.read_text().strip() == raw:
+            atomic_write(self.path, "run\n")
+        label = label.strip()
+        self.log(f"{now()} {self.name}: control file {verb!r}{' ' + label if label else ''} taken -> run")
+        return label
 
     def _toggle(self, *_):
         self.set("run" if self._read() == "pause" else "pause", "SIGUSR2", True)

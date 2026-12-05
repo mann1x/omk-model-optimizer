@@ -102,6 +102,32 @@ $ENV -m omk_qad.train --phase export --model MODEL_DIR --layout runs/x/layout.pt
 Export proves every quantized tensor is the latent rows/columns training encoded, re-reads the file and checks every
 tensor against gguf-py's reference decoders, and writes the imatrix next to it.
 
+### A GGUF of a running run (snapshot on request)
+
+To test a mid-run state without stopping training, ask the trainer for a snapshot:
+
+```bash
+echo "snapshot probe-a" > runs/x/stage1/control      # or: kill -s RTMIN <trainer pid>
+```
+
+At the next step boundary the trainer pins that step's full state at `stage1/snapshots/snap_stepN_probe-a.pt` (a
+hardlink when a checkpoint was written at that very step, else a save; never pruned by `--snapshot-keep`), writes
+`snap_stepN_probe-a.request.json` (its own command line as an `--phase export` command, the eval set, its eval at that
+step) and keeps training. Requests are held while the divergence guard suspects a step.
+
+`omk_qad.snapshot_worker` turns requests into verified GGUFs on a GPU that is free (it never claims one: pass only GPUs
+you hold):
+
+```bash
+$ENV -m omk_qad.snapshot_worker --runs runs/x/stage1 --gpus 1 --watch \
+    --score-cmd "$PY scorer.py --gguf {gguf} --eval {eval} --device {device} --out {score_json}" \
+    --post-cmd "bash push_to_ollama_host.sh"      # SNAP_GGUF / SNAP_STEP / SNAP_LABEL / SNAP_SHA256 / SNAP_KLK
+```
+
+Per request: export (`PYTORCH_ALLOC_CONF=expandable_segments:True`), sha256 sidecar, the optional score (its KL is
+recorded next to the trainer's) and post hook. The request json carries the status; a restart resumes where it stopped
+and never rebuilds a finished GGUF. `echo drain > stage1/snapshots/worker.control` stops after the current request.
+
 ## Measuring
 
 [`evaluation.md`](evaluation.md): KLD vs the F16 GGUF and HumanEval/HE+, next to stock `llama-quantize` tiers of the
