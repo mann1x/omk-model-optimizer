@@ -13,13 +13,15 @@
 // levels, kmap over the 43692 2-bit codes, neighbour lists) come from omk_qad.iq2.tables, built exactly as
 // iq2xs_init_impl builds them. Variant index kT: 0 = IQ2_XXS, 1 = IQ2_XS, 2 = IQ2_S (omk_qad.iq2.KIND).
 
-#include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
+// No torch / ATen / c10 header may appear here: nvcc's front end (cudafe++ 13.x) mangles torch's headers, so all
+// tensor handling lives in iq2.cpp (host compiler only) and this file exports a raw-pointer launcher (iq2_launch.h).
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cfloat>
-#include <optional>
+#include <cstdint>
+
+#include "iq2_launch.h"
 
 namespace {
 
@@ -325,52 +327,24 @@ __global__ void iq2_encode(const float *x, int64_t nblocks, int64_t blocks_per_r
 
 }  // namespace
 
-at::Tensor iq2_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance, int64_t kind, at::Tensor grid,
-                         at::Tensor kmap, at::Tensor neigh) {
-  TORCH_CHECK(kind >= 0 && kind <= 2, "iq2_pack: kind must be 0 (IQ2_XXS), 1 (IQ2_XS) or 2 (IQ2_S), got ", kind);
-  const bool s = kind == 2;
-  const char *name = kind == 0 ? "IQ2_XXS" : kind == 1 ? "IQ2_XS" : "IQ2_S";
-  const int64_t grid_n = kind == 0 ? 256 : kind == 1 ? 512 : 1024;
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kFloat && input.dim() == 2 && input.is_contiguous(),
-              name, ": input must be a contiguous float32 CUDA [rows, cols] tensor");
-  const int64_t rows = input.size(0), cols = input.size(1);
-  TORCH_CHECK(cols % 256 == 0, name, ": cols must be a multiple of 256");
-  TORCH_CHECK(grid.is_cuda() && grid.scalar_type() == at::kByte && grid.is_contiguous() &&
-                  grid.device() == input.device() && grid.numel() == grid_n * 8,
-              name, ": grid must be a contiguous uint8 [", grid_n, ", 8] tensor on the input's device");
-  for (const auto *tab : {&kmap, &neigh})
-    TORCH_CHECK(tab->is_cuda() && tab->scalar_type() == at::kInt && tab->is_contiguous() &&
-                    tab->device() == input.device(),
-                name, ": kmap / neigh must be contiguous int32 tensors on the input's device");
-  TORCH_CHECK(kmap.numel() == kKmap, name, ": kmap must have ", kKmap, " entries");
-  const float *imp = nullptr;
-  if (importance.has_value()) {
-    const auto &i = *importance;
-    TORCH_CHECK(i.is_cuda() && i.scalar_type() == at::kFloat && i.dim() == 1 && i.numel() == cols &&
-                    i.is_contiguous() && i.device() == input.device(),
-                name, ": importance must be a contiguous float32 [cols] tensor on the input's device");
-    imp = i.data_ptr<float>();
-  }
-  TORCH_CHECK(s || imp, name, ": requires an importance matrix (llama.cpp: 'missing quantization weights')");
-  c10::cuda::CUDAGuard guard(input.device());
-  const int64_t bpr = cols / 256, nblocks = rows * bpr;
-  const int nbytes = kind == 0 ? kXxsBytes : kind == 1 ? kXsBytes : kSBytes;
-  auto out = at::zeros({rows, bpr, nbytes}, input.options().dtype(at::kByte));
-  if (nblocks == 0) return out;
-  const Tables t{grid.data_ptr<uint8_t>(), kmap.data_ptr<int>(), neigh.data_ptr<int>()};
-  const auto stream = c10::cuda::getCurrentCUDAStream();
-  const float *xp = input.data_ptr<float>();
-  uint8_t *op = out.data_ptr<uint8_t>();
+static_assert(kXxsBytes == omk_qad::iq2::kXxsBytes && kXsBytes == omk_qad::iq2::kXsBytes &&
+                  kSBytes == omk_qad::iq2::kSBytes && kKmap == omk_qad::iq2::kKmap,
+              "iq2_launch.h out of sync");
+
+cudaError_t omk_qad::iq2::launch(int kind, const float *x, int64_t nblocks, int64_t blocks_per_row,
+                                 const float *importance, const uint8_t *grid, const int *kmap, const int *neigh,
+                                 uint8_t *out, cudaStream_t stream) {
+  if (nblocks <= 0) return cudaSuccess;
+  const Tables t{grid, kmap, neigh};
   if (kind == 0) {
     constexpr int kGroups = kThreads / 8;
     const unsigned nblk = static_cast<unsigned>((nblocks + kGroups - 1) / kGroups);
-    iq2_encode<0><<<nblk, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, t, op);
+    iq2_encode<0><<<nblk, kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, t, out);
   } else {
     constexpr int kGroups = kThreads / 16;
     const unsigned nblk = static_cast<unsigned>((nblocks + kGroups - 1) / kGroups);
-    if (kind == 1) iq2_encode<1><<<nblk, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, t, op);
-    else iq2_encode<2><<<nblk, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, t, op);
+    if (kind == 1) iq2_encode<1><<<nblk, kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, t, out);
+    else iq2_encode<2><<<nblk, kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, t, out);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return out;
+  return cudaGetLastError();
 }

@@ -9,10 +9,14 @@
 // an integer -- which zeroes the scale's low byte (bug-832 / bug-966; gate the built .so with
 // `cuobjdump -sass | grep -c F2I.U8.F16` == 0).
 
-#include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
+// No torch / ATen / c10 header may appear here: nvcc's front end (cudafe++ 13.x) mangles torch's headers, so all
+// tensor handling lives in q8.cpp (host compiler only) and this file exports a raw-pointer launcher (q8_launch.h).
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "q8_launch.h"
 
 namespace {
 
@@ -38,18 +42,11 @@ __global__ void q8_0_encode(const float *__restrict__ x, int64_t nblocks, uint8_
 
 }  // namespace
 
-at::Tensor q8_0_pack_cuda(at::Tensor input) {
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kFloat && input.dim() == 2 && input.is_contiguous(),
-              "q8_0_pack: contiguous float32 CUDA [rows, cols] expected");
-  const int64_t rows = input.size(0), cols = input.size(1);
-  TORCH_CHECK(cols % kBlock == 0, "q8_0_pack: cols must be a multiple of 32, got ", cols);
-  const c10::cuda::CUDAGuard guard(input.device());
-  const int64_t nblocks = rows * (cols / kBlock);
-  auto out = at::empty({rows, cols / kBlock, kBytes}, input.options().dtype(at::kByte));
-  if (nblocks == 0) return out;
+static_assert(kBlock == omk_qad::q8::kBlock && kBytes == omk_qad::q8::kBytes, "q8_launch.h out of sync");
+
+cudaError_t omk_qad::q8::launch(const float *x, int64_t nblocks, uint8_t *out, cudaStream_t stream) {
+  if (nblocks <= 0) return cudaSuccess;
   const int64_t grid = (nblocks + kThreads - 1) / kThreads;
-  q8_0_encode<<<static_cast<unsigned>(grid), kThreads, 0, c10::cuda::getCurrentCUDAStream()>>>(
-      input.data_ptr<float>(), nblocks, out.data_ptr<uint8_t>());
-  C10_CUDA_CHECK(cudaGetLastError());
-  return out;
+  q8_0_encode<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(x, nblocks, out);
+  return cudaGetLastError();
 }

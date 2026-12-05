@@ -115,7 +115,9 @@ def test_legacy_row_sigma2_is_the_rows(qtype):
     """
     lib = _lib()
     x = torch.randn(4, 512, generator=torch.Generator().manual_seed(9)) * 0.05
-    imat = torch.rand(512) + 0.2
+    # seeded: on random draws the slice equals the row prefix in up to 1/3 of cases for Q5_0 (libggml alone);
+    # seed 2 differs for all four types
+    imat = torch.rand(512, generator=torch.Generator().manual_seed(2)) + 0.2
     full = lib.encode(qtype, x, imat)
     assert torch.equal(kquant.encode(qtype, x.cuda(), imat.cuda()).cpu(), full)
     sl = kquant.encode(qtype, x[:, :64].cuda().contiguous(), imat[:64].cuda()).cpu()

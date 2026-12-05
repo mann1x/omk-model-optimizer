@@ -147,7 +147,8 @@ def test_codec_decode_honours_device(qtype):
 
     codec = Codec(LLAMA_CPP)
     x = torch.randn(32, 512, device="cuda") * 0.02
-    payload = codec.encode(qtype, x, None)
+    imp = x.square().mean(0) if qtype == "IQ2_XXS" else None  # IQ2_XXS encodes only with an imatrix (bm-896)
+    payload = codec.encode(qtype, x, imp)
     d = codec.decode(qtype, payload, 32, 512, "cpu")
     assert d.device.type == "cpu" and tuple(d.shape) == (32, 512)
 

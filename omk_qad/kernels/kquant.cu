@@ -22,12 +22,15 @@
 // store of a cvt.f16 result to F2I.U8.F16, the half's VALUE truncated to an integer, zeroing the low byte of every scale
 // (bug-832 / bug-966; gate the built .so with `cuobjdump -sass | grep -c F2I.U8.F16` == 0).
 
-#include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
+// No torch / ATen / c10 header may appear here: nvcc's front end (cudafe++ 13.x) mangles torch's headers, so all
+// tensor handling lives in kquant.cpp (host compiler only) and this file exports a raw-pointer launcher
+// (kquant_launch.h).
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
-#include <optional>
+#include <cstdint>
+
+#include "kquant_launch.h"
 
 namespace {
 
@@ -787,36 +790,31 @@ __global__ void legacy_encode(const float *__restrict__ x, int64_t nblocks, int6
   }
 }
 
-at::Tensor pack(const char *name, int block, int nbytes, int which, at::Tensor input,
-                std::optional<at::Tensor> importance) {
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kFloat && input.dim() == 2 && input.is_contiguous(),
-              name, ": input must be a contiguous float32 CUDA [rows, cols] tensor");
-  const int64_t rows = input.size(0), cols = input.size(1);
-  TORCH_CHECK(cols % block == 0, name, ": cols must be a multiple of ", block);
-  const float *imp = nullptr;
-  if (importance.has_value()) {
-    const auto &i = *importance;
-    TORCH_CHECK(i.is_cuda() && i.scalar_type() == at::kFloat && i.dim() == 1 && i.numel() == cols &&
-                    i.is_contiguous() && i.device() == input.device(),
-                name, ": importance must be a contiguous float32 [cols] tensor on the input's device");
-    imp = i.data_ptr<float>();
-  }
-  c10::cuda::CUDAGuard guard(input.device());
-  const int64_t bpr = cols / block, nblocks = rows * bpr;
-  auto out = at::empty({rows, bpr, nbytes}, input.options().dtype(at::kByte));
-  if (nblocks == 0) return out;
-  const auto stream = c10::cuda::getCurrentCUDAStream();
-  const float *xp = input.data_ptr<float>();
-  uint8_t *op = out.data_ptr<uint8_t>();
+}  // namespace
+
+static_assert(kQK == omk_qad::kquant::kQK && kLeg == omk_qad::kquant::kLeg && kQ2Bytes == omk_qad::kquant::kQ2Bytes &&
+                  kQ3Bytes == omk_qad::kquant::kQ3Bytes && kQ4Bytes == omk_qad::kquant::kQ4Bytes &&
+                  kQ5Bytes == omk_qad::kquant::kQ5Bytes && kQ6Bytes == omk_qad::kquant::kQ6Bytes &&
+                  kQ40Bytes == omk_qad::kquant::kQ40Bytes && kQ41Bytes == omk_qad::kquant::kQ41Bytes &&
+                  kQ50Bytes == omk_qad::kquant::kQ50Bytes && kQ51Bytes == omk_qad::kquant::kQ51Bytes,
+              "kquant_launch.h out of sync");
+
+cudaError_t omk_qad::kquant::launch(int which, const float *x, int64_t rows, int64_t cols, int64_t nblocks,
+                                    int64_t blocks_per_row, const float *importance, float *sigma2, uint8_t *out,
+                                    cudaStream_t stream) {
+  if (nblocks <= 0) return cudaSuccess;
+  const float *imp = importance;
+  const int64_t bpr = blocks_per_row;
+  const float *xp = x;
+  uint8_t *op = out;
   if (which >= 40) {  // legacy block-32
-    at::Tensor sig;
     const float *sp = nullptr;
     if (imp) {
-      sig = at::empty({rows}, input.options());
       row_sigma2<<<static_cast<unsigned>((rows + kThreads - 1) / kThreads), kThreads, 0, stream>>>(xp, rows, cols,
-                                                                                                    sig.data_ptr<float>());
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      sp = sig.data_ptr<float>();
+                                                                                                    sigma2);
+      const cudaError_t err = cudaGetLastError();
+      if (err != cudaSuccess) return err;
+      sp = sigma2;
     }
     const unsigned grid = static_cast<unsigned>((nblocks + kThreads - 1) / kThreads);
     switch (which) {
@@ -825,8 +823,7 @@ at::Tensor pack(const char *name, int block, int nbytes, int which, at::Tensor i
       case 50: legacy_encode<50><<<grid, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, sp, op); break;
       default: legacy_encode<51><<<grid, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, sp, op); break;
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return out;
+    return cudaGetLastError();
   }
   const int per_cta = (which == 4 || which == 5) ? kThreads / 8 : kThreads / 16;
   const unsigned grid = static_cast<unsigned>((nblocks + per_cta - 1) / per_cta);
@@ -837,44 +834,5 @@ at::Tensor pack(const char *name, int block, int nbytes, int which, at::Tensor i
     case 5: qk45_encode<true><<<grid, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, op); break;
     default: q6k_encode<<<grid, kThreads, 0, stream>>>(xp, nblocks, bpr, imp, op); break;
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return out;
-}
-
-}  // namespace
-
-at::Tensor q2_k_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q2_K", kQK, kQ2Bytes, 2, input, importance);
-}
-
-at::Tensor q3_k_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q3_K", kQK, kQ3Bytes, 3, input, importance);
-}
-
-at::Tensor q4_k_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q4_K", kQK, kQ4Bytes, 4, input, importance);
-}
-
-at::Tensor q5_k_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q5_K", kQK, kQ5Bytes, 5, input, importance);
-}
-
-at::Tensor q6_k_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q6_K", kQK, kQ6Bytes, 6, input, importance);
-}
-
-at::Tensor q4_0_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q4_0", kLeg, kQ40Bytes, 40, input, importance);
-}
-
-at::Tensor q4_1_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q4_1", kLeg, kQ41Bytes, 41, input, importance);
-}
-
-at::Tensor q5_0_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q5_0", kLeg, kQ50Bytes, 50, input, importance);
-}
-
-at::Tensor q5_1_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("Q5_1", kLeg, kQ51Bytes, 51, input, importance);
+  return cudaGetLastError();
 }

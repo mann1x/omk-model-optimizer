@@ -9,13 +9,15 @@
 // re-snap), then the group sets the fp16 super-block scale and the 4-bit sub-block scales. The tables (packed grid,
 // kmap, neighbour lists) come from omk_qad.iq3.tables, built exactly as iq3xs_init_impl builds them.
 
-#include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
+// No torch / ATen / c10 header may appear here: nvcc's front end (cudafe++ 13.x) mangles torch's headers, so all
+// tensor handling lives in iq3.cpp (host compiler only) and this file exports a raw-pointer launcher (iq3_launch.h).
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cfloat>
-#include <optional>
+#include <cstdint>
+
+#include "iq3_launch.h"
 
 namespace {
 
@@ -230,40 +232,17 @@ __global__ void iq3_encode(const float *x, int64_t nblocks, int64_t blocks_per_r
 
 }  // namespace
 
-at::Tensor iq3_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance, bool s, at::Tensor grid,
-                         at::Tensor kmap, at::Tensor neigh) {
-  const char *name = s ? "IQ3_S" : "IQ3_XXS";
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kFloat && input.dim() == 2 && input.is_contiguous(),
-              name, ": input must be a contiguous float32 CUDA [rows, cols] tensor");
-  const int64_t rows = input.size(0), cols = input.size(1);
-  TORCH_CHECK(cols % 256 == 0, name, ": cols must be a multiple of 256");
-  for (const auto *tab : {&grid, &kmap, &neigh})
-    TORCH_CHECK(tab->is_cuda() && tab->scalar_type() == at::kInt && tab->is_contiguous() &&
-                    tab->device() == input.device(),
-                name, ": tables must be contiguous int32 tensors on the input's device");
-  TORCH_CHECK(grid.numel() == (s ? 512 : 256) && kmap.numel() == 4096, name, ": wrong table sizes");
-  const float *imp = nullptr;
-  if (importance.has_value()) {
-    const auto &i = *importance;
-    TORCH_CHECK(i.is_cuda() && i.scalar_type() == at::kFloat && i.dim() == 1 && i.numel() == cols &&
-                    i.is_contiguous() && i.device() == input.device(),
-                name, ": importance must be a contiguous float32 [cols] tensor on the input's device");
-    imp = i.data_ptr<float>();
-  }
-  c10::cuda::CUDAGuard guard(input.device());
-  const int64_t bpr = cols / 256, nblocks = rows * bpr;
-  const int nbytes = s ? kSBytes : kXxsBytes;
-  auto out = at::zeros({rows, bpr, nbytes}, input.options().dtype(at::kByte));
-  if (nblocks == 0) return out;
-  const Tables t{reinterpret_cast<const uint32_t *>(grid.data_ptr<int>()), kmap.data_ptr<int>(), neigh.data_ptr<int>()};
-  const auto stream = c10::cuda::getCurrentCUDAStream();
+static_assert(kXxsBytes == omk_qad::iq3::kXxsBytes && kSBytes == omk_qad::iq3::kSBytes, "iq3_launch.h out of sync");
+
+cudaError_t omk_qad::iq3::launch(bool s, const float *x, int64_t nblocks, int64_t blocks_per_row,
+                                 const float *importance, const int *grid, const int *kmap, const int *neigh,
+                                 uint8_t *out, cudaStream_t stream) {
+  if (nblocks <= 0) return cudaSuccess;
+  const Tables t{reinterpret_cast<const uint32_t *>(grid), kmap, neigh};
   const unsigned nblk = static_cast<unsigned>((nblocks + kGroups - 1) / kGroups);
   if (s)
-    iq3_encode<true><<<nblk, kThreads, 0, stream>>>(input.data_ptr<float>(), nblocks, bpr, imp, t,
-                                                     out.data_ptr<uint8_t>());
+    iq3_encode<true><<<nblk, kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, t, out);
   else
-    iq3_encode<false><<<nblk, kThreads, 0, stream>>>(input.data_ptr<float>(), nblocks, bpr, imp, t,
-                                                      out.data_ptr<uint8_t>());
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return out;
+    iq3_encode<false><<<nblk, kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, t, out);
+  return cudaGetLastError();
 }

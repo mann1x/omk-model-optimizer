@@ -8,12 +8,14 @@
 // group sets the super-block scale and the 6-bit sub-block scales. IQ4_NL: one thread per 32-value block.
 // importance (optional, float32 [cols]) is llama-quantize's E[x^2] per input column.
 
-#include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
+// No torch / ATen / c10 header may appear here: nvcc's front end (cudafe++ 13.x) mangles torch's headers, so all
+// tensor handling lives in iq4.cpp (host compiler only) and this file exports a raw-pointer launcher (iq4_launch.h).
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
-#include <optional>
+#include <cstdint>
+
+#include "iq4_launch.h"
 
 namespace {
 
@@ -163,44 +165,21 @@ __global__ void iq4_nl_encode(const float *x, int64_t nblocks, int64_t blocks_pe
   for (int j = 0; j < 16; ++j) p[2 + j] = static_cast<uint8_t>(lev[j] | (lev[16 + j] << 4));
 }
 
-at::Tensor pack(const char *name, int block, int nbytes, bool xs, at::Tensor input,
-                std::optional<at::Tensor> importance) {
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kFloat && input.dim() == 2 && input.is_contiguous(),
-              name, ": input must be a contiguous float32 CUDA [rows, cols] tensor");
-  const int64_t rows = input.size(0), cols = input.size(1);
-  TORCH_CHECK(cols % block == 0, name, ": cols must be a multiple of ", block);
-  const float *imp = nullptr;
-  if (importance.has_value()) {
-    const auto &i = *importance;
-    TORCH_CHECK(i.is_cuda() && i.scalar_type() == at::kFloat && i.dim() == 1 && i.numel() == cols &&
-                    i.is_contiguous() && i.device() == input.device(),
-                name, ": importance must be a contiguous float32 [cols] tensor on the input's device");
-    imp = i.data_ptr<float>();
-  }
-  c10::cuda::CUDAGuard guard(input.device());
-  const int64_t bpr = cols / block, nblocks = rows * bpr;
-  auto out = at::empty({rows, bpr, nbytes}, input.options().dtype(at::kByte));
-  if (nblocks == 0) return out;
-  const auto stream = c10::cuda::getCurrentCUDAStream();
-  if (xs) {
-    const int64_t grid = (nblocks + kThreads / 8 - 1) / (kThreads / 8);
-    iq4_xs_encode<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(input.data_ptr<float>(), nblocks, bpr, imp,
-                                                                         out.data_ptr<uint8_t>());
-  } else {
-    const int64_t grid = (nblocks + kThreads - 1) / kThreads;
-    iq4_nl_encode<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(input.data_ptr<float>(), nblocks, bpr, imp,
-                                                                         out.data_ptr<uint8_t>());
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return out;
-}
-
 }  // namespace
 
-at::Tensor iq4_xs_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("IQ4_XS", kXsBlock, kXsBytes, true, input, importance);
-}
+static_assert(kSub == omk_qad::iq4::kNlBlock && kXsBlock == omk_qad::iq4::kXsBlock &&
+                  kXsBytes == omk_qad::iq4::kXsBytes && kNlBytes == omk_qad::iq4::kNlBytes,
+              "iq4_launch.h out of sync");
 
-at::Tensor iq4_nl_pack_cuda(at::Tensor input, std::optional<at::Tensor> importance) {
-  return pack("IQ4_NL", kSub, kNlBytes, false, input, importance);
+cudaError_t omk_qad::iq4::launch(bool xs, const float *x, int64_t nblocks, int64_t blocks_per_row,
+                                 const float *importance, uint8_t *out, cudaStream_t stream) {
+  if (nblocks <= 0) return cudaSuccess;
+  if (xs) {
+    const int64_t grid = (nblocks + kThreads / 8 - 1) / (kThreads / 8);
+    iq4_xs_encode<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, out);
+  } else {
+    const int64_t grid = (nblocks + kThreads - 1) / kThreads;
+    iq4_nl_encode<<<static_cast<unsigned>(grid), kThreads, 0, stream>>>(x, nblocks, blocks_per_row, importance, out);
+  }
+  return cudaGetLastError();
 }
