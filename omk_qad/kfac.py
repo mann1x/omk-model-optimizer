@@ -307,17 +307,17 @@ def instrument(model, drop_resid: float = 0.0) -> list:
     """
     layers = list(model.model.layers)
     for layer in layers:
-        if getattr(layer, "enable_moe_block", False):
-            layer.experts.forward = types.MethodType(_experts_forward, layer.experts)
-            layer.experts._kfac = None
-        mlp = getattr(layer, "mlp", None)
+        ex = moe_of(layer)
+        if ex is not None:  # Gemma-4 and Qwen3.5-MoE experts run the same eager loop (same signature and math)
+            ex.forward = types.MethodType(_experts_forward, ex)
+            ex._kfac = None
+        mlp = dense_mlp_of(layer)
         if mlp is not None:
             mlp._kfac = None
 
         if drop_resid > 0:
             def resid_hook(module, args, kwargs, _layer=layer):
-                acc = getattr(getattr(_layer, "experts", None), "_kfac", None) or getattr(
-                    getattr(_layer, "mlp", None), "_kfac", None)
+                acc = getattr(moe_of(_layer), "_kfac", None) or getattr(dense_mlp_of(_layer), "_kfac", None)
                 if acc is None:
                     return
                 hs = args[0] if args else kwargs["hidden_states"]  # [1, S, H]
@@ -326,9 +326,6 @@ def instrument(model, drop_resid: float = 0.0) -> list:
                 acc.dropped += int((~acc.keep).sum())
 
             layer.register_forward_pre_hook(resid_hook, with_kwargs=True)
-        if mlp is None:
-            continue
-
         def lin_hook(name):
             def hook(module, args, output, _mlp=mlp, _name=name):
                 acc = _mlp._kfac
@@ -352,7 +349,7 @@ def instrument(model, drop_resid: float = 0.0) -> list:
                                                          "down_proj": "down_G"}[_name], keep))
             return hook
 
-        for name in ("gate_proj", "up_proj", "down_proj"):
+        for name in ("gate_proj", "up_proj", "down_proj") if mlp is not None else ():  # MoE without shared: none
             getattr(mlp, name).register_forward_hook(lin_hook(name))
         att = attn_of(layer)
         if att is None:
@@ -385,15 +382,36 @@ def instrument(model, drop_resid: float = 0.0) -> list:
 
 
 def moe_of(layer):
-    """The layer's routed experts module, or None for a dense layer."""
-    return layer.experts if getattr(layer, "enable_moe_block", False) else None
+    """The layer's routed experts module, or None for a dense layer.
+
+    Gemma-4: ``layer.experts`` (``enable_moe_block``); Qwen3.5-MoE (bm-909): ``layer.mlp.experts`` of the sparse MoE
+    block -- both hold ``gate_up_proj`` [E, 2I, H] / ``down_proj`` [E, H, I].
+    """
+    if getattr(layer, "enable_moe_block", False):
+        return layer.experts
+    ex = getattr(getattr(layer, "mlp", None), "experts", None)
+    return ex if ex is not None and hasattr(ex, "gate_up_proj") else None
+
+
+def dense_mlp_of(layer):
+    """The layer's dense gate/up/down MLP, or None.
+
+    Gemma-4 and dense / hybrid Qwen3.5: ``layer.mlp``. Qwen3.5-MoE: the sparse block's ``shared_expert`` (GGUF
+    ``ffn_*_shexp``; its sigmoid gate scales the output, so the G collected at its down_proj already carries it).
+    """
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+        return None
+    if hasattr(mlp, "shared_expert"):
+        return mlp.shared_expert
+    return mlp if hasattr(mlp, "gate_proj") else None
 
 
 def new_acc(layer, device, a) -> LayerAcc:
     """Accumulator of one layer for the CLI args ``a`` (``a.groups``: mlp / attn / mlp,attn)."""
     groups = getattr(a, "groups", "mlp").split(",")
     mlp = "mlp" in groups
-    return LayerAcc(moe_of(layer) if mlp else None, getattr(layer, "mlp", None), device, a.down_g, a.dense or not mlp,
+    return LayerAcc(moe_of(layer) if mlp else None, dense_mlp_of(layer), device, a.down_g, a.dense or not mlp,
                     a.drop_grow, attn_of(layer) if "attn" in groups else None, mlp_acc=mlp)
 
 
@@ -401,10 +419,11 @@ def attach(layers, accs: dict) -> None:
     """Point each layer's experts / MLP at its accumulator (None = not collected in this pass)."""
     for li, layer in enumerate(layers):
         acc = accs.get(li)
-        if getattr(layer, "enable_moe_block", False):
-            layer.experts._kfac = acc
-        if getattr(layer, "mlp", None) is not None:
-            layer.mlp._kfac = acc
+        ex, dm = moe_of(layer), dense_mlp_of(layer)
+        if ex is not None:  # only an accumulator WITH expert slots (grow probe / attention-only: none, bm-909)
+            ex._kfac = acc if acc is not None and acc.f else None
+        if dm is not None:
+            dm._kfac = acc
         att = attn_of(layer)
         if att is not None:
             att[1]._kfac = acc
@@ -574,7 +593,7 @@ def probe_grow(model, layers, rows, a, device, out: Path) -> None:
              else sorted({round(i * (n - 1) / 6) for i in range(7)}))
     accs = {}
     for j in probe:
-        acc = LayerAcc(None, layers[j].mlp, device, a.down_g, False, float("inf"))
+        acc = LayerAcc(None, dense_mlp_of(layers[j]), device, a.down_g, False, float("inf"))
         acc.dense, acc.probe_only, acc.record = {"n": 0}, True, []  # no factors: the 7 dense trios OOMed the 27B
         accs[j] = acc
     attach(layers, accs)
@@ -693,7 +712,7 @@ def main(argv=None) -> None:
         if "mlp" not in a.groups.split(","):
             if attn_of(layers[j]) is None:
                 raise SystemExit(f"KFAC_FAIL layer {j} has no attention module this collector knows")
-        elif moe_of(layers[j]) is None and not (a.dense and getattr(layers[j], "mlp", None) is not None):
+        elif moe_of(layers[j]) is None and not (a.dense and dense_mlp_of(layers[j]) is not None):
             raise SystemExit(f"KFAC_FAIL layer {j} has no MoE block (dense model: pass --dense)")
     self_check(model, layers, rows, a, device, ref)
     if a.check_only:

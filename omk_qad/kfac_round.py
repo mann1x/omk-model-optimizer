@@ -35,6 +35,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -62,6 +63,14 @@ STEMS = {
     "ffn_gate": ("dense_mlp_in_A", "dense_gate_G", False),
     "ffn_up": ("dense_mlp_in_A", "dense_up_G", False),
     "ffn_down": ("dense_down_A", "dense_down_G", False),
+    # Qwen3.5-MoE (qwen35moe, bm-909): llama.cpp writes the routed gate and up as two tensors (HF gate_up_proj rows
+    # [0, I) and [I, 2I), same order) -> A is the shared gu_A, G the matching diagonal block of the fused gu_G
+    # (EXPERT_G_HALF); the shared expert is the "dense" MLP of omk_qad.kfac (dense_mlp_of -> shared_expert)
+    "ffn_gate_exps": ("gu_A", "gu_G", True),
+    "ffn_up_exps": ("gu_A", "gu_G", True),
+    "ffn_gate_shexp": ("dense_mlp_in_A", "dense_gate_G", False),
+    "ffn_up_shexp": ("dense_mlp_in_A", "dense_up_G", False),
+    "ffn_down_shexp": ("dense_down_A", "dense_down_G", False),
     # attention (omk_qad.kfac --groups attn; 2026-11-29): factors in HF order, mapped to GGUF order by hf_perm.
     # Linear attention (Qwen3.5 GatedDeltaNet) in linear layers, full attention in the others; a stem a layer does
     # not have is skipped for that layer.
@@ -86,16 +95,24 @@ ATTN_STEMS = ["attn_qkv_gate", "ssm_beta_alpha", "ssm_out", "attn_q", "attn_k", 
 SPLIT_OF = {"attn_qkv": ("attn_qkv_gate", 0), "attn_gate": ("attn_qkv_gate", 1),
             "ssm_beta": ("ssm_beta_alpha", 0), "ssm_alpha": ("ssm_beta_alpha", 1)}
 SPLIT_FIRST = {"attn_qkv_gate": "attn_qkv", "ssm_beta_alpha": "ssm_beta"}
+SPLIT_HALVES = {"attn_qkv_gate": ("attn_qkv", "attn_gate"), "ssm_beta_alpha": ("ssm_beta", "ssm_alpha")}
+# routed stems whose G is one half of the fused gate_up G: 0 = rows [0, I) (gate), 1 = [I, 2I) (up); I = the tensor's
+# own row count (the fused G must be exactly 2I wide -- checked)
+EXPERT_G_HALF = {"ffn_gate_exps": 0, "ffn_up_exps": 1}
+QWEN_MOE_STEMS = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"]
 # GGUF stem -> (which axis llama.cpp may have permuted, the HF projections concatenated along it, in order)
 HF_SOURCES = {"attn_qkv_gate": ("rows", ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z"]),
               "ssm_beta_alpha": ("rows", ["linear_attn.in_proj_b", "linear_attn.in_proj_a"]),
               "ssm_out": ("cols", ["linear_attn.out_proj"]),
               "attn_q": ("rows", ["self_attn.q_proj"]), "attn_k": ("rows", ["self_attn.k_proj"]),
               "attn_v": ("rows", ["self_attn.v_proj"]), "attn_output": ("cols", ["self_attn.o_proj"])}
-STEM_SETS = {"gate_up": ["ffn_gate_up_exps"], "routed": ["ffn_gate_up_exps", "ffn_down_exps"], "all": list(STEMS),
+STEM_SETS = {"gate_up": ["ffn_gate_up_exps"], "routed": ["ffn_gate_up_exps", "ffn_down_exps"],
+             "all": [st for st in STEMS if st not in QWEN_MOE_STEMS],  # Gemma-4 / dense names (as before bm-909)
              "down_dense": ["ffn_down_exps", "ffn_gate", "ffn_up", "ffn_down"],  # on top of a gate_up-rounded --ref
              "dense": ["ffn_gate", "ffn_up", "ffn_down"],  # a dense / hybrid model (Qwen3.5-3.8 qwen35): no experts
-             "attn": ATTN_STEMS}  # the attention projections (factors from omk_qad.kfac --groups attn)
+             "attn": ATTN_STEMS,  # the attention projections (factors from omk_qad.kfac --groups attn)
+             "qwen_moe": QWEN_MOE_STEMS,  # Qwen3.5-MoE routed + shared expert (factors need --dense)
+             "qwen_moe_attn": QWEN_MOE_STEMS + ATTN_STEMS}  # both in one pass (factors from --groups mlp,attn --dense)
 METHODS = ("rtn", "gptq")
 # Encoded by libggml (ggml_quantize_chunk, the code llama-quantize runs); need --llama-cpp: IQ1_S / IQ1_M only.
 # Every other llama.cpp type a published ladder puts on an MLP tensor has a project CUDA kernel, byte-identical to
@@ -217,6 +234,8 @@ def load_imatrix(path: str, layers: list[int], stems: list[str] | None = None) -
     for j in layers:
         for stem in stems or [STEM]:
             name = SPLIT_OF.get(stem, (stem,))[0]  # a split half reads its merged tensor's entry (one shared input)
+            if f"blk.{j}.{name}.weight.counts" not in t:
+                name = stem  # a GGUF converted with the split names (Qwen3.5-MoE): the half has its own entry
             if f"blk.{j}.{name}.weight.counts" not in t and stem in ATTN_STEMS:
                 continue
             c = np.asarray(t[f"blk.{j}.{name}.weight.counts"].data, dtype=np.float64).reshape(-1, 1)  # [E, 1]
@@ -427,6 +446,17 @@ def ste_refine(latent: torch.Tensor, w0: torch.Tensor, a: torch.Tensor, g: torch
     return best
 
 
+def merged_rows(base: Gguf, layer: int, stem: str) -> np.ndarray:
+    """``base``'s dequantised ``blk.<layer>.<stem>``.
+
+    A merged stem the file stores as its split halves (a GGUF converted with the split names, e.g. the Qwen3.5-MoE
+    releases) is rebuilt as the halves' rows, first half first (bm-909).
+    """
+    if f"blk.{layer}.{stem}.weight" in base.t or stem not in SPLIT_HALVES:
+        return base.dequant(layer, stem)
+    return np.concatenate([base.dequant(layer, h) for h in SPLIT_HALVES[stem]], axis=0)
+
+
 def ref_payload(ref: Gguf, layer: int, qtype: str, stem: str = STEM) -> np.ndarray:
     """The ``--ref`` GGUF's payload of ``blk.<layer>.<stem>`` as flat uint8 (its type must be ``qtype``)."""
     t = ref.t[f"blk.{layer}.{stem}.weight"]
@@ -476,6 +506,68 @@ def flush_payloads(out_path: str, close: bool = False) -> None:
             del r
 
 
+CACHE_VERSION = 1  # bump when the rounding of a tensor changes (method, encoder, factor use): old entries stop matching
+
+
+def _file_id(path: str, full_hash: bool = False) -> str:
+    """Identity of an input file: sha256 of its bytes (small files) or path + size + mtime (the 88 GB factor dirs)."""
+    p = Path(path)
+    if full_hash:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for blk in iter(lambda: f.read(1 << 24), b""):
+                h.update(blk)
+        return h.hexdigest()
+    st = p.stat()
+    return f"{p.resolve()}:{st.st_size}:{int(st.st_mtime)}"
+
+
+def cache_scope(a, fdir: Path) -> tuple[str, dict]:
+    """Hash of everything a tensor's rounding depends on except (layer, stem, type): factors, W0, imatrix, method knobs.
+
+    Each layer's factors are collected once at W0 and every tensor is rounded against its own factors only (no layer
+    sees another layer's quantized output), so the payload of (layer, stem, type) is the same in every ladder tier that
+    carries that tensor at that type: a tier re-uses what an earlier tier already rounded (owner 2026-12-05 10:21).
+    """
+    ident = {"v": CACHE_VERSION, "factors_meta": _file_id(str(fdir / "meta.json"), True),
+             "factors_dir": str(fdir.resolve()),
+             "base": _file_id(a.base), "imatrix": _file_id(a.imatrix, True), "method": a.method, "damp": a.damp,
+             "ste": a.ste, "lr": a.lr, "llama_cpp": str(a.llama_cpp)}
+    return hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16], ident
+
+
+def cache_get(cdir: Path | None, j: int, stem: str, qt: str, fdir: Path):
+    """(payload, out_j, acc) of a cached (layer, stem, type), or None. The layer's factor file must be unchanged."""
+    if cdir is None:
+        return None
+    meta = cdir / f"L{j:02d}.{stem}.{qt}.json"
+    if not meta.exists():
+        return None
+    m = json.loads(meta.read_text())
+    if m.get("factor_file") != _file_id(str(fdir / f"layer_{j:02d}.pt")):
+        return None
+    payload = np.load(cdir / f"L{j:02d}.{stem}.{qt}.npy")
+    if hashlib.sha256(payload.tobytes()).hexdigest() != m["payload_sha256"]:
+        raise SystemExit(f"KFACR_FAIL cache entry L{j:02d}.{stem}.{qt} is corrupt (payload sha256 mismatch)")
+    return payload, m["out_j"], m["acc"]
+
+
+def cache_put(cdir: Path | None, j: int, stem: str, qt: str, fdir: Path, payload: np.ndarray, out_j: dict,
+              acc: dict) -> None:
+    """Store a rounded (layer, stem, type): payload .npy first, then the .json that makes it visible (atomic)."""
+    if cdir is None:
+        return
+    key = f"L{j:02d}.{stem}.{qt}"  # explicit names: Path.with_suffix would eat ".{qt}" as an extension
+    tmp = cdir / f"{key}.tmp.npy"
+    np.save(tmp, payload)
+    os.replace(tmp, cdir / f"{key}.npy")
+    m = {"factor_file": _file_id(str(fdir / f"layer_{j:02d}.pt")),
+         "payload_sha256": hashlib.sha256(payload.tobytes()).hexdigest(), "out_j": out_j, "acc": acc}
+    tj = cdir / f"{key}.tmp.json"
+    tj.write_text(json.dumps(m))
+    os.replace(tj, cdir / f"{key}.json")
+
+
 def parse_layers(spec: str, avail: list[int]) -> list[int]:
     """``all`` or ``0,3,15-17`` → the layers to process, restricted to those with a factor file."""
     if spec == "all":
@@ -513,6 +605,10 @@ def main(argv=None) -> None:
                     "re-encoding it block by block reproduces the payload -- the seed of a QAD that starts at this "
                     "rounding instead of W0 (bm-892)")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--cache", default="", help="directory of rounded (layer, stem, type) payloads shared by the "
+                    "tiers of a ladder: a tensor already rounded at this type with the same factors / W0 / imatrix / "
+                    "method is re-used instead of re-rounded (scoped by a hash of those inputs; not with "
+                    "--save-latents / --experts)")
     ap.add_argument("--control", default="", help="run-control file (run | pause | drain, or SIGUSR2 / SIGUSR1 / "
                     "SIGTERM): checked between layers. With --out the work goes to OUT.partial plus a per-layer "
                     "progress file OUT.partial.json, so a drained or killed run relaunched with the same command "
@@ -545,6 +641,17 @@ def main(argv=None) -> None:
         if a.experts:
             raise SystemExit("KFACR_FAIL --experts is a smoke option; no --out with it")
     imat = load_imatrix(a.imatrix, layers, stems)
+    cdir = None
+    if a.cache:
+        if a.save_latents or a.experts:
+            raise SystemExit("KFACR_FAIL --cache cannot be combined with --save-latents or --experts")
+        scope, scope_ident = cache_scope(a, fdir)
+        cdir = Path(a.cache) / scope
+        cdir.mkdir(parents=True, exist_ok=True)
+        if not (cdir / "scope.json").exists():
+            (cdir / "scope.json").write_text(json.dumps(scope_ident, indent=1))
+        print(f"KFACR_CACHE {cdir} ({len(list(cdir.glob('L*.json')))} entries)", flush=True)
+    n_hit = 0
     hfw = None
     if any(st in ATTN_STEMS for st in stems):
         hfw = HfWeights(json.loads((fdir / "meta.json").read_text())["args"]["model"])
@@ -600,16 +707,37 @@ def main(argv=None) -> None:
                   flush=True)
             sys.exit(75)
         lstems = [st for st in stems if (j, st) in qtypes]  # a hybrid layer has one attention kind
-        fac = factors_of(fdir / f"layer_{j:02d}.pt", device, lstems)
-        if int(fac["meta"]["scored"]) != int(n_scored):
-            raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
+        hits = {st: cache_get(cdir, j, st, qtypes[(j, st)], fdir) for st in lstems}
+        fac = None
+        if any(h is None for h in hits.values()):  # the factors are loaded only when something is left to round
+            fac = factors_of(fdir / f"layer_{j:02d}.pt", device, [st for st in lstems if hits[st] is None])
+            if int(fac["meta"]["scored"]) != int(n_scored):
+                raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
         rep["per_layer"][j] = {"stems": {}}
         for stem in lstems:
             t0 = time.time()
             qt = qtypes[(j, stem)]
+            if hits[stem] is not None:
+                payload, out_j, acc = hits[stem]
+                if ref is not None and payload.size != ref_payload(ref, j, qt, stem).size:
+                    raise SystemExit(f"KFACR_FAIL cached L{j:02d}.{stem}.{qt} has {payload.size} bytes, --ref "
+                                     f"{ref_payload(ref, j, qt, stem).size}")
+                out_j = dict(out_j, cached=True)
+                rep["per_layer"][j]["stems"][stem] = out_j
+                if stem == STEM:
+                    rep["per_layer"][j].update(out_j)
+                for k in tot:
+                    for i in range(3):
+                        tot[k][i] += acc[k][i]
+                        tot_stem[stem][k][i] += acc[k][i]
+                if a.out:
+                    write_payload(work, j, payload, stem)
+                n_hit += 1
+                print(f"KFACR_LAYER {j} {stem} {qt} cached final {out_j['final']['kfac']:.5f}", flush=True)
+                continue
             a_key, g_key, routed = STEMS[stem]
             merged, part = SPLIT_OF.get(stem, (stem, None))
-            w0_all = torch.from_numpy(base.dequant(j, merged))  # [E, R, C] float32 (dense: [R, C])
+            w0_all = torch.from_numpy(merged_rows(base, j, merged))  # [E, R, C] float32 (dense: [R, C])
             rows = None
             if part is not None:  # a split half: rows of the merged base tensor
                 if ref is None:
@@ -639,6 +767,13 @@ def main(argv=None) -> None:
             for e in range(n_exp):
                 w0 = w0_all[e].to(device)
                 a_e, g_e = fac[a_key][e], fac[g_key][e]
+                if stem in EXPERT_G_HALF:
+                    nr = w0.shape[0]
+                    if g_e.shape[0] != 2 * nr:
+                        raise SystemExit(f"KFACR_FAIL layer {j} {stem}: fused G is {g_e.shape[0]} wide, the tensor has "
+                                         f"{nr} rows (expected 2x)")
+                    sl = slice(nr * EXPERT_G_HALF[stem], nr * (EXPERT_G_HALF[stem] + 1))
+                    g_e = g_e[sl] if g_e.dim() == 1 else g_e[sl, sl]
                 if stem in ATTN_STEMS:
                     a_e, g_e, moved = to_gguf_order(merged, w0_merged, hfw, j, a_e, g_e, rows)
                     if moved:
@@ -690,8 +825,11 @@ def main(argv=None) -> None:
                 for i in range(3):
                     tot[k][i] += acc[k][i]
                     tot_stem[stem][k][i] += acc[k][i]
+            payload = np.concatenate(payloads)
             if a.out:
-                write_payload(work, j, np.concatenate(payloads), stem)
+                write_payload(work, j, payload, stem)
+            if refp is None or match == n_exp:  # never cache a tensor whose encoder check failed
+                cache_put(cdir, j, stem, qt, fdir, payload, out_j, acc)
             if lat_out is not None:
                 Path(a.save_latents).mkdir(parents=True, exist_ok=True)
                 lp = Path(a.save_latents) / (f"layer_{j:02d}.pt" if stem == STEM else f"layer_{j:02d}.{stem}.pt")
@@ -726,6 +864,8 @@ def main(argv=None) -> None:
         flush_payloads(work, close=True)
         os.replace(work, a.out)  # complete: OUT appears only now
         prog_path.unlink(missing_ok=True)
+    if cdir is not None:
+        print(f"KFACR_CACHE_HITS {n_hit} tensors re-used from {cdir}", flush=True)
     print(f"KFACR_DONE {len(layers)} layers {time.time() - t_all:.0f}s kfac rtn {r:.5f} final {f:.5f} "
           f"({f / max(r, 1e-30):.3f}x) out {a.out}", flush=True)
 

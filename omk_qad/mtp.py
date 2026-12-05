@@ -102,13 +102,16 @@ def load_weights(model: nn.Module, model_dir: Path) -> int:
 
     keys = checkpoint_mtp_keys(model_dir)
     params = {f"mtp.{n}": p for n, p in model.mtp.named_parameters()}
-    missing = sorted(set(params) - set(keys))
-    extra = sorted(set(keys) - set(params))
+    fused = _per_expert_groups(keys, params)  # fused module param -> per-expert checkpoint keys (bm-909)
+    covered = {k for ks in fused.values() for k in ks}
+    missing = sorted(set(params) - set(keys) - set(fused))
+    extra = sorted(set(keys) - set(params) - covered)
     if missing or extra:
         raise SystemExit(f"MTP tensors do not match the checkpoint: missing {missing[:5]}, unexpected {extra[:5]}")
     by_file: dict[Path, list[str]] = {}
     for k, f in keys.items():
-        by_file.setdefault(f, []).append(k)
+        if k not in covered:
+            by_file.setdefault(f, []).append(k)
     with torch.no_grad():
         for f, ks in by_file.items():
             with safe_open(str(f), "pt") as sf:
@@ -117,7 +120,46 @@ def load_weights(model: nn.Module, model_dir: Path) -> int:
                     if tuple(t.shape) != tuple(params[k].shape):
                         raise SystemExit(f"{k}: checkpoint {tuple(t.shape)} != module {tuple(params[k].shape)}")
                     params[k].copy_(t.to(params[k].dtype))
+        for name, ks in fused.items():
+            parts = []
+            for k in ks:
+                with safe_open(str(keys[k]), "pt") as sf:
+                    parts.append(sf.get_tensor(k))
+            p = params[name]
+            if name.endswith(".gate_up_proj"):  # [E, 2I, H]: gate rows then up rows (HF chunk(2) order)
+                n = len(parts) // 2
+                t = torch.stack([torch.cat([parts[e], parts[n + e]], 0) for e in range(n)])
+            else:  # down_proj [E, H, I]
+                t = torch.stack(parts)
+            if tuple(t.shape) != tuple(p.shape):
+                raise SystemExit(f"{name}: fused per-expert checkpoint {tuple(t.shape)} != module {tuple(p.shape)}")
+            p.copy_(t.to(p.dtype))
     return len(params)
+
+
+def _per_expert_groups(keys: dict, params: dict) -> dict[str, list[str]]:
+    """Fused expert params of the module that the checkpoint holds per expert instead.
+
+    Qwen3.5-MoE MTP heads saved as ``...experts.E.{gate,up,down}_proj.weight`` (Cyber-Tiel-Coder-27B-A3B: trunk fused,
+    MTP not) while the module has ``...experts.gate_up_proj`` [E, 2I, H] and ``...experts.down_proj`` [E, H, I]. Returns
+    ``{param: [gate_0..gate_{E-1}, up_0..up_{E-1}]}`` / ``{param: [down_0..]}``; every expert must be present (a gap is
+    refused, never zero-filled).
+    """
+    out: dict[str, list[str]] = {}
+    for name, p in params.items():
+        if name in keys or not name.endswith((".experts.gate_up_proj", ".experts.down_proj")) or p.dim() != 3:
+            continue
+        base, n = name.rsplit(".", 1)[0], p.shape[0]
+        projs = ("gate_proj", "up_proj") if name.endswith("gate_up_proj") else ("down_proj",)
+        ks = [f"{base}.{e}.{pr}.weight" for pr in projs for e in range(n)]
+        have = [k for k in ks if k in keys]
+        if not have:
+            continue
+        if len(have) != len(ks):
+            gap = sorted(set(ks) - set(have))
+            raise SystemExit(f"MTP {name}: per-expert checkpoint is incomplete ({len(gap)} missing, e.g. {gap[:3]})")
+        out[name] = ks
+    return out
 
 
 def save_random_weights(model: nn.Module, out_dir: Path, std: float = 0.05, seed: int = 1) -> Path:
