@@ -125,6 +125,41 @@ def stamp_file_type(conv, gguf, ftype: str) -> int:
     return int(member)
 
 
+def stamp_imatrix_kv(writer, imatrix: dict | None, gguf) -> dict | None:
+    """The ``quantize.imatrix.*`` KVs llama-quantize writes, from the imatrix this export encodes with (bm-903).
+
+    file = the imatrix file's name, dataset = the name of its first dataset, entries_count = the entries in the file as
+    llama-quantize counts them (a GGUF imatrix: distinct tensor names under the .in_sum2/.counts/.in_sum suffixes),
+    chunks_count = its chunk count. Returns the values written (None without an imatrix).
+    """
+    if not imatrix:
+        return None
+    p = Path(str(imatrix.get("path", "")))
+    datasets, chunks, entries = list(imatrix.get("datasets") or []), imatrix.get("chunk_count"), None
+    if p.suffix == ".gguf" and p.is_file():
+        r = gguf.GGUFReader(str(p))
+        names = {t.name.rsplit(".", 1)[0] for t in r.tensors
+                 if t.name.rsplit(".", 1)[-1] in ("in_sum2", "counts", "in_sum")}
+        entries = len(names)
+        f = r.fields.get("imatrix.datasets")
+        if f is not None and not datasets:
+            datasets = [bytes(f.parts[i]).decode() for i in f.data]
+        f = r.fields.get("imatrix.chunk_count")
+        if f is not None and chunks is None:
+            chunks = int(f.parts[f.data[0]][0])
+    if entries is None:
+        entries = len(imatrix.get("entries") or {})
+    kv = {"file": p.name, "dataset": Path(datasets[0]).name if datasets else "", "entries_count": int(entries),
+          "chunks_count": int(chunks or 0)}
+    writer.add_string("quantize.imatrix.file", kv["file"])
+    if kv["dataset"]:
+        writer.add_string("quantize.imatrix.dataset", kv["dataset"])
+    writer.add_uint32("quantize.imatrix.entries_count", kv["entries_count"])
+    if kv["chunks_count"]:
+        writer.add_uint32("quantize.imatrix.chunks_count", kv["chunks_count"])
+    return kv
+
+
 def converter_names(base_cls, model_dir: Path, gguf, no_mtp: bool) -> set[str]:
     """GGUF tensor names llama.cpp's converter writes for the checkpoint on disk (lazy mode: names, no data)."""
     import os
@@ -147,7 +182,7 @@ def converter_names(base_cls, model_dir: Path, gguf, no_mtp: bool) -> set[str]:
 
 def export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Path | None = None,
                 device: str | torch.device = "cpu", imatrix: dict | None = None, latents: dict | None = None,
-                imatrix_folded: dict | None = None) -> dict:
+                imatrix_folded: dict | None = None, file_type: str | None = None) -> dict:
     """Write ``model``'s current weights as a GGUF at ``layout``'s plan; returns the export report.
 
     ``imatrix`` (omk_qad.imatrix.load record: entries by HF name + metadata) weights the encoders exactly as in
@@ -157,13 +192,13 @@ def export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Path
     from .runctl import publish_verified
 
     return publish_verified(Path(out), lambda part: _export_gguf(model, layout, part, llama_cpp, device, imatrix,
-                                                                 latents, imatrix_folded),
+                                                                 latents, imatrix_folded, file_type),
                             sidecars=(".imatrix.gguf", ".imatrix.pt"))
 
 
 def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Path | None = None,
                  device: str | torch.device = "cpu", imatrix: dict | None = None, latents: dict | None = None,
-                 imatrix_folded: dict | None = None) -> dict:
+                 imatrix_folded: dict | None = None, file_type: str | None = None) -> dict:
     t0 = time.time()
     llama_cpp = Path(llama_cpp or layout["llama_cpp"])
     gguf, get_model_architecture, get_model_class, text_type = _import_llama_cpp(llama_cpp)
@@ -241,11 +276,13 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     from . import gguf_eog
 
     eog_stamped = gguf_eog.install(conv, gguf)  # Gemma 4: eos <turn|> / eot <eos>, not the converter's eos 1
-    file_type = stamp_file_type(conv, gguf, layout["ftype"])  # not the converter's ALL_F32 label
+    ftype_name = file_type or layout["ftype"]  # bm-903: --file-type overrides a preset-derived layout label
+    file_type = stamp_file_type(conv, gguf, ftype_name)  # not the converter's ALL_F32 label
     writer = conv.gguf_writer
+    imatrix_kv = stamp_imatrix_kv(writer, imatrix, gguf)
     real_add = writer.add_tensor
     targets = layout["targets"]
-    report: dict = {"out": str(out), "ftype": layout["ftype"], "tensors": {}}
+    report: dict = {"out": str(out), "ftype": ftype_name, "imatrix_kv": imatrix_kv, "tensors": {}}
     expected: dict[str, str] = {}
     from_buffers: set[str] = set()
 
@@ -316,6 +353,15 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     reader = gguf.GGUFReader(out)
     ft = reader.fields.get(gguf.Keys.General.FILE_TYPE)
     file_type_read = None if ft is None else int(ft.parts[ft.data[0]][0])
+    if imatrix_kv is not None:  # bm-903: the quantize.imatrix KVs must read back as written
+        for k, v in imatrix_kv.items():
+            if (k == "dataset" and not v) or (k == "chunks_count" and not v):
+                continue
+            f = reader.fields.get(f"quantize.imatrix.{k}")
+            got = None if f is None else (bytes(f.parts[f.data[0]]).decode() if isinstance(v, str)
+                                          else int(f.parts[f.data[0]][0]))
+            if got != v:
+                raise SystemExit(f"EXPORT VERIFY FAILED: quantize.imatrix.{k} {got!r} != {v!r}")
     bad, wrong_type, checked = [], [], 0
     for t in reader.tensors:
         if t.name in from_buffers:
@@ -363,7 +409,7 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
                   eog=eog, file_type={"want": file_type, "read": file_type_read})
     out.with_suffix(".export.json").write_text(json.dumps(report, indent=1))
     if file_type_read != file_type:
-        raise SystemExit(f"EXPORT VERIFY FAILED: general.file_type {file_type_read} != layout {layout['ftype']} "
+        raise SystemExit(f"EXPORT VERIFY FAILED: general.file_type {file_type_read} != {ftype_name} "
                          f"({file_type})")
     if bad or wrong_type:
         raise SystemExit(f"EXPORT VERIFY FAILED: {len(bad)} decode mismatches, {len(wrong_type)} type mismatches")

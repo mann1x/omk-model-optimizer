@@ -2517,6 +2517,8 @@ def main(argv=None) -> None:
     ap.add_argument("--cache", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--gguf", default="")
+    ap.add_argument("--file-type", default="",
+                    help="export: general.file_type label (e.g. IQ2_XXS); default the layout's ftype")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--data-order", choices=("shuffle", "cache"), default="shuffle",
