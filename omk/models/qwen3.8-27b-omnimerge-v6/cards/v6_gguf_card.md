@@ -73,6 +73,7 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 | Q6_K | 22.43 GB | 0.00129 | **0.00098** | −24.6 % | **the eval reference tier** — every benchmark below was measured on the 2026-09 stock Q6_K |
 | Q5_K_L | 20.42 GB | 0.00210 | **0.00154** | −26.4 % |  |
 | Q5_K_M | 19.64 GB | 0.00218 | **0.00162** | −25.5 % |  |
+| Q5_K_S | 18.97 GB | 0.00234 | **0.00177** | −24.5 % |  |
 | Q4_K_L | 17.95 GB | 0.00605 | **0.00409** | −32.4 % |  |
 | Q4_K_M | 17.01 GB | 0.00611 | **0.00420** | −31.3 % | ollama `:latest` — 24 GB cards |
 | IQ4_XS | 15.54 GB | 0.00755 | **0.00505** | −33.1 % | smallest 4-bit; attention type lift (lift, re-published 2026-11-29) |
@@ -85,7 +86,6 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 |---|---|---|---|---|---|
 | Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
 | Q6_K_L ² | 23.05 GB | 0.00074 | **0.00060** | −18.9 % | Q6_K with Q8_0 output/embed |
-| Q5_K_S ² | 18.97 GB | 0.00157 | **0.00125** | −20.1 % |  |
 | Q4_K_S ² | 15.84 GB | 0.00481 | **0.00367** | −23.6 % |  |
 | Q3_K_L ² | 15.31 GB | 0.01459 | **0.00714** | −51.1 % | not much sense: IQ4_XS is 0.33 GB larger with 49 % less KL (0.00366); attention template ¹ (lift, re-published 2026-11-29) |
 | Q3_K_XL ² | 15.18 GB | 0.01599 | **0.00821** | −48.6 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.00714), Q3_K_M is 1.1 GB smaller at about the same KL (0.00834); attention template ¹ (lift, re-published 2026-11-29) |
