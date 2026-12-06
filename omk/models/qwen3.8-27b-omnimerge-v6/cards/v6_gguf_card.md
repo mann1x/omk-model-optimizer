@@ -60,8 +60,6 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 
 ## Available Quantizations
 
-> **IQ2_XXS works, but needs anti-repetition sampling.** It is usable (not exceptional) and without a repetition penalty it tends to loop. Use `repeat_last_n 128` and `repeat_penalty 1.043` (llama.cpp: `--repeat-last-n 128 --repeat-penalty 1.043`; the ollama `:IQ2_XXS` / `:vision-IQ2_XXS` tags carry them). This is the mitigation until a full QAD (quantization-aware distillation) run replaces the file. Since 2026-11-30 its attention is K-FAC rounded too (KL 0.07673 → 0.06870, same size). The smallest file that needs no extra sampling is **IQ2_XS** (9.75 GB).
-
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
 |---|---|---|---|---|---|
 | Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
@@ -86,9 +84,16 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 | IQ2_M ² | 10.53 GB | 0.05280 | **0.03301** | −37.5 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_S ² | 10.02 GB | 0.07416 | **0.04727** | −36.3 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_XS ² | 9.75 GB | 0.08137 | **0.05049** | −37.9 % | **smallest recommended — 12 GB cards**; attention template ¹ |
-| IQ2_XXS ² | 9.22 GB | 0.11417 | **0.06870** | −39.8 % | usable, needs anti-repetition sampling (set in the tag) — see the note above; attention template ¹ |
+| IQ2_XXS ² ³ | 9.22 GB | 0.11417 | **0.06880** | −39.7 % | **on-policy QAD** (2026-12-06) ³; standard sampling, like every other tier |
 
-KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better). The K-FAC column is the file published here; the middle column is what a plain `llama-quantize` + imatrix build of the same tier gives.
+KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better).
+
+³ **IQ2_XXS is a QAD (quantization-aware distillation) student**, not a rounding: the attention+MLP K-FAC rounding is the
+seed, then every quantized tensor is trained against the BF16 model for one pass over v6's **own** generations (6,537 ×
+16k-token windows, 107 M tokens). It replaces the 2026-11-30 file, which needed anti-repetition sampling; this one needs
+none. On v6's own held-out traffic, a harder set than the one in this table, it scores KL **0.06465 / 0.9190** against
+0.11779 for the file it replaces (**−45.1 %**) and 0.07528 / 0.9075 for IQ2_XS. Recipe and timings:
+[kfac-rounding §5.2](https://github.com/mann1x/omk-model-optimizer/blob/omk-main/omk/docs/kfac-rounding.md). The K-FAC column is the file published here; the middle column is what a plain `llama-quantize` + imatrix build of the same tier gives.
 
 ¹ These tiers keep the most error-sensitive attention tensors wider than a plain `llama-quantize` build (template: linear-attention qkv/gate IQ3_XXS, ssm_out and full-attention q/k/v Q4_K, ssm_alpha/beta Q8_0). **full** = those tensors take the template types; **lift** = a tensor is only raised where the template has more bits (from IQ3_XS up the files already carry wider linear-attention tensors). ΔKL counts the template and K-FAC together. The template tiers were re-published on 2026-11-29 (IQ2_XS and IQ2_XXS were built with it).
 
@@ -182,7 +187,7 @@ Companion `vision-<tier>` ollama tags bundle the projector with each text tier; 
 ollama run mannix/omnimerge-v6
 ollama run mannix/omnimerge-v6:Q6_K      # the eval reference tier
 ollama run mannix/omnimerge-v6:IQ2_XS    # smallest recommended, fits 12 GB
-ollama run mannix/omnimerge-v6:IQ2_XXS   # smallest, 9.2 GB; tag carries repeat_last_n 128 + repeat_penalty 1.043
+ollama run mannix/omnimerge-v6:IQ2_XXS   # smallest, 9.2 GB (on-policy QAD)
 ```
 
 Every tag carries the **same serving identity as the official `qwen3.8:27b`**, copied verbatim from its published manifest rather than guessed:
@@ -321,7 +326,6 @@ the previous imatrix vs 2 for AtomicChat, and response lengths are comparable (p
 
 ## Known Limitations
 
-- **IQ2_XXS needs anti-repetition sampling** (`repeat_last_n 128`, `repeat_penalty 1.043`; see the note under Available Quantizations) until a full QAD run replaces it.
 - **Verbose.** See the reasoning-budget note above; this is the main practical difference from v4.
 - **MTP draft-n is hardware-dependent.** ollama *does* run the MTP head (see the ollama section above); these tags ship `draft_num_predict 4`. The optimum is a property of the weights × the GPU, not of MTP — on a sibling A3B, n=3 gave +33 % on Blackwell while n=8 was **−23 %, worse than not speculating at all**. Re-measure before lifting an `n` from another model or card.
 - **Vision + MTP together is not validated.** Both flags load under llama.cpp, but draft acceptance with vision tokens in the prompt is unmeasured. Drop `--spec-type` if you hit trouble.
