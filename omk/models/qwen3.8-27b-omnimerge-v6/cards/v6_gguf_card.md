@@ -60,6 +60,21 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 
 ## Available Quantizations
 
+### Re-done on v6's own traffic (2026-12, tier by tier)
+
+Every tier is being re-rounded with the **on-policy recipe**: K-FAC factors and imatrix collected on v6's **own**
+generations instead of Gemma traces, MLP **and** attention K-FAC rounded (same file sizes and tensor types as before).
+KL here is scored on v6's own held-out traffic (211,855 positions) — a different, harder eval than the table further
+down, so **compare within a table only**. A tier moves here, and leaves the table below, when its new file replaces it.
+
+<!-- onpolicy-tiers:start -->
+| Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** (MLP + attention) | ΔKL | Notes |
+|---|---|---|---|---|---|
+| Q4_K_M | 17.01 GB | 0.00611 | **0.00420** | −31.3 % | ollama `:latest` — 24 GB cards |
+<!-- onpolicy-tiers:end -->
+
+### Previous recipe (Gemma-trace eval) — being replaced
+
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
 |---|---|---|---|---|---|
 | Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
@@ -69,7 +84,6 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 | Q5_K_M ² | 19.64 GB | 0.00143 | **0.00115** | −20.0 % |  |
 | Q5_K_S ² | 18.97 GB | 0.00157 | **0.00125** | −20.1 % |  |
 | Q4_K_L ² | 17.95 GB | 0.00405 | **0.00304** | −25.0 % |  |
-| **Q4_K_M** ⭐ ² | 17.01 GB | 0.00412 | **0.00311** | −24.4 % | ollama `:latest` — 24 GB cards |
 | IQ4_NL ² | 16.23 GB | 0.00496 | **0.00367** | −26.0 % |  |
 | Q4_K_S ² | 15.84 GB | 0.00481 | **0.00367** | −23.6 % |  |
 | IQ4_XS ² | 15.64 GB | 0.00504 | **0.00366** | −27.4 % | smallest 4-bit; attention template ¹ (lift, re-published 2026-11-29) |

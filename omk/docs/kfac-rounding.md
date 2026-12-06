@@ -835,6 +835,26 @@ and hold the pooled figure at -24 %. No family gets worse on either metric.
 Source: `runs/v6_kfac/ladder/Q4_K_M/{ptq,kfac,attnk/kfac}.eval.json` (the twin scorer's `families` block; every tier of the
 ladder writes the same split).
 
+### 6.4 The on-policy ladder (2026-12): every v6 tier re-rounded on v6's own traffic
+
+The §6.3 tiers were rounded with factors and an imatrix collected on Gemma-4 traces. Each tier is now redone with the
+on-policy assets of §5.2 — the same factors the IQ2_XXS seed used (MLP + attention, `w512_s2048`, grow cut 1.263) and
+the combined AtomicChat + on-policy-cache imatrix — and **both** the MLP and every attention projection are K-FAC
+rounded in one pass (MLP first, attention on top of it). Tensor types are unchanged from the published files (the same
+`llama-quantize` flags: MTP floor, attention type lift on IQ2_XS, `_L` output/embed), so sizes are identical.
+
+Per tier ([`v6l_tier.sh`](../models/qwen3.8-27b-omnimerge-v6/onpolicy/ladder/v6l_tier.sh), one GPU): the plain
+`llama-quantize` twin with the on-policy imatrix, the MLP rounding, the attention rounding, both files scored on the
+on-policy eval (211,855 positions, teacher top-256); published when the K-FAC file beats its twin. KL in this table is
+on the on-policy eval and is **not comparable with §6.3** (same file, different eval: the previous IQ2_XXS scored
+0.06870 there and 0.11779 here).
+
+<!-- onpolicy-tiers:start -->
+| tier | size (GB) | llama-quantize + imatrix klk / top1 | **K-FAC** (MLP + attention) klk / top1 | ΔKL | MLP rounding error vs RTN | attention rounding error vs RTN | wall time (twin / MLP / attention / scores) |
+|---|---:|---|---|---:|---:|---:|---|
+| Q4_K_M | 17.01 | 0.00611 / 0.9721 | **0.00420 / 0.9768** | −31.3 % | 0.634x | 0.587x | 66 min (6 / 41 / 9 / 9 min) |
+<!-- onpolicy-tiers:end -->
+
 ## 7. Limits and what the probes taught
 
 - **A quadratic in Δ holds while Δ is small.** It is excellent at 4–8 bits, good at 3, and at 2 bits the rounding
