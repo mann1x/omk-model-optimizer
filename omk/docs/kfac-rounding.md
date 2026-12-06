@@ -852,6 +852,7 @@ on the on-policy eval and is **not comparable with §6.3** (same file, different
 <!-- onpolicy-tiers:start -->
 | tier | size (GB) | llama-quantize + imatrix klk / top1 | **K-FAC** (MLP + attention) klk / top1 | ΔKL | MLP rounding error vs RTN | attention rounding error vs RTN | wall time (twin / MLP / attention / scores) |
 |---|---:|---|---|---:|---:|---:|---|
+| Q6_K | 22.43 | 0.00129 / 0.9857 | **0.00098 / 0.9873** | −24.6 % | 0.585x | 0.416x | 56 min (1 / 41 / 8 / 4 min) |
 | Q4_K_M | 17.01 | 0.00611 / 0.9721 | **0.00420 / 0.9768** | −31.3 % | 0.634x | 0.587x | 66 min (6 / 41 / 9 / 9 min) |
 <!-- onpolicy-tiers:end -->
 
