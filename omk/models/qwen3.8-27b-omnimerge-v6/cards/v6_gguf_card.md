@@ -72,6 +72,7 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 |---|---|---|---|---|---|
 | Q6_K | 22.43 GB | 0.00129 | **0.00098** | −24.6 % | **the eval reference tier** — every benchmark below was measured on the 2026-09 stock Q6_K |
 | Q5_K_M | 19.64 GB | 0.00218 | **0.00162** | −25.5 % |  |
+| Q4_K_L | 17.95 GB | 0.00605 | **0.00409** | −32.4 % |  |
 | Q4_K_M | 17.01 GB | 0.00611 | **0.00420** | −31.3 % | ollama `:latest` — 24 GB cards |
 <!-- onpolicy-tiers:end -->
 
@@ -83,7 +84,6 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 | Q6_K_L ² | 23.05 GB | 0.00074 | **0.00060** | −18.9 % | Q6_K with Q8_0 output/embed |
 | Q5_K_L ² | 20.42 GB | 0.00137 | **0.00107** | −21.4 % |  |
 | Q5_K_S ² | 18.97 GB | 0.00157 | **0.00125** | −20.1 % |  |
-| Q4_K_L ² | 17.95 GB | 0.00405 | **0.00304** | −25.0 % |  |
 | IQ4_NL ² | 16.23 GB | 0.00496 | **0.00367** | −26.0 % |  |
 | Q4_K_S ² | 15.84 GB | 0.00481 | **0.00367** | −23.6 % |  |
 | IQ4_XS ² | 15.64 GB | 0.00504 | **0.00366** | −27.4 % | smallest 4-bit; attention template ¹ (lift, re-published 2026-11-29) |
