@@ -238,6 +238,9 @@ def gguf_raw_rows(path: Path, info: dict, fmt: str, rows: slice | None = None) -
 
 # --- Hadamard basis (the Bonsai 2 runtime contract: y = W_s . H(s * x), H blockwise normalized Sylvester WHT) ------
 
+FOLD_CHUNK = 1 << 26  # elements per row slice in HadamardBasis.fold / unfold (bounds the float32 temporaries)
+
+
 def fwht(x: torch.Tensor, block: int) -> torch.Tensor:
     """Normalized Walsh-Hadamard transform over the last axis in independent blocks (its own inverse)."""
     shape = x.shape
@@ -278,13 +281,31 @@ class HadamardBasis:
         self.block = block or hadamard_block(width)
         self.signs = (signs if signs is not None else seeded_signs(width)).float().to(device)
 
+    def _rows(self, w: torch.Tensor, fn) -> torch.Tensor:
+        """Apply ``fn`` to row slices of ``w`` (the transform acts on each row alone, so the result is bit-identical).
+
+        One pass over a whole big tensor holds ~3 float32 copies at once (cast, sign product, the butterfly stack):
+        ~15 GB for a 248k x 5120 head gradient, the v6 ternary OOM of 2026-12-07. Slices of FOLD_CHUNK elements cap
+        the temporaries; only the float32 result is full size.
+        """
+        x = w.reshape(-1, self.width)
+        step = max(1, FOLD_CHUNK // self.width)
+        if x.shape[0] <= step:
+            return fn(x).reshape(w.shape)
+        out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+        for i in range(0, x.shape[0], step):
+            out[i:i + step] = fn(x[i:i + step])
+        return out.reshape(w.shape)
+
     def fold(self, w: torch.Tensor) -> torch.Tensor:
         """Model basis -> latent basis (float32)."""
-        return fwht(w.float() * self.signs.to(w.device), self.block)
+        s = self.signs.to(w.device)
+        return self._rows(w, lambda c: fwht(c.float() * s, self.block))
 
     def unfold(self, y: torch.Tensor) -> torch.Tensor:
         """Latent basis -> model basis (float32)."""
-        return fwht(y.float(), self.block) * self.signs.to(y.device)
+        s = self.signs.to(y.device)
+        return self._rows(y, lambda c: fwht(c.float(), self.block) * s)
 
 
 # --- runtime contract (opencoti 0588 / upstream #29600 loader) -----------------------------------------------------

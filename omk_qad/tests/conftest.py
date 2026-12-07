@@ -58,6 +58,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_mtp_per_expert_cpu.py": ("qad", "mtp"),
     "test_snapshot_cpu.py": ("qad", "runctl"),
     "test_ternary.py": ("ternary",),
+    "test_ternary_fold_chunk.py": ("ternary",),
     "test_layout_floors.py": ("layout",),
     "test_layout_ref.py": ("layout",),
     "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type
