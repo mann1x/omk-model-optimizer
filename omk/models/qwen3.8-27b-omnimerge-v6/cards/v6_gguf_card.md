@@ -70,6 +70,7 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 <!-- onpolicy-tiers:start -->
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** (MLP + attention) | ΔKL | Notes |
 |---|---|---|---|---|---|
+| Q8_0 | 29.05 GB | 0.00069 | **0.00063** | −9.3 % | near-lossless |
 | Q6_K_L | 23.05 GB | 0.00120 | **0.00089** | −26.3 % | Q6_K with Q8_0 output/embed |
 | Q6_K | 22.43 GB | 0.00129 | **0.00098** | −24.6 % | **the eval reference tier** — every benchmark below was measured on the 2026-09 stock Q6_K |
 | Q5_K_L | 20.42 GB | 0.00210 | **0.00154** | −26.4 % |  |
@@ -97,7 +98,6 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
 |---|---|---|---|---|---|
-| Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
 | IQ2_XXS ² ³ | 9.22 GB | 0.11417 | **0.06880** | −39.7 % | **on-policy QAD** (2026-12-06) ³; standard sampling, like every other tier |
 
 KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better).
