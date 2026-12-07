@@ -86,6 +86,7 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 | IQ3_M | 12.97 GB | 0.02519 | **0.01700** | −32.5 % | attention type lift (lift, re-published 2026-11-29) |
 | IQ3_XS | 12.41 GB | 0.02859 | **0.02006** | −29.8 % | attention type lift (lift, re-published 2026-11-29) |
 | IQ3_XXS | 11.70 GB | 0.04096 | **0.02644** | −35.5 % | attention type lift (full, re-published 2026-11-29) |
+| Q2_K | 11.30 GB | 0.06470 | **0.04638** | −28.3 % | attention type lift (full, re-published 2026-11-29) |
 <!-- onpolicy-tiers:end -->
 
 ### Previous recipe (Gemma-trace eval) — being replaced
@@ -94,7 +95,6 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 |---|---|---|---|---|---|
 | Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
 | Q6_K_L ² | 23.05 GB | 0.00074 | **0.00060** | −18.9 % | Q6_K with Q8_0 output/embed |
-| Q2_K ² | 11.21 GB | 0.04667 | **0.03107** | −33.4 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_M ² | 10.53 GB | 0.05280 | **0.03301** | −37.5 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_S ² | 10.02 GB | 0.07416 | **0.04727** | −36.3 % | attention template ¹ (full, re-published 2026-11-29) |
 | IQ2_XS ² | 9.75 GB | 0.08137 | **0.05049** | −37.9 % | **smallest recommended — 12 GB cards**; attention template ¹ |
