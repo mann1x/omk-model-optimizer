@@ -89,6 +89,7 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 | Q2_K | 11.30 GB | 0.06470 | **0.04638** | −28.3 % | attention type lift (full, re-published 2026-11-29) |
 | IQ2_M | 10.61 GB | 0.07590 | **0.04791** | −36.9 % | attention type lift (full, re-published 2026-11-29) |
 | IQ2_S | 10.01 GB | 0.10578 | **0.06853** | −35.2 % | attention type lift (full, re-published 2026-11-29) |
+| IQ2_XS | 9.75 GB | 0.09447 | **0.06112** | −35.3 % | **smallest recommended — 12 GB cards**; attention type lift |
 <!-- onpolicy-tiers:end -->
 
 ### Previous recipe (Gemma-trace eval) — being replaced
@@ -97,7 +98,6 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 |---|---|---|---|---|---|
 | Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
 | Q6_K_L ² | 23.05 GB | 0.00074 | **0.00060** | −18.9 % | Q6_K with Q8_0 output/embed |
-| IQ2_XS ² | 9.75 GB | 0.08137 | **0.05049** | −37.9 % | **smallest recommended — 12 GB cards**; attention template ¹ |
 | IQ2_XXS ² ³ | 9.22 GB | 0.11417 | **0.06880** | −39.7 % | **on-policy QAD** (2026-12-06) ³; standard sampling, like every other tier |
 
 KL = mean KL divergence to the BF16 model on the held-out eval set (lower is better).
