@@ -81,6 +81,7 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 | IQ4_NL | 16.23 GB | 0.00734 | **0.00497** | −32.3 % |  |
 | Q3_K_XL | 14.82 GB | 0.02649 | **0.01388** | −47.6 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.00714), Q3_K_M is 1.1 GB smaller at about the same KL (0.00834); attention type lift (lift, re-published 2026-11-29) |
 | Q3_K_L | 14.95 GB | 0.02393 | **0.01239** | −48.2 % | not much sense: IQ4_XS is 0.33 GB larger with 49 % less KL (0.00366); attention type lift (lift, re-published 2026-11-29) |
+| Q3_K_M | 13.71 GB | 0.02658 | **0.01397** | −47.4 % | attention type lift (lift, re-published 2026-11-29) |
 | Q3_K_S | 12.26 GB | 0.05202 | **0.02293** | −55.9 % | attention type lift (full, re-published 2026-11-29) |
 <!-- onpolicy-tiers:end -->
 
@@ -90,7 +91,6 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 |---|---|---|---|---|---|
 | Q8_0 ² | 29.05 GB | 0.00044 | **0.00041** | −6.7 % | near-lossless |
 | Q6_K_L ² | 23.05 GB | 0.00074 | **0.00060** | −18.9 % | Q6_K with Q8_0 output/embed |
-| Q3_K_M ² | 14.07 GB | 0.01614 | **0.00834** | −48.3 % | attention template ¹ (lift, re-published 2026-11-29) |
 | IQ3_M ² | 13.33 GB | 0.01692 | **0.01154** | −31.8 % | attention template ¹ (lift, re-published 2026-11-29) |
 | IQ3_XS ² | 12.82 GB | 0.01946 | **0.01358** | −30.2 % | attention template ¹ (lift, re-published 2026-11-29) |
 | IQ3_XXS ² | 11.52 GB | 0.02690 | **0.01827** | −32.1 % | attention template ¹ (full, re-published 2026-11-29) |
