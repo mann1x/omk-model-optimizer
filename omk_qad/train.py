@@ -526,8 +526,11 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
     fpath = Path(a.cache) / "imatrix.folded.pt"
     if a.layout:
         from .imatrix import folded_candidates
+        from .ternary import install_layout_signs
 
-        folded, block = folded_candidates(torch.load(a.layout, weights_only=False))
+        _lay = torch.load(a.layout, weights_only=False)
+        install_layout_signs(_lay, say)  # the folded statistic is computed in the layout's basis (bm-905)
+        folded, block = folded_candidates(_lay)
         if fpath.exists():  # computed under another Hadamard block (e.g. before the model-wide block): set aside
             old = {e.get("block") for e in torch.load(fpath, weights_only=False)["entries"].values()}
             if old != {block}:
@@ -841,8 +844,7 @@ def build_student(a, layout: dict):
         weighted_f = 0
         if folded and fpath.exists():
             rec_f = load_imatrix(fpath)
-            if rec_f.get("basis") != "seeded":
-                raise SystemExit(f"{fpath}: basis {rec_f.get('basis')!r}, this trainer folds with seeded signs")
+            check_folded_basis(rec_f, fpath)
             for n in folded:
                 e = rec_f["entries"].get(n)
                 if e is None:
@@ -1566,6 +1568,162 @@ def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
     return what
 
 
+def check_folded_basis(rec: dict, path) -> None:
+    """A folded imatrix statistic is E[(H s x)^2]: valid only in the basis (signs) it was computed in (bm-905)."""
+    from .ternary import sign_basis_tag
+
+    want = sign_basis_tag()
+    if rec.get("basis") != want:
+        raise SystemExit(f"{path}: folded statistic computed in basis {rec.get('basis')!r}, this run folds with {want} "
+                         "(recompute it under this layout, or point --imatrix at a dir without imatrix.folded.pt)")
+
+
+CENSUS_KEEP_NONTERNARY = ("token_embd.weight",)  # export-only embedding: PrismML folds it (inverse lookup); v6 Q2_K
+
+
+def ternary_census(index: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTERNARY) -> dict:
+    """Compare a ternary GGUF's tensors with a layout; SystemExit (SEED_FAIL) on any difference that seeding touches.
+
+    Fatal: a layout ternary target absent from the file or not ternary there, a file ternary tensor the layout does not
+    make ternary, any shape difference on a common tensor. Reported only: non-ternary type differences and non-ternary
+    targets the file lacks (they keep the model's weights; the layout decides their type), and the ``keep_nonternary``
+    tensors the file has ternary but the layout does not (by name only: the embedding, which the trainer never
+    seeds -- Bonsai-2 ships it ternary, the v6 layouts keep it a K-quant).
+    """
+    from .ternary import TYPES
+
+    tcode = set(TYPES.values())
+    tgt = layout["targets"]
+    lay_t = {g for g, t in tgt.items() if t["type"] in TYPES}
+    file_t = {g for g, i in index.items() if i["type"] in tcode}
+    bad = []
+    if lay_t - set(index):
+        bad.append(f"layout ternary targets missing from the file: {sorted(lay_t - set(index))[:8]}")
+    if (lay_t & set(index)) - file_t:
+        bad.append(f"layout ternary targets not ternary in the file: {sorted((lay_t & set(index)) - file_t)[:8]}")
+    kept = sorted((file_t - lay_t) & set(keep_nonternary))
+    if file_t - lay_t - set(kept):
+        bad.append(f"file ternary tensors the layout does not make ternary: {sorted(file_t - lay_t - set(kept))[:8]}")
+    shapes = [g for g in set(tgt) & set(index) if list(reversed(index[g]["shape"])) != list(tgt[g]["shape"])]
+    if shapes:
+        bad.append(f"{len(shapes)} shape differences, e.g. "
+                   + ", ".join(f"{g} file {list(reversed(index[g]['shape']))} layout {tgt[g]['shape']}"
+                               for g in sorted(shapes)[:4]))
+    if bad:
+        raise SystemExit("SEED_FAIL census: " + "; ".join(bad))
+    inv = {v: k for k, v in TYPES.items()}
+    absent = sorted(set(tgt) - set(index))
+    types = collections.Counter()
+    for g in set(tgt) & set(index):
+        if g not in lay_t and tgt[g]["type"] != "F32":
+            types[(tgt[g]["type"], inv.get(index[g]["type"], str(index[g]["type"])))] += 1
+    ftypes = collections.Counter(inv[index[g]["type"]] for g in file_t - set(kept))
+    return {"ternary": len(lay_t), "file_ternary_types": dict(ftypes),
+            "file_ternary_kept_nonternary": {g: tgt[g]["type"] for g in kept},
+            "common": len(set(tgt) & set(index)), "layout_only": len(absent), "layout_only_eg": absent[:6],
+            "file_only": len(set(index) - set(tgt)), "file_only_eg": sorted(set(index) - set(tgt))[:6],
+            "nonternary_type_pairs": {f"{a}<-{b}": n for (a, b), n in sorted(types.items())}}
+
+
+@torch.no_grad()
+def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "top:86",
+                           chunk_rows: int = 16384) -> str:
+    """Start every ternary latent at a PrismML file's encoding (bm-905: step-0 student = Ternary-Bonsai-2).
+
+    The latent of a ternary weight lives in the folded basis, GGUF column order; the file stores exactly that basis
+    (trits x d per 128-group), so the latent rows are written directly: latent[rows] = trits * d (no fold / unfold, so
+    zeros stay exact zeros and the fp16 latent holds the encoding bit for bit). Requires the layout to carry the file's
+    sign table (installed: the served weight is unfold(latent) with these signs), the same Hadamard block, a passing
+    census and direct mappings covering every row. Non-ternary latents and fp parameters keep the model's weights.
+    Also measures what the first re-ternarization (``method``, unweighted) changes: the fraction of 128-groups whose
+    trits or scale differ from the file.
+    """
+    from .ternary import (
+        TYPES,
+        decode,
+        gguf_raw_rows,
+        gguf_tensor_index,
+        read_prism_signs,
+        sign_basis_tag,
+        table_tag,
+        ternarize,
+        unpack,
+    )
+
+    hs = layout.get("hadamard_signs")
+    if hs is None:
+        raise SystemExit(f"SEED_FAIL {src}: the layout carries no hadamard_signs (attach the file's sign table first)")
+    block, table = read_prism_signs(src)
+    tag = table_tag(table)
+    if tag != hs["tag"] or tag != sign_basis_tag():
+        raise SystemExit(f"SEED_FAIL {src}: file signs {tag}, layout {hs['tag']}, installed {sign_basis_tag()}")
+    if block != int(layout["hadamard_block"]):
+        raise SystemExit(f"SEED_FAIL {src}: prism block {block} != layout hadamard_block {layout['hadamard_block']}")
+    index, _ = gguf_tensor_index(Path(src))
+    census = ternary_census(index, layout)
+    say(f"SEED_CENSUS {src}: {json.dumps(census)}")
+    inv = {v: k for k, v in TYPES.items()}
+    by_src = collections.defaultdict(list)
+    for g, t in layout["targets"].items():
+        if t["type"] not in TYPES:
+            continue
+        if t["mapping"] != "direct" or t["src"] not in latents:
+            raise SystemExit(f"SEED_FAIL {src}: {g} is not a direct-mapped latent ({t['mapping']})")
+        by_src[t["src"]].append(g)
+    groups = changed = over = d0 = 0
+    mx = 0.0
+    for p, gs in sorted(by_src.items()):
+        lat = latents[p]
+        if lat.basis is None:
+            raise SystemExit(f"SEED_FAIL {src}: {p} is a ternary target but its latent is not folded")
+        if lat.basis.block != block or not torch.equal(lat.basis.signs.cpu(), table[lat.cols]):
+            raise SystemExit(f"SEED_FAIL {src}: {p} latent basis is not the file's (block {lat.basis.block})")
+        view = lat.param.data.view(lat.rows, lat.cols)
+        cover = torch.zeros(lat.rows, dtype=torch.bool)
+        for g in gs:
+            t, info = layout["targets"][g], index[g]
+            fmt, n = inv[info["type"]], info["shape"][0]
+            same = (t["colperm"] is None and lat.colperm is None) or (
+                t["colperm"] is not None and lat.colperm is not None and torch.equal(t["colperm"].long().cpu(),
+                                                                                   lat.colperm.long().cpu()))
+            if n != lat.cols or not same:
+                raise SystemExit(f"SEED_FAIL {src}: {g} columns ({n}, colperm) differ from latent {p}")
+            rows = t["rows"].long()
+            raw = gguf_raw_rows(Path(src), info, fmt)
+            if raw.shape[0] != rows.numel():
+                raise SystemExit(f"SEED_FAIL {src}: {g} {raw.shape[0]} rows vs layout {rows.numel()}")
+            for i in range(0, rows.numel(), chunk_rows):
+                tr, d = unpack(fmt, raw[i:i + chunk_rows], n)
+                if bool((tr.abs() > 1).any()):
+                    raise SystemExit(f"SEED_FAIL {src}: {g} holds PQ2_0 code 3 (+2), not ternary")
+                y = decode(tr, d)
+                r = rows[i:i + chunk_rows]
+                view[r.to(view.device)] = y.to(view.device, view.dtype)
+                back = view[r.to(view.device)].float().cpu()
+                mx = max(mx, (back - y).abs().max().item())
+                cover[r] = True
+                t2, d2 = ternarize(back, method)
+                nb = n // 128
+                diff = (t2 != tr).reshape(-1, nb, 128).any(-1) | (d2 != d)
+                groups += diff.numel()
+                changed += int(diff.sum())
+                over += int(((tr != 0).reshape(-1, nb, 128).sum(-1) > int(method.split(":")[1])).sum()) \
+                    if method.startswith("top:") else 0
+                d0 += int((d == 0).sum())
+        if not bool(cover.all()):
+            raise SystemExit(f"SEED_FAIL {src}: {p} covered {int(cover.sum())}/{lat.rows} rows")
+        lat.touch()
+    if mx > 0:
+        raise SystemExit(f"SEED_FAIL {src}: the {lat.param.dtype} latent does not hold trits x d exactly "
+                         f"(max err {mx:.3g}); use --latent-dtype fp16 or fp32")
+    what = (f"{src}: {len(by_src)} ternary latents <- trits x d ({sum(len(v) for v in by_src.values())} tensors, "
+            f"signs {tag}, block {block}); re-ternarize {method}: {changed}/{groups} groups change "
+            f"({100 * changed / max(groups, 1):.4f} %), {over} groups ({100 * over / max(groups, 1):.3f} %) hold more "
+            f"nonzeros than K (ties kept), {d0} zero-scale groups; non-ternary latents + fp params = model weights")
+    say(f"SEED_TERNARY_GGUF {what}")
+    return what
+
+
 def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False) -> dict:
     """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -1740,6 +1898,9 @@ def combined_imatrix(a, say) -> str:
         say(f"IMATRIX_COMBINE reusing {pt} ({len(inputs)} inputs, same files)")
     else:
         layout = torch.load(a.layout, weights_only=False)
+        from .ternary import install_layout_signs
+
+        install_layout_signs(layout, say)
         lc = Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"])
         combine([Path(x) for x in inputs], layout, out, lc, log=say)
     fold = Path(a.imatrix).with_name("imatrix.folded.pt")
@@ -2162,6 +2323,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         student, latents, fp_params, ctl, head = build_student_bf16(a, load_text_causal_lm, say)
     else:
         layout = torch.load(a.layout, weights_only=False)
+        from .ternary import install_layout_signs
+
+        install_layout_signs(layout, say)  # before build_student: the folded latents take the basis at construction
         student, latents, fp_params, ctl, head_name = build_student(a, layout)
         head = latents[head_name]
     ctl.accum, ctl.beta1, ctl.state_dtype = a.accum, a.beta1, STATE_DTYPES[a.state_dtype]
@@ -2255,6 +2419,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             origin["init_from"] = src
         elif a.init_latents:  # a QAD that starts at a K-FAC rounding, not at W0 (the export gate must reproduce it)
             origin["init_from"] = seed_latents(a.init_latents, latents, say, layout)
+        elif a.init_from_gguf:  # a ternary QAD whose step-0 student is a PrismML file (bm-905)
+            origin["init_from"] = seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method)
         elif bf16 and (meta["args"].get("teacher_gguf") or not same_model(meta["args"]["model"], a.model)):
             # another teacher: KL is the gap, not ~0. With --teacher-gguf the cache's --model only gave the tokenizer
             # (bm-889: the 31B GGUF cache carries the 26B student's dir there and would have failed the gate)
@@ -2517,6 +2683,9 @@ def phase_export(a) -> None:
         raise SystemExit("--imatrix-combine is a train option: export uses the imatrix the run trained with "
                          "(--imatrix auto), or pass the combined imatrix.pt itself as --imatrix")
     layout = torch.load(a.layout, weights_only=False)
+    from .ternary import install_layout_signs
+
+    install_layout_signs(layout, say)  # the prism.hadamard sign_values written are the installed table's
     if a.load:  # the imatrix training encoded with is part of the run: export must use the same one
         trained_with = torch.load(a.load, map_location="cpu", weights_only=False).get("imatrix", "none") or "none"
         if a.imatrix in ("", "auto"):
@@ -2530,12 +2699,16 @@ def phase_export(a) -> None:
         load_state(a.load, latents, student, None, weights_only=True)
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
         seed_latents(a.init_latents, latents, say, layout)
+    elif a.init_from_gguf:  # the untrained PrismML seed: step 0 of a --init-from-gguf run (bm-905)
+        seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method)
     from .imatrix import load as load_imatrix
     from .imatrix import load_any
 
     imatrix = load_any(Path(a.imatrix), layout, Path(a.llama_cpp)) if a.imatrix != "none" else None
     fpath = Path(a.imatrix).with_name("imatrix.folded.pt") if imatrix else None
     imatrix_folded = load_imatrix(fpath) if fpath is not None and fpath.exists() else None
+    if imatrix_folded is not None:
+        check_folded_basis(imatrix_folded, fpath)
     report = export_gguf(student, layout, Path(a.gguf), llama_cpp=Path(a.llama_cpp), device=a.device,
                          imatrix=imatrix, latents=latents, imatrix_folded=imatrix_folded,
                          file_type=a.file_type or None)
@@ -2714,6 +2887,10 @@ def main(argv=None) -> None:
     ap.add_argument("--init-latents", default="", help="train (fresh run) / export (no --load): directory of "
                     "omk_qad.kfac_round --save-latents files; the routed gate_up latents start from that rounding's "
                     "W_adj instead of W0 (bm-892 seeded QAD)")
+    ap.add_argument("--init-from-gguf", default="", help="train (fresh run) / export (no --load): a PrismML ternary "
+                    "GGUF (PQ2_0 / PTQ1_0 + prism.hadamard); every ternary latent starts at that file's trits x d "
+                    "(folded basis). Needs a layout carrying the file's sign table (hadamard_signs); census must match "
+                    "(bm-905 Bonsai-2 init)")
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--sft-epochs", type=int, default=1,
                     help="--loss ce: passes over --sft-data in ONE run, one after the other, each its own seeded "
@@ -2737,6 +2914,8 @@ def main(argv=None) -> None:
     ap.add_argument("--load", default="", help="train: resume from this full checkpoint (default: <run>/last.pt "
                     "if present); export: checkpoint whose weights to export")
     a = ap.parse_args(argv)
+    if getattr(a, "init_latents", "") and getattr(a, "init_from_gguf", ""):
+        raise SystemExit("--init-latents and --init-from-gguf are two different step-0 students: pass one")
     _CLI.update(argv=list(sys.argv[1:] if argv is None else argv), parser=ap)
     if a.token_penalty:
         if a.loss != "ce":

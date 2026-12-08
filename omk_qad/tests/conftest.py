@@ -59,6 +59,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_snapshot_cpu.py": ("qad", "runctl"),
     "test_ternary.py": ("ternary",),
     "test_ternary_fold_chunk.py": ("ternary",),
+    "test_bonsai_init_cpu.py": ("ternary", "qad"),  # bm-905 PrismML sign table + seeding from a ternary GGUF
     "test_layout_floors.py": ("layout",),
     "test_layout_ref.py": ("layout",),
     "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type

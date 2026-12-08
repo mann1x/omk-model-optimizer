@@ -227,6 +227,39 @@ def gguf_tensor_index(path: Path) -> tuple[dict[str, dict], int]:
     return infos, align
 
 
+def gguf_kv(path: Path, keys) -> dict:
+    """Values of the KV ``keys`` present in a GGUF (arrays as lists); reads the KV section only."""
+    keys, out = set(keys), {}
+    with open(path, "rb") as f:
+        def rd(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize(fmt)))[0]
+
+        def string():
+            return f.read(rd("Q")).decode("utf-8")
+
+        def value(vt):
+            if vt == 8:
+                return string()
+            if vt == 9:
+                it, cnt = rd("I"), rd("Q")
+                if it in _SCALARS and it != 7:
+                    fmt = "<" + _SCALARS[it]
+                    return np.frombuffer(f.read(cnt * struct.calcsize(fmt)), dtype=np.dtype(fmt)).tolist()
+                return [value(it) for _ in range(cnt)]
+            return rd(_SCALARS[vt])
+
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"{path}: not a GGUF file")
+        rd("I")
+        _, n_kv = rd("Q"), rd("Q")
+        for _ in range(n_kv):
+            key, vt = string(), rd("I")
+            v = value(vt)
+            if key in keys:
+                out[key] = v
+    return out
+
+
 def gguf_raw_rows(path: Path, info: dict, fmt: str, rows: slice | None = None) -> np.ndarray:
     """Raw bytes of a ternary tensor as [rows, row bytes] (memory-mapped; ``rows`` selects a row range)."""
     n = info["shape"][0]
@@ -262,8 +295,109 @@ def hadamard_block(width: int) -> int:
     raise ValueError(f"input width {width} is not a multiple of 256: no Hadamard block fits")
 
 
+# A process-wide sign table replacing the seeded signs (bm-905: a QAD whose step-0 student is a PrismML file must fold
+# with that file's signs, else its trits mean another weight). Installed from a layout's ``hadamard_signs`` by
+# :func:`install_layout_signs`; ``None`` = the seeded basis.
+_SIGN_TABLE: dict[int, torch.Tensor] | None = None
+_SIGN_TAG = "seeded"
+
+
+def table_tag(table: dict[int, torch.Tensor]) -> str:
+    """``prism:<sha16>`` of a sign table (widths + signs): the basis identity recorded in layouts and imatrices."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for w in sorted(table):
+        h.update(struct.pack("<Q", w))
+        h.update(table[w].to(torch.int8).numpy().tobytes())
+    return "prism:" + h.hexdigest()[:16]
+
+
+def set_sign_table(table: dict[int, torch.Tensor] | None) -> str:
+    """Install ``table`` (width -> +-1 [width]) as the signs of every new HadamardBasis; ``None`` restores seeded."""
+    global _SIGN_TABLE, _SIGN_TAG
+    if table is None:
+        _SIGN_TABLE, _SIGN_TAG = None, "seeded"
+        return _SIGN_TAG
+    out = {}
+    for w, s in table.items():
+        s = torch.as_tensor(s).float().reshape(-1).cpu()
+        if s.numel() != int(w):
+            raise ValueError(f"sign table: width {w} holds {s.numel()} values")
+        if not bool((s.abs() == 1).all()):
+            raise ValueError(f"sign table: width {w} has values other than +-1")
+        out[int(w)] = s
+    _SIGN_TABLE, _SIGN_TAG = out, table_tag(out)
+    return _SIGN_TAG
+
+
+def sign_basis_tag() -> str:
+    """``seeded`` or ``prism:<sha16>`` of the installed table (recorded with every folded statistic)."""
+    return _SIGN_TAG
+
+
+def read_prism_signs(path) -> tuple[int, dict[int, torch.Tensor]]:
+    """(``prism.hadamard.block_size``, width -> signs) of a PrismML GGUF (KV section only; no gguf-py)."""
+    kv = gguf_kv(path, ("prism.hadamard.block_size", "prism.hadamard.sign_widths", "prism.hadamard.sign_values"))
+    if "prism.hadamard.block_size" not in kv:
+        raise ValueError(f"{path} has no prism.hadamard metadata")
+    widths = [int(w) for w in kv["prism.hadamard.sign_widths"]]
+    values = np.asarray(kv["prism.hadamard.sign_values"], dtype=np.float32)
+    if sum(widths) != len(values):
+        raise ValueError(f"{path}: sign_values holds {len(values)} values, sign_widths sum to {sum(widths)}")
+    out, at = {}, 0
+    for w in widths:
+        out[w] = torch.from_numpy(values[at:at + w].copy())
+        at += w
+    return int(kv["prism.hadamard.block_size"]), out
+
+
+def install_layout_signs(layout: dict | None, log=None) -> str:
+    """Install the sign table a layout carries (``hadamard_signs``), or the seeded basis; returns the basis tag.
+
+    A table whose block is not the layout's ``hadamard_block`` is refused: the runtime folds all weights with one block.
+    """
+    hs = (layout or {}).get("hadamard_signs")
+    if hs is None:
+        return set_sign_table(None)
+    if int(hs["block"]) != int(layout.get("hadamard_block") or 0):
+        raise SystemExit(f"layout hadamard_signs block {hs['block']} != hadamard_block {layout.get('hadamard_block')}")
+    tag = set_sign_table(hs["table"])
+    if tag != hs.get("tag", tag):
+        raise SystemExit(f"layout hadamard_signs: table hashes to {tag}, the layout recorded {hs['tag']}")
+    if log is not None:
+        log(f"HADAMARD_SIGNS {tag} from {hs.get('source', '?')} (widths {sorted(hs['table'])}, block {hs['block']})")
+    return tag
+
+
+def attach_prism_signs(layout: dict, gguf_path) -> dict:
+    """A copy of ``layout`` carrying the sign table of a PrismML GGUF.
+
+    The file's block must equal the layout's and every folded width of the layout must have signs.
+    """
+    block, table = read_prism_signs(gguf_path)
+    if block != int(layout.get("hadamard_block") or 0):
+        raise SystemExit(f"{gguf_path}: prism block {block} != layout hadamard_block {layout.get('hadamard_block')}")
+    want = {int(layout["params"][t["src"]][-1]) for t in layout["targets"].values()
+            if t.get("type") in TYPES and t.get("src") in layout.get("params", {})}
+    miss = sorted(want - set(table))
+    if miss:
+        raise SystemExit(f"{gguf_path}: no signs for folded widths {miss}")
+    out = dict(layout)
+    out["hadamard_signs"] = {"block": block, "table": table, "tag": table_tag(table), "source": str(gguf_path)}
+    return out
+
+
 def seeded_signs(width: int, device=None) -> torch.Tensor:
-    """+-1 per input column, from a fixed generator per width (omnimergekit bonsai_tern_lib's seeded basis)."""
+    """+-1 per input column.
+
+    The installed sign table's (:func:`set_sign_table`), else a fixed generator per width (omnimergekit
+    bonsai_tern_lib's seeded basis).
+    """
+    if _SIGN_TABLE is not None:
+        if width not in _SIGN_TABLE:
+            raise KeyError(f"installed Hadamard sign table ({_SIGN_TAG}) has no width {width}")
+        return _SIGN_TABLE[width].to(device)
     g = torch.Generator().manual_seed(1234 + width)
     return (torch.randint(0, 2, (width,), generator=g) * 2 - 1).float().to(device)
 
@@ -350,3 +484,33 @@ def register_gguf_types(gguf) -> None:
         qt._value2member_map_[val] = member
         qt._member_names_.append(name)
         gguf.GGML_QUANT_SIZES[member] = (G, BLOCK_BYTES[name])
+
+
+def main(argv=None) -> None:
+    """``python -m omk_qad.ternary attach-prism-signs --layout IN --gguf PRISM.gguf --out OUT`` (bm-905).
+
+    Writes a copy of a ternary layout carrying the PrismML file's Hadamard sign table (``hadamard_signs``); every
+    trainer phase that loads it folds with those signs. OUT must not exist.
+    """
+    import argparse
+    import pathlib
+
+    ap = argparse.ArgumentParser(prog="omk_qad.ternary")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    at = sub.add_parser("attach-prism-signs", help="layout + a PrismML GGUF's sign table -> new layout")
+    at.add_argument("--layout", required=True)
+    at.add_argument("--gguf", required=True)
+    at.add_argument("--out", required=True)
+    a = ap.parse_args(argv)
+    out = pathlib.Path(a.out)
+    if out.exists():
+        raise SystemExit(f"{out} exists: refusing to overwrite a layout")
+    lay = attach_prism_signs(torch.load(a.layout, weights_only=False), a.gguf)
+    hs = lay["hadamard_signs"]
+    lay["hadamard_signs_from_layout"] = str(a.layout)
+    torch.save(lay, out)
+    print(f"ATTACH_SIGNS {out}: {hs['tag']} block {hs['block']} widths {sorted(hs['table'])} from {a.gguf}")
+
+
+if __name__ == "__main__":
+    main()

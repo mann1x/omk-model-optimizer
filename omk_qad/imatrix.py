@@ -397,8 +397,9 @@ def folded_candidates(layout: dict) -> tuple[dict[str, torch.Tensor | None], int
 def save_folded(fimat: dict, out_dir: Path, datasets: list[str], chunk_size: int, chunks: int) -> Path:
     """``imatrix.folded.pt``: the ternary students' statistic, with the basis it was computed in."""
     from .runctl import atomic_torch_save
+    from .ternary import sign_basis_tag
 
     path = Path(out_dir) / "imatrix.folded.pt"
     atomic_torch_save({"entries": fimat, "datasets": datasets, "chunk_size": chunk_size, "chunk_count": chunks,
-                       "basis": "seeded"}, path)
+                       "basis": sign_basis_tag()}, path)
     return path
