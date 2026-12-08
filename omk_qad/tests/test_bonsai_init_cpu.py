@@ -400,3 +400,122 @@ def test_prism_kv_census_refuses_unhandled_keys_and_a_missing_gdn_flag(tmp_path)
     old["hadamard_signs"] = {k: v for k, v in good["hadamard_signs"].items() if k != "gdn_v_grouped"}
     with pytest.raises(SystemExit, match="gdn_v_grouped"):
         prism_kv_census(kv, old)
+
+
+def _hf_dir(path: Path, tensors: dict) -> Path:
+    from safetensors.torch import save_file
+
+    path.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.contiguous() for k, v in tensors.items()}, str(path / "model.safetensors"))
+    return path
+
+
+def _delta_case(tmp_path, seed=21):
+    """Bonsai file + layout (ffn_down with row/col perms) + v6 / base HF dirs whose difference is a known delta."""
+    table, enc = _table(), _encodings()
+    f = _write(tmp_path / "prism.gguf", table, enc)
+    g = torch.Generator().manual_seed(seed)
+    perm_rows, perm_cols = torch.randperm(6, generator=g), torch.randperm(768, generator=g)
+    lay = ternary.attach_prism_signs(_layout(perm_rows, perm_cols), f)
+    ternary.install_layout_signs(lay)
+    v6 = {f"src.{n}": 0.05 * torch.randn(r, c, generator=g) for n, (_, r, c) in SHAPES.items()}
+    delta = {k: 0.01 * torch.randn(v.shape, generator=g) for k, v in v6.items()}
+    dv6 = _hf_dir(tmp_path / "v6", v6)
+    dbase = _hf_dir(tmp_path / "base", {k: v6[k] - delta[k] for k in v6})
+    return f, lay, table, enc, v6, delta, dv6, dbase
+
+
+def _v6_latents(lay, v6):
+    from omk_qad.fakequant import Control, Latent, build_segments
+
+    lay = dict(lay, by_param={t["src"]: [n] for n, t in lay["targets"].items() if t["type"] == "PQ2_0"})
+    return {p: Latent(p, nn.Parameter(v6[p].clone()), build_segments(lay, p), Control(hadamard_block=BLOCK), None,
+                      torch.float16) for p in v6}
+
+
+def test_delta_seed_is_bonsai_plus_alpha_folded_delta(tmp_path):
+    """Alpha 0 == the plain seed bit for bit; alpha 0.5 == fp16(trits x d + 0.5 fold(delta[:, fold order]))."""
+    from omk_qad.train import seed_from_ternary_gguf
+
+    f, lay, table, enc, v6, delta, dv6, dbase = _delta_case(tmp_path)
+    plain = _v6_latents(lay, v6)
+    seed_from_ternary_gguf(str(f), plain, lambda m: None, lay)
+    zero = _v6_latents(lay, v6)
+    seed_from_ternary_gguf(str(f), zero, lambda m: None, lay, delta_model=str(dv6), delta_base=str(dbase),
+                           delta_alpha=0.0)
+    assert all(torch.equal(plain[p].param.data, zero[p].param.data) for p in plain)
+    half = _v6_latents(lay, v6)
+    log = []
+    seed_from_ternary_gguf(str(f), half, log.append, lay, delta_model=str(dv6), delta_base=str(dbase),
+                           delta_alpha=0.5)
+    assert any("SEED_DELTA alpha 0.5" in m for m in log) and "DELTA alpha 0.5" in log[-1]
+    for name, (_, tr, d) in enc.items():
+        t = lay["targets"][name]
+        p = t["src"]
+        cp = ternary.fold_colperm(lay, name)
+        exact = v6[p] - (v6[p] - delta[p])  # what the checkpoints hold (fp32 v6 - base, not the drawn delta)
+        dd = exact if cp is None else exact[:, cp]
+        ref = ternary.HadamardBasis(dd.shape[1], signs=table[dd.shape[1]], block=BLOCK).fold(dd)  # independent basis
+        want = torch.zeros_like(ref)
+        want[t["rows"]] = decode(tr, d)
+        want = (want + 0.5 * ref).half()
+        assert torch.equal(half[p].param.data.view(want.shape), want), name
+
+
+def test_delta_seeded_student_forward_is_bonsai_unfold_plus_alpha_delta(tmp_path):
+    """Ternarization off: the HF-side weight == Bonsai's dequant+unfold (HF order) + alpha * (W_v6 - W_base)."""
+    from omk_qad.train import seed_from_ternary_gguf
+
+    f, lay, table, enc, v6, delta, dv6, dbase = _delta_case(tmp_path)
+    lat = _v6_latents(lay, v6)
+    seed_from_ternary_gguf(str(f), lat, lambda m: None, lay, delta_model=str(dv6), delta_base=str(dbase),
+                           delta_alpha=1.0)
+    for name, (_, tr, d) in enc.items():
+        t = lay["targets"][name]
+        p = t["src"]
+        n = tr.shape[1]
+        u = ternary.HadamardBasis(n, signs=table[n], block=BLOCK).unfold(decode(tr, d))  # GGUF rows, folded col order
+        bon = torch.zeros(v6[p].shape)
+        cp = ternary.fold_colperm(lay, name)
+        cols = cp if cp is not None else torch.arange(n)
+        bon[t["rows"][:, None], cols[None, :]] = u  # back to HF rows / columns
+        w = lat[p].model_weight().reshape(v6[p].shape)
+        assert torch.allclose(w, bon + delta[p], atol=2e-3), (name, (w - bon - delta[p]).abs().max())
+        x = torch.randn(3, n)
+        assert torch.allclose(x @ w.T, x @ (bon + delta[p]).T, atol=2e-2)
+
+
+def test_delta_stats_tool_streams_the_same_numbers(tmp_path):
+    from omk_qad.delta_seed import delta_stats
+
+    f, lay, table, enc, v6, delta, dv6, dbase = _delta_case(tmp_path)
+    torch.save(lay, tmp_path / "layout.pt")
+    res = delta_stats(dv6, dbase, tmp_path / "layout.pt", f, (0.0, 0.5, 1.0), log=lambda m: None)
+    num = sum(float(v.square().sum()) for v in delta.values())
+    rel = (num / sum(float(v.square().sum()) for v in v6.values())) ** 0.5
+    assert abs(res["total"]["rel_delta"] - rel) < 1e-5
+    assert res["total"]["changed_a0.0"] == 0.0  # alpha 0 = the file's own encoding
+    assert 0 < res["total"]["changed_a0.5"] <= res["total"]["changed_a1.0"] <= 1
+
+
+def test_delta_seed_on_a_gdn_ssm_out_matches_the_runtime_plus_delta(tmp_path):
+    """gdn_v_grouped ssm_out: HF forward of the delta-seeded latent == runtime forward of Bonsai + alpha * delta."""
+    from omk_qad.fakequant import Control, Latent, build_segments
+    from omk_qad.train import seed_from_ternary_gguf
+
+    cp = torch.randperm(768, generator=torch.Generator().manual_seed(5))
+    f, lay, table, tr, d, name = _gdn_setup(tmp_path, cp)
+    lay = ternary.attach_prism_signs(lay, f)
+    ternary.install_layout_signs(lay)
+    g = torch.Generator().manual_seed(9)
+    v6 = 0.05 * torch.randn(8, 768, generator=g)
+    base = v6 - 0.01 * torch.randn(8, 768, generator=g)
+    dv6, dbase = _hf_dir(tmp_path / "v6", {"src.ssm": v6}), _hf_dir(tmp_path / "base", {"src.ssm": base})
+    lat = {"src.ssm": Latent("src.ssm", nn.Parameter(v6.clone()), build_segments(lay, "src.ssm"),
+                             Control(hadamard_block=BLOCK), None, torch.float16)}
+    seed_from_ternary_gguf(str(f), lat, lambda m: None, lay, delta_model=str(dv6), delta_base=str(dbase),
+                           delta_alpha=0.5)
+    x_hf = torch.randn(4, 768)
+    y_rt = ternary.fwht(_runtime_grouped(x_hf[:, cp], 6, 2) * table[768], BLOCK) @ decode(tr, d).T
+    y = x_hf @ lat["src.ssm"].model_weight().reshape(8, 768).T
+    assert torch.allclose(y, y_rt + 0.5 * x_hf @ (v6 - base).T, atol=2e-2)

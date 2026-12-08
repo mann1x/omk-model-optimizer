@@ -1625,6 +1625,11 @@ def ternary_census(index: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTER
             "nonternary_type_pairs": {f"{a}<-{b}": n for (a, b), n in sorted(types.items())}}
 
 
+def hf_norm2(ck, name: str) -> float:
+    """||W||^2 of a checkpoint parameter (the delta seed's relative size)."""
+    return float(ck.get(name).double().square().sum())
+
+
 PRISM_KV_HANDLED = {"version", "tied_output", "block_size", "transform", "axis", "sign_mode", "weight_names",
                     "inverse_weight_names", "sign_widths", "sign_values", "gdn_v_grouped"}
 
@@ -1677,7 +1682,8 @@ def prism_kv_census(kv: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTERNA
 
 @torch.no_grad()
 def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "top:86",
-                           chunk_rows: int = 16384) -> str:
+                           chunk_rows: int = 16384, delta_model: str | None = None, delta_base: str | None = None,
+                           delta_alpha: float = 0.0) -> str:
     """Start every ternary latent at a PrismML file's encoding (bm-905: step-0 student = Ternary-Bonsai-2).
 
     The latent of a ternary weight lives in the folded basis, GGUF column order; the file stores exactly that basis
@@ -1687,6 +1693,10 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
     census and direct mappings covering every row. Non-ternary latents and fp parameters keep the model's weights.
     Also measures what the first re-ternarization (``method``, unweighted) changes: the fraction of 128-groups whose
     trits or scale differ from the file.
+
+    Delta seed (``delta_base`` + ``delta_alpha`` != 0, bm-905): every ternary latent becomes trits x d + alpha *
+    fold((W_model - W_base)[:, fold order]) (omk_qad.delta_seed), both checkpoints read by the same mapping; the
+    re-ternarization measurement is then the share of groups the delta moves off the pure file encoding.
     """
     from .ternary import (
         TYPES,
@@ -1725,6 +1735,13 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
         by_src[t["src"]].append(g)
     groups = changed = over = d0 = 0
     mx = 0.0
+    dmodel = dbase = None
+    if delta_base and delta_alpha:
+        from .delta_seed import HFCheckpoint, folded_delta
+
+        dmodel, dbase = HFCheckpoint(delta_model), HFCheckpoint(delta_base)
+        say(f"SEED_DELTA alpha {delta_alpha}: fold(W {delta_model} - W {delta_base}) added to every ternary latent")
+    dn = dw = 0.0
     for p, gs in sorted(by_src.items()):
         lat = latents[p]
         if lat.basis is None:
@@ -1733,6 +1750,11 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
             raise SystemExit(f"SEED_FAIL {src}: {p} latent basis is not the file's (block {lat.basis.block})")
         view = lat.param.data.view(lat.rows, lat.cols)
         cover = torch.zeros(lat.rows, dtype=torch.bool)
+        df = None
+        if dmodel is not None:
+            df = folded_delta(dmodel, dbase, p, layout["params"][p], lat.basis, lat.colperm)
+            dn += float(df.double().square().sum())
+            dw += float(hf_norm2(dmodel, p))
         for g in gs:
             t, info = layout["targets"][g], index[g]
             fmt, n = inv[info["type"]], info["shape"][0]
@@ -1752,9 +1774,12 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
                     raise SystemExit(f"SEED_FAIL {src}: {g} holds PQ2_0 code 3 (+2), not ternary")
                 y = decode(tr, d)
                 r = rows[i:i + chunk_rows]
+                if df is not None:
+                    y = y + delta_alpha * df[r]
                 view[r.to(view.device)] = y.to(view.device, view.dtype)
                 back = view[r.to(view.device)].float().cpu()
-                mx = max(mx, (back - y).abs().max().item())
+                if df is None:
+                    mx = max(mx, (back - y).abs().max().item())
                 cover[r] = True
                 t2, d2 = ternarize(back, method)
                 nb = n // 128
@@ -1773,7 +1798,9 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
     what = (f"{src}: {len(by_src)} ternary latents <- trits x d ({sum(len(v) for v in by_src.values())} tensors, "
             f"signs {tag}, block {block}); re-ternarize {method}: {changed}/{groups} groups change "
             f"({100 * changed / max(groups, 1):.4f} %), {over} groups ({100 * over / max(groups, 1):.3f} %) hold more "
-            f"nonzeros than K (ties kept), {d0} zero-scale groups; non-ternary latents + fp params = model weights")
+            f"nonzeros than K (ties kept), {d0} zero-scale groups; non-ternary latents + fp params = model weights"
+            + (f"; DELTA alpha {delta_alpha} (||delta||/||W|| {(dn / dw) ** 0.5:.4g}, base {delta_base}): "
+               f"the changes above are vs the pure file encoding" if dmodel is not None else ""))
     say(f"SEED_TERNARY_GGUF {what}")
     return what
 
@@ -2474,7 +2501,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         elif a.init_latents:  # a QAD that starts at a K-FAC rounding, not at W0 (the export gate must reproduce it)
             origin["init_from"] = seed_latents(a.init_latents, latents, say, layout)
         elif a.init_from_gguf:  # a ternary QAD whose step-0 student is a PrismML file (bm-905)
-            origin["init_from"] = seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method)
+            origin["init_from"] = seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method,
+                                                         delta_model=a.model, delta_base=a.init_delta_base or None,
+                                                         delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
         elif bf16 and (meta["args"].get("teacher_gguf") or not same_model(meta["args"]["model"], a.model)):
             # another teacher: KL is the gap, not ~0. With --teacher-gguf the cache's --model only gave the tokenizer
             # (bm-889: the 31B GGUF cache carries the 26B student's dir there and would have failed the gate)
@@ -2754,7 +2783,9 @@ def phase_export(a) -> None:
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
         seed_latents(a.init_latents, latents, say, layout)
     elif a.init_from_gguf:  # the untrained PrismML seed: step 0 of a --init-from-gguf run (bm-905)
-        seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method)
+        seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method, delta_model=a.model,
+                               delta_base=a.init_delta_base or None,
+                               delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
     from .imatrix import load as load_imatrix
     from .imatrix import load_any
 
@@ -2945,6 +2976,9 @@ def main(argv=None) -> None:
                     "GGUF (PQ2_0 / PTQ1_0 + prism.hadamard); every ternary latent starts at that file's trits x d "
                     "(folded basis). Needs a layout carrying the file's sign table (hadamard_signs); census must match "
                     "(bm-905 Bonsai-2 init)")
+    ap.add_argument("--init-delta-base", default="", help="with --init-from-gguf: stock base HF dir; every ternary "
+                    "latent gets + alpha * fold(W_model - W_base) (delta seed, bm-905)")
+    ap.add_argument("--init-delta-alpha", type=float, default=1.0, help="delta seed scale (with --init-delta-base)")
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--sft-epochs", type=int, default=1,
                     help="--loss ce: passes over --sft-data in ONE run, one after the other, each its own seeded "
@@ -2970,6 +3004,8 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if getattr(a, "init_latents", "") and getattr(a, "init_from_gguf", ""):
         raise SystemExit("--init-latents and --init-from-gguf are two different step-0 students: pass one")
+    if getattr(a, "init_delta_base", "") and not getattr(a, "init_from_gguf", ""):
+        raise SystemExit("--init-delta-base is a delta on top of --init-from-gguf: pass both")
     _CLI.update(argv=list(sys.argv[1:] if argv is None else argv), parser=ap)
     if a.token_penalty:
         if a.loss != "ce":
