@@ -95,13 +95,19 @@ def test_train_classes_freeze_bitwise_no_state_and_export_identity(setup):  # no
             frozen_same += 1
     assert moved > 0 and frozen_same > 0
     named = dict(student.named_parameters())
-    for n in ck["fp"]:  # only trainable fp params are checkpointed; every one of them is in a trained class
-        assert classes[n] in TRAINED.split(","), n
-    for n in named:  # frozen fp params: not in the checkpoint at all (they stay the model's)
-        if n not in w0 and classes[n] not in TRAINED.split(","):
-            assert n not in ck["fp"]
+    n_frozen_fp = n_trained_fp = 0
+    for n in named:  # bm-905: frozen fp params ARE checkpointed (a seed may have set them), unchanged by training
+        if n in w0:
+            continue
+        assert n in ck["fp"], n
+        if classes[n] in TRAINED.split(","):
+            n_trained_fp += 1
+        else:
+            assert torch.equal(ck["fp"][n], named[n].detach().cpu()), f"frozen fp {n} changed"
+            n_frozen_fp += 1
+    assert n_frozen_fp > 0
     n_state = len(ck["adamw"]["state"]) if ck["adamw"] else 0
-    assert n_state == len(ck["fp"])  # the optimizer holds state for the trainable fp params only
+    assert n_state == n_trained_fp  # the optimizer holds state for the trainable fp params only
 
     e0, e3 = WORK / "freeze_step0.gguf", WORK / "freeze_step3.gguf"
     for f in (e0, e3):

@@ -1462,7 +1462,10 @@ def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, result
     sd = {"step": step, "args": vars(a), "latents": {n: lat.param.data.cpu() for n, lat in latents.items()},
           "adafactor": adafactor_state(latents), "adamw": opt.state_dict() if opt else None,
           # trainable non-latents only (bf16 mode freezes everything outside its scope: never written here)
-          "fp": {n: p.detach().cpu() for n, p in named.items() if n not in latents and p.requires_grad},
+          "fp": {n: p.detach().cpu() for n, p in named.items()
+                 if n not in latents and (p.requires_grad or getattr(a, "train_classes", ""))},
+          # bm-905: a --train-classes run also writes its FROZEN fp params (2.7M here): they may come from a seed
+          # (--init-fp-from-gguf) that the model dir does not hold, and a checkpoint must be self-contained
           "rng": _rng_state(), "stats": dict(ctl.stats) if ctl else {}, "results": results or [],
           "folded": {n: lat.basis.block for n, lat in latents.items() if lat.basis is not None},
           # a refresh window serves payloads older than the latent: a resume must serve the same ones
@@ -2575,6 +2578,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                          "another checkpoint (use a new --branch, or --allow-change load)")
     resume = a.load or (str(last_ck) if last_ck.exists() else "")
     if resume:  # full state: continue exactly where it stopped
+        if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: checkpoints before this fix lack the FROZEN fp params
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # load overwrites the saved ones
         ck = load_state(resume, latents, student, opt, ctl)
         check_resume_args(ck.get("args", {}), a, allow, resume)
         start, results = int(ck["step"]) + 1, ck.get("results", [])
@@ -2880,6 +2885,8 @@ def phase_export(a) -> None:
         a.imatrix = "none"
     student, latents, fp_params, _, _ = build_student(a, layout)
     if a.load:
+        if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: a --train-classes checkpoint (before the save fix) lacks
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # its FROZEN fp params
         load_state(a.load, latents, student, None, weights_only=True)
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
         seed_latents(a.init_latents, latents, say, layout)
