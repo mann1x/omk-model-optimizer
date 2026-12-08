@@ -56,7 +56,7 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
     Export-only: fold the converter's values with the model's basis and ternarize them here.
     """
     from .imatrix import importance_for, mean_sq
-    from .ternary import HadamardBasis
+    from .ternary import HadamardBasis, gdn_src
 
     if t["mapping"] == "direct" and t["src"] in folded:
         lat = folded[t["src"]]
@@ -68,7 +68,8 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
                               for c, n in zip(chunks, sizes, strict=True)])
         return raw, dec
     cols = x.shape[-1]
-    y = HadamardBasis(cols, block=layout["hadamard_block"]).fold(x)
+    src = gdn_src(layout, name)  # a gdn_v_grouped ssm_out folds its input columns in the grouped order
+    y = HadamardBasis(cols, block=layout["hadamard_block"]).fold(x if src is None else x[:, src])
     entries = (imatrix_folded or {}).get("entries", {})
     m = mean_sq(entries[t["src"]])[0] if t["src"] in entries and entries[t["src"]]["sums"].shape[0] == 1 else None
     payload = codec.encode(t["type"], y, importance_for(t["type"], m))
@@ -76,7 +77,7 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
                                                                           "cpu").numpy()
 
 
-def _prism_kv(writer, targets: dict, block: int) -> dict:
+def _prism_kv(writer, targets: dict, block: int, gdn_v_grouped: bool = False) -> dict:
     """``prism.hadamard.*`` metadata of the ternary targets, exactly as the runtime loader reads it (0588)."""
     from .ternary import seeded_signs
 
@@ -101,6 +102,9 @@ def _prism_kv(writer, targets: dict, block: int) -> dict:
         writer.add_array("prism.hadamard.inverse_weight_names", inverse)
     writer.add_array("prism.hadamard.sign_widths", widths)
     writer.add_array("prism.hadamard.sign_values", signs)
+    if gdn_v_grouped:  # ssm_out folded in the V-head-grouped column order (the runtime permutes the activation)
+        writer.add_bool("prism.hadamard.gdn_v_grouped", True)
+    kv["gdn_v_grouped"] = gdn_v_grouped
     return kv
 
 
@@ -337,7 +341,8 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
 
     writer.add_tensor = add_tensor
     if ternary:
-        report["prism_hadamard"] = _prism_kv(writer, targets, layout["hadamard_block"])
+        report["prism_hadamard"] = _prism_kv(writer, targets, layout["hadamard_block"],
+                                             bool((layout.get("hadamard_signs") or {}).get("gdn_v_grouped")))
     conv.write()
     log.info("written %s in %.1fs", out, time.time() - t0)
 

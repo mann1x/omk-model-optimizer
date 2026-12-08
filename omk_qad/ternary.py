@@ -227,8 +227,8 @@ def gguf_tensor_index(path: Path) -> tuple[dict[str, dict], int]:
     return infos, align
 
 
-def gguf_kv(path: Path, keys) -> dict:
-    """Values of the KV ``keys`` present in a GGUF (arrays as lists); reads the KV section only."""
+def gguf_kv(path: Path, keys=(), prefix: str | None = None) -> dict:
+    """Values of the KV ``keys`` (and of every key starting with ``prefix``) present in a GGUF; KV section only."""
     keys, out = set(keys), {}
     with open(path, "rb") as f:
         def rd(fmt):
@@ -255,7 +255,7 @@ def gguf_kv(path: Path, keys) -> dict:
         for _ in range(n_kv):
             key, vt = string(), rd("I")
             v = value(vt)
-            if key in keys:
+            if key in keys or (prefix is not None and key.startswith(prefix)):
                 out[key] = v
     return out
 
@@ -383,9 +383,60 @@ def attach_prism_signs(layout: dict, gguf_path) -> dict:
     miss = sorted(want - set(table))
     if miss:
         raise SystemExit(f"{gguf_path}: no signs for folded widths {miss}")
+    kv = gguf_kv(gguf_path, ("general.architecture",), prefix=PRISM)
+    arch = kv["general.architecture"]
+    geo = gguf_kv(gguf_path, (f"{arch}.ssm.time_step_rank", f"{arch}.ssm.group_count"))
+    hs = {"block": block, "table": table, "tag": table_tag(table), "source": str(gguf_path),
+          "gdn_v_grouped": bool(kv.get(PRISM + "gdn_v_grouped", False)),
+          "prism_kv": {k: v for k, v in kv.items() if k.startswith(PRISM) and k != PRISM + "sign_values"}}
+    if hs["gdn_v_grouped"]:
+        if len(geo) != 2:
+            raise SystemExit(f"{gguf_path}: gdn_v_grouped without {arch}.ssm.time_step_rank / group_count")
+        hs["ssm_dt_rank"] = int(geo[f"{arch}.ssm.time_step_rank"])
+        hs["ssm_n_group"] = int(geo[f"{arch}.ssm.group_count"])
     out = dict(layout)
-    out["hadamard_signs"] = {"block": block, "table": table, "tag": table_tag(table), "source": str(gguf_path)}
+    out["hadamard_signs"] = hs
     return out
+
+
+PRISM = "prism.hadamard."
+
+
+def gdn_grouped_src(width: int, n_v: int, n_k: int) -> torch.Tensor:
+    """``src[i]``: the llama.cpp (tiled) input column a V-head-grouped column ``i`` of a GDN ssm_out reads.
+
+    The runtime (opencoti c14r10 oc-prism-hadamard, ``gdn_v_grouped``) reshapes the activation [hd, nk, rep] ->
+    [hd, rep, nk] before signs + Hadamard, so a PrismML ssm_out is folded with its input columns in that grouped order:
+    grouped index h + hd * (r + rep * k) <- tiled index h + hd * (k + nk * r).
+    """
+    if n_k <= 0 or n_v % n_k or width % n_v:
+        raise ValueError(f"bad GDN geometry: width {width}, n_v {n_v}, n_k {n_k}")
+    hd, rep = width // n_v, n_v // n_k
+    h, r, k = torch.arange(hd), torch.arange(rep), torch.arange(n_k)
+    return (h[None, None, :] + hd * (k[:, None, None] + n_k * r[None, :, None])).reshape(-1)
+
+
+def gdn_src(layout: dict, gguf_name: str) -> torch.Tensor | None:
+    """The grouped column order of a folded ssm_out under a ``gdn_v_grouped`` sign source, else ``None``."""
+    hs = layout.get("hadamard_signs") or {}
+    if not hs.get("gdn_v_grouped") or ".ssm_out." not in gguf_name:
+        return None
+    return gdn_grouped_src(int(layout["targets"][gguf_name]["shape"][-1]), hs["ssm_dt_rank"], hs["ssm_n_group"])
+
+
+def fold_colperm(layout: dict, gguf_name: str) -> torch.Tensor | None:
+    """HF column -> folded-latent column order of a target.
+
+    The layout's GGUF colperm, composed with the grouped order of a ``gdn_v_grouped`` ssm_out (latent column i = GGUF
+    column src[i] = HF column colperm[src[i]]; a pure index composition, exact).
+    """
+    t = layout["targets"][gguf_name]
+    cp = t["colperm"]
+    src = gdn_src(layout, gguf_name)
+    if src is None:
+        return cp
+    base = cp.long() if cp is not None else torch.arange(int(t["shape"][-1]))
+    return base[src]
 
 
 def seeded_signs(width: int, device=None) -> torch.Tensor:

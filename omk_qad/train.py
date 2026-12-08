@@ -1625,6 +1625,56 @@ def ternary_census(index: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTER
             "nonternary_type_pairs": {f"{a}<-{b}": n for (a, b), n in sorted(types.items())}}
 
 
+PRISM_KV_HANDLED = {"version", "tied_output", "block_size", "transform", "axis", "sign_mode", "weight_names",
+                    "inverse_weight_names", "sign_widths", "sign_values", "gdn_v_grouped"}
+
+
+def prism_kv_census(kv: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTERNARY) -> dict:
+    """Every ``prism.hadamard.*`` key of a PrismML file against what our export writes for ``layout``.
+
+    Fatal (SEED_FAIL): a key this exporter does not handle (a future runtime flag would be dropped silently -- the
+    bm-905 ``gdn_v_grouped`` miss), another transform / axis / sign mode, a different block, a ``gdn_v_grouped`` the
+    layout does not carry, weight_names != the layout's folded matmuls, tied_output / version / inverse names that
+    differ (inverse names only for the ``keep_nonternary`` embedding: reported).
+    """
+    from .ternary import TYPES
+
+    p = "prism.hadamard."
+    k = {n[len(p):]: v for n, v in kv.items() if n.startswith(p)}
+    bad = []
+    unknown = sorted(set(k) - PRISM_KV_HANDLED)
+    if unknown:
+        bad.append(f"unhandled prism.hadamard keys {unknown}")
+    for key, want in (("transform", "normalized-sylvester-walsh-hadamard"), ("axis", "input-last-dimension"),
+                      ("sign_mode", "explicit")):
+        if k.get(key, want) != want:
+            bad.append(f"{key} {k.get(key)!r} != {want!r}")
+    if int(k.get("block_size", -1)) != int(layout["hadamard_block"]):
+        bad.append(f"block_size {k.get('block_size')} != {layout['hadamard_block']}")
+    grouped = bool((layout.get("hadamard_signs") or {}).get("gdn_v_grouped"))
+    if bool(k.get("gdn_v_grouped", False)) != grouped:
+        bad.append(f"gdn_v_grouped file {bool(k.get('gdn_v_grouped', False))} != layout {grouped} "
+                   "(rebuild the layout with this ternary attach-prism-signs)")
+    tgt = layout["targets"]
+    tern = {g for g, t in tgt.items() if t["type"] in TYPES}
+    ours_w = sorted(g for g in tern if g != "token_embd.weight")
+    ours_inv = ["token_embd.weight"] if "token_embd.weight" in tern else []
+    tied = "token_embd.weight" in tern and "output.weight" not in tgt
+    if sorted(k.get("weight_names", [])) != ours_w:
+        bad.append(f"weight_names differ: file-only {sorted(set(k.get('weight_names', [])) - set(ours_w))[:4]}, "
+                   f"layout-only {sorted(set(ours_w) - set(k.get('weight_names', [])))[:4]}")
+    if bool(k.get("tied_output", False)) != tied or int(k.get("version", 1)) != (2 if tied else 1):
+        bad.append(f"tied_output/version file {k.get('tied_output')}/{k.get('version')} != ours "
+                   f"{tied}/{2 if tied else 1}")
+    inv_f = sorted(k.get("inverse_weight_names", []))
+    kept = sorted(set(inv_f) - set(ours_inv))
+    if set(kept) - set(keep_nonternary) or set(ours_inv) - set(inv_f):
+        bad.append(f"inverse_weight_names file {inv_f} != ours {ours_inv}")
+    if bad:
+        raise SystemExit("SEED_FAIL prism KV census: " + "; ".join(bad))
+    return {"keys": sorted(k), "gdn_v_grouped": grouped, "inverse_kept_nonternary": kept}
+
+
 @torch.no_grad()
 def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "top:86",
                            chunk_rows: int = 16384) -> str:
@@ -1641,6 +1691,8 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
     from .ternary import (
         TYPES,
         decode,
+        fold_colperm,
+        gguf_kv,
         gguf_raw_rows,
         gguf_tensor_index,
         read_prism_signs,
@@ -1661,6 +1713,7 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
         raise SystemExit(f"SEED_FAIL {src}: prism block {block} != layout hadamard_block {layout['hadamard_block']}")
     index, _ = gguf_tensor_index(Path(src))
     census = ternary_census(index, layout)
+    census["prism_kv"] = prism_kv_census(gguf_kv(Path(src), prefix="prism.hadamard."), layout)
     say(f"SEED_CENSUS {src}: {json.dumps(census)}")
     inv = {v: k for k, v in TYPES.items()}
     by_src = collections.defaultdict(list)
@@ -1683,9 +1736,10 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
         for g in gs:
             t, info = layout["targets"][g], index[g]
             fmt, n = inv[info["type"]], info["shape"][0]
-            same = (t["colperm"] is None and lat.colperm is None) or (
-                t["colperm"] is not None and lat.colperm is not None and torch.equal(t["colperm"].long().cpu(),
-                                                                                   lat.colperm.long().cpu()))
+            want = fold_colperm(layout, g)  # the folded column order (GGUF colperm, grouped for a gdn ssm_out)
+            have = lat.colperm
+            same = (want is None and have is None) or (
+                want is not None and have is not None and torch.equal(want.long().cpu(), have.long().cpu()))
             if n != lat.cols or not same:
                 raise SystemExit(f"SEED_FAIL {src}: {g} columns ({n}, colperm) differ from latent {p}")
             rows = t["rows"].long()

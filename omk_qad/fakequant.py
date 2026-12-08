@@ -757,13 +757,16 @@ def served_tensor(lat: Latent) -> torch.Tensor:
 
 def build_segments(layout: dict, name: str, train_types: bool = True) -> list[Segment]:
     """Quantized segments of parameter ``name`` from the layout (none for float targets)."""
+    from .ternary import fold_colperm
+
     segs = []
     for g in layout["by_param"].get(name, []):
         t = layout["targets"][g]
         if t["type"] in FLOAT_TYPES or not train_types:
             continue
         rows = t["rows"].long()
-        perm = t["colperm"].long() if t["colperm"] is not None else None
+        perm = fold_colperm(layout, g) if t["type"] in TERNARY_TYPES else t["colperm"]  # ternary: the folded order
+        perm = perm.long() if perm is not None else None
         inv = torch.argsort(perm) if perm is not None else None
         seg = Segment(g, t["type"], _as_slice(rows), perm, inv, len(rows))
         seg.chunks = expert_chunks(rows, layout["params"][name])

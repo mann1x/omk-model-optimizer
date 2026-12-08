@@ -12,6 +12,11 @@ contract:
 
     python -m omk_qad.ternary_gate unfold tern.gguf tern.unfold.gguf [--llama-cpp /opt/llama.cpp]
     python -m omk_qad.ternary_gate flip tern.gguf tern.flip.gguf
+
+  ``gdn-grouped`` the file unchanged plus ``prism.hadamard.gdn_v_grouped = true`` (bm-905 diagnosis: a file whose
+              ssm_out folds were made in PrismML's V-head-grouped column order is served correctly only with it).
+
+    python -m omk_qad.ternary_gate gdn-grouped tern.gguf tern.gdn.gguf
 """
 
 from __future__ import annotations
@@ -63,6 +68,10 @@ def build(mode: str, src: Path, dst: Path, llama_cpp: Path = Path("/opt/llama.cp
         if mode == "flip" and field.name == PRISM + "sign_values":
             value = [-int(v) for v in value]
         writer.add_key_value(field.name, value, val_type, sub_type=sub_type)
+    if mode == "gdn-grouped":
+        if PRISM + "gdn_v_grouped" in reader.fields:
+            raise SystemExit(f"{src} already carries {PRISM}gdn_v_grouped")
+        writer.add_bool(PRISM + "gdn_v_grouped", True)
 
     data, unfolded = [], 0
     for t in reader.tensors:
@@ -89,9 +98,9 @@ def build(mode: str, src: Path, dst: Path, llama_cpp: Path = Path("/opt/llama.cp
 
 
 def main(argv=None) -> None:
-    """CLI: ``unfold`` / ``flip`` SRC DST."""
+    """CLI: ``unfold`` / ``flip`` / ``gdn-grouped`` SRC DST."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=("unfold", "flip"))
+    ap.add_argument("mode", choices=("unfold", "flip", "gdn-grouped"))
     ap.add_argument("src", type=Path)
     ap.add_argument("dst", type=Path)
     ap.add_argument("--llama-cpp", type=Path, default=Path("/opt/llama.cpp"))

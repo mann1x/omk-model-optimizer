@@ -378,15 +378,14 @@ def folded_candidates(layout: dict) -> tuple[dict[str, torch.Tensor | None], int
     2-D+ sources whose every GGUF target the runtime folds (omk_qad.ternary.foldable), with one GGUF column order;
     the block is the one ``prism.hadamard.block_size`` that divides all their input widths.
     """
-    from .ternary import foldable, model_block
+    from .ternary import fold_colperm, foldable, model_block
 
     out: dict[str, torch.Tensor | None] = {}
     for p, gs in layout["by_param"].items():
         shape = layout["params"][p]
         if len(shape) < 2 or shape[-1] % 256 or not all(foldable(g) for g in gs):
             continue
-        perms = {None if layout["targets"][g]["colperm"] is None else tuple(layout["targets"][g]["colperm"].tolist())
-                 for g in gs}
+        perms = {None if (cp := fold_colperm(layout, g)) is None else tuple(cp.tolist()) for g in gs}  # folded order
         if len(perms) == 1:
             perm = next(iter(perms))
             out[p] = None if perm is None else torch.tensor(perm)

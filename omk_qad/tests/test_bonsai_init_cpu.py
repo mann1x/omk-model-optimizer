@@ -57,16 +57,30 @@ def _encodings(seed=0):
     return out
 
 
-def _write(path: Path, table, enc, extra_f32=("blk.0.attn_norm.weight",)):
+def _write(path: Path, table, enc, extra_f32=("blk.0.attn_norm.weight",), gdn=None, extra_kv=None):
+    """A PrismML-style file: the full prism.hadamard KV set (``gdn`` = (n_v, n_k) adds gdn_v_grouped + geometry)."""
     gguf = _gguf()
     w = gguf.GGUFWriter(path, "qwen35")
+    w.add_uint32("prism.hadamard.version", 1)
     w.add_uint32("prism.hadamard.block_size", BLOCK)
+    w.add_string("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard")
+    w.add_string("prism.hadamard.axis", "input-last-dimension")
+    w.add_string("prism.hadamard.sign_mode", "explicit")
+    w.add_array("prism.hadamard.weight_names", sorted(n for n in enc if n != "token_embd.weight"))
+    if "token_embd.weight" in enc:
+        w.add_array("prism.hadamard.inverse_weight_names", ["token_embd.weight"])
     w.add_array("prism.hadamard.sign_widths", sorted(table))
     w.add_array("prism.hadamard.sign_values", [int(v) for k in sorted(table) for v in table[k].tolist()])
+    if gdn is not None:
+        w.add_bool("prism.hadamard.gdn_v_grouped", True)
+        w.add_uint32("qwen35.ssm.time_step_rank", gdn[0])
+        w.add_uint32("qwen35.ssm.group_count", gdn[1])
+    for k, v in (extra_kv or {}).items():
+        w.add_bool(k, v)
     for name, (fmt, tr, d) in enc.items():
         w.add_tensor(name, pack(fmt, tr, d).numpy(), raw_dtype=gguf.GGMLQuantizationType(TYPES[fmt]))
     for name in extra_f32:
-        w.add_tensor(name, np.ones(512, dtype=np.float32))
+        w.add_tensor(name, np.ones((16, 512) if name == "output.weight" else 512, dtype=np.float32))
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -246,13 +260,17 @@ def test_embedding_arm_seeds_bonsai_embedding_and_writes_its_convention(tmp_path
     g = torch.Generator().manual_seed(3)
     etr, ed = ternarize(torch.randn(16, 512, generator=g), "top:86")
     enc_e = dict(enc, **{"token_embd.weight": ("PQ2_0", etr, ed)})
-    f = _write(tmp_path / "prism_embd.gguf", table, enc_e)
+    f = _write(tmp_path / "prism_embd.gguf", table, enc_e, extra_f32=("blk.0.attn_norm.weight", "output.weight"))
     base = _layout(torch.arange(6), None)
     index, _ = ternary.gguf_tensor_index(f)
+    base["targets"]["output.weight"] = {"shape": [16, 512], "type": "F32", "src": None, "rows": None, "colperm": None,
+                                        "mapping": "unsupported: test"}
     rep_v6 = ternary_census(index, base)  # arm E-v6: the embedding difference is reported
     assert rep_v6["file_ternary_kept_nonternary"] == {"token_embd.weight": "Q8_0"}
     lay = _layout(torch.arange(6), None)
     lay["targets"]["token_embd.weight"].update(type="PQ2_0", cls="embedding")
+    lay["targets"]["output.weight"] = {"shape": [16, 512], "type": "F32", "src": None, "rows": None, "colperm": None,
+                                       "mapping": "unsupported: test"}  # untied (as Qwen3.8-27B), F32 here
     lay = ternary.attach_prism_signs(lay, f)
     rep = ternary_census(index, lay)
     assert rep["file_ternary_kept_nonternary"] == {} and rep["ternary"] == 3 and rep["layout_only"] == 0
@@ -271,3 +289,114 @@ def test_embedding_arm_seeds_bonsai_embedding_and_writes_its_convention(tmp_path
     assert "token_embd.weight" not in w.kv["prism.hadamard.weight_names"]
     assert w.kv["prism.hadamard.sign_widths"] == [512, 768]
     assert w.kv["prism.hadamard.sign_values"][:512] == [int(v) for v in table[512].tolist()]  # the installed table
+
+
+def _gdn_setup(tmp_path, cp):
+    """One GDN ssm_out [8, 768] (n_v 6, n_k 2 -> hd 128, rep 3) in a gdn_v_grouped PrismML file + its layout."""
+    table = _table()
+    g = torch.Generator().manual_seed(11)
+    tr, d = ternarize(torch.randn(8, 768, generator=g), "top:86")
+    name = "blk.0.ssm_out.weight"
+    f = _write(tmp_path / "prism_gdn.gguf", table, {name: ("PQ2_0", tr, d)}, gdn=(6, 2))
+    lay = {"hadamard_block": BLOCK, "params": {"src.ssm": [8, 768]}, "by_param": {"src.ssm": [name]},
+           "targets": {name: {"shape": [8, 768], "type": "PQ2_0", "src": "src.ssm", "cls": "linear_attn",
+                              "rows": torch.arange(8), "colperm": cp, "mapping": "direct"},
+                       "blk.0.attn_norm.weight": {"shape": [512], "type": "F32", "src": None, "rows": None,
+                                                  "colperm": None, "mapping": "unsupported: norm"}}}
+    return f, lay, table, tr, d, name
+
+
+def _runtime_grouped(x_gguf, n_v, n_k):
+    """The c14r10 activation permute, written as the ggml ops: [hd, nk, rep] -> permute(0, 2, 1, 3) -> [hd, rep, nk]."""
+    hd = x_gguf.shape[-1] // n_v
+    return x_gguf.reshape(-1, n_v // n_k, n_k, hd).transpose(1, 2).reshape(x_gguf.shape)
+
+
+def test_gdn_grouped_ssm_out_student_is_the_runtime_weight(tmp_path):
+    """gdn_v_grouped: the seeded student's HF weight == dequant + unfold + the runtime permute; HF forward matches."""
+    from omk_qad.fakequant import Control, Latent, build_segments
+    from omk_qad.imatrix import folded_candidates
+    from omk_qad.train import seed_from_ternary_gguf
+
+    cp = torch.randperm(768, generator=torch.Generator().manual_seed(5))  # HF -> GGUF column order (V-head reorder)
+    f, lay, table, tr, d, name = _gdn_setup(tmp_path, cp)
+    lay = ternary.attach_prism_signs(lay, f)
+    hs = lay["hadamard_signs"]
+    assert hs["gdn_v_grouped"] and (hs["ssm_dt_rank"], hs["ssm_n_group"]) == (6, 2)
+    ternary.install_layout_signs(lay)
+    src = ternary.gdn_grouped_src(768, 6, 2)
+    x = torch.randn(3, 768)
+    assert torch.equal(_runtime_grouped(x, 6, 2), x[:, src])  # the index formula IS the ggml permute
+    want = cp[src]
+    assert torch.equal(ternary.fold_colperm(lay, name), want)
+    assert torch.equal(folded_candidates(lay)[0]["src.ssm"], want)  # the folded imatrix statistic uses it too
+    segs = build_segments(lay, "src.ssm")
+    lat = {"src.ssm": Latent("src.ssm", nn.Parameter(torch.randn(8, 768)), segs, Control(hadamard_block=BLOCK), None,
+                             torch.float16)}
+    assert torch.equal(lat["src.ssm"].colperm, want)
+    seed_from_ternary_gguf(str(f), lat, lambda m: None, lay, "top:86")
+    w_hf = lat["src.ssm"].model_weight().reshape(8, 768)
+    wf = decode(tr, d)
+    x_hf = torch.randn(4, 768, dtype=torch.float64).float()
+    x_gguf = x_hf[:, cp]  # what the runtime's activation holds (llama.cpp column order)
+    y_rt = ternary.fwht(_runtime_grouped(x_gguf, 6, 2) * table[768], BLOCK) @ wf.T
+    assert torch.allclose(x_hf @ w_hf.T, y_rt, atol=1e-4), (x_hf @ w_hf.T - y_rt).abs().max()
+    eff = torch.zeros(8, 768)
+    eff[:, cp[src]] = ternary.HadamardBasis(768, block=BLOCK).unfold(wf)  # runtime effective weight in HF order
+    assert torch.allclose(w_hf, eff, atol=1e-6)
+    ternary.set_sign_table(None)
+    ternary.install_layout_signs(lay)
+    lay_flat = dict(lay, hadamard_signs=dict(hs, gdn_v_grouped=False))  # without the flag: scrambled, as bm-905 found
+    lat2 = {"src.ssm": Latent("src.ssm", nn.Parameter(torch.randn(8, 768)), build_segments(lay_flat, "src.ssm"),
+                              Control(hadamard_block=BLOCK), None, torch.float16)}
+    lat2["src.ssm"].param.data.copy_(lat["src.ssm"].param.data)
+    assert not torch.allclose(x_hf @ lat2["src.ssm"].model_weight().reshape(8, 768).T, y_rt, atol=1e-2)
+
+
+def test_gdn_export_only_fold_and_prism_kv(tmp_path):
+    """Export: an export-only fold of a gdn ssm_out reproduces the file's trits; _prism_kv writes gdn_v_grouped."""
+    from omk_qad.fakequant import Codec
+    from omk_qad.qad_export import _prism_kv, _ternary_tensor
+
+    cp = torch.randperm(768, generator=torch.Generator().manual_seed(5))
+    f, lay, table, tr, d, name = _gdn_setup(tmp_path, cp)
+    lay = ternary.attach_prism_signs(lay, f)
+    ternary.install_layout_signs(lay)
+    src = ternary.gdn_grouped_src(768, 6, 2)
+    w_gguf = torch.zeros(8, 768)
+    w_gguf[:, src] = ternary.HadamardBasis(768, block=BLOCK).unfold(decode(tr, d))  # the runtime weight, GGUF order
+    try:
+        codec = Codec(LLAMA_CPP)
+    except Exception as e:
+        pytest.skip(f"no codec: {e}")
+    raw, _ = _ternary_tensor(name, lay["targets"][name], w_gguf, "export-only", {}, codec, lay, None)
+    t2, d2 = ternary.unpack("PQ2_0", torch.as_tensor(raw).reshape(8, -1), 768)
+    assert torch.equal(t2, tr) and torch.equal(d2, d)
+    w = _KV()
+    assert _prism_kv(w, lay["targets"], BLOCK, gdn_v_grouped=True)["gdn_v_grouped"]
+    assert w.kv["prism.hadamard.gdn_v_grouped"] is True
+    w = _KV()
+    _prism_kv(w, lay["targets"], BLOCK)
+    assert "prism.hadamard.gdn_v_grouped" not in w.kv
+
+
+def test_prism_kv_census_refuses_unhandled_keys_and_a_missing_gdn_flag(tmp_path):
+    from omk_qad.train import prism_kv_census
+
+    cp = torch.randperm(768, generator=torch.Generator().manual_seed(5))
+    f, lay, table, tr, d, name = _gdn_setup(tmp_path, cp)
+    good = ternary.attach_prism_signs(lay, f)
+    kv = ternary.gguf_kv(f, prefix="prism.hadamard.")
+    rep = prism_kv_census(kv, good)
+    assert rep["gdn_v_grouped"] and "gdn_v_grouped" in rep["keys"]
+    no_flag = dict(good, hadamard_signs=dict(good["hadamard_signs"], gdn_v_grouped=False))  # e.g. a pre-fix layout
+    with pytest.raises(SystemExit, match="gdn_v_grouped file True != layout False"):
+        prism_kv_census(kv, no_flag)
+    with pytest.raises(SystemExit, match=r"unhandled prism\.hadamard keys"):
+        prism_kv_census(dict(kv, **{"prism.hadamard.some_future_flag": True}), good)
+    with pytest.raises(SystemExit, match="axis"):
+        prism_kv_census(dict(kv, **{"prism.hadamard.axis": "output-first"}), good)
+    old = dict(lay)  # a layout attached before this fix: no gdn flag stored at all
+    old["hadamard_signs"] = {k: v for k, v in good["hadamard_signs"].items() if k != "gdn_v_grouped"}
+    with pytest.raises(SystemExit, match="gdn_v_grouped"):
+        prism_kv_census(kv, old)
