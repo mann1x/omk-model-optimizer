@@ -24,6 +24,7 @@ import collections
 import json
 from pathlib import Path
 
+import numpy as np
 import torch
 
 
@@ -142,12 +143,150 @@ def delta_stats(model_dir, base_dir, layout_path, gguf, alphas=(0.5, 1.0), metho
     return out
 
 
+FLOAT_GGUF = {0: np.float32, 1: np.float16, 30: None}  # F32 / F16 / BF16
+
+
+def gguf_float(path, info) -> torch.Tensor:
+    """A float GGUF tensor (F32 / F16 / BF16) as float32, numpy order (reversed ne)."""
+    n = int(np.prod(info["shape"], dtype=np.int64))
+    shape = list(reversed(info["shape"]))
+    t = info["type"]
+    if t not in FLOAT_GGUF:
+        raise SystemExit(f"{path}: tensor type {t} is not F32/F16/BF16")
+    if t == 30:
+        raw = np.memmap(path, dtype=np.uint16, mode="r", offset=info["offset"], shape=(n,))
+        return torch.from_numpy((raw.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy())
+    return torch.from_numpy(np.array(np.memmap(path, dtype=FLOAT_GGUF[t], mode="r", offset=info["offset"],
+                                               shape=(n,))).astype(np.float32).reshape(shape))
+
+
+def gguf_q8_0(path, info) -> torch.Tensor:
+    """Dequantized Q8_0 tensor (34-byte blocks: fp16 d + 32 int8) as float32, numpy order."""
+    n = int(np.prod(info["shape"], dtype=np.int64))
+    raw = np.array(np.memmap(path, dtype=np.uint8, mode="r", offset=info["offset"], shape=(n // 32 * 34,)))
+    blk = raw.reshape(-1, 34)
+    d = blk[:, :2].copy().view(np.float16).astype(np.float32)
+    q = blk[:, 2:].copy().view(np.int8).astype(np.float32)
+    return torch.from_numpy((q * d).reshape(list(reversed(info["shape"]))))
+
+
+# GGUF suffix -> (HF student suffix, transform the qwen35 converter applies, colperm source suffix). Measured on the
+# v6 step-0 export (exact): RMSNorm weights are stored +1 (the HF norm is x * (1 + w)), ssm_a = -exp(A_log) in the
+# V-head order of ssm_dt.bias; everything else the layout maps directly (rows / colperm, identity).
+FP_RULES = {
+    "attn_norm.weight": ("input_layernorm.weight", "+1", None),
+    "post_attention_norm.weight": ("post_attention_layernorm.weight", "+1", None),
+    "attn_q_norm.weight": ("self_attn.q_norm.weight", "+1", None),
+    "attn_k_norm.weight": ("self_attn.k_norm.weight", "+1", None),
+    "ssm_a": ("linear_attn.A_log", "-exp", "ssm_dt.bias"),
+}
+FP_TOP = {"output_norm.weight": ("model.norm.weight", "+1")}
+
+
+def fp_seed_plan(layout: dict, index: dict, skip_classes=("mtp", "embedding")) -> list[dict]:
+    """Every non-ternary tensor of a PrismML file the student seeds from it: GGUF name -> student param + transform.
+
+    SystemExit on a file tensor that is neither ternary, skipped (``skip_classes``: MTP stays the model's, the
+    embedding is the layout's own), nor mapped by FP_RULES / the layout's direct mappings.
+    """
+    from .ternary import TYPES
+
+    tc = set(TYPES.values())
+    plan, bad = [], []
+    for g, info in sorted(index.items()):
+        if info["type"] in tc:
+            continue
+        t = layout["targets"].get(g)
+        if t is None:
+            bad.append(f"{g}: not in the layout")
+            continue
+        if t.get("cls") in skip_classes or g == "token_embd.weight":
+            continue
+        parts = g.split(".")
+        rule = FP_RULES.get(".".join(parts[2:])) if g.startswith("blk.") else None
+        if g in FP_TOP:
+            plan.append({"gguf": g, "param": FP_TOP[g][0], "fn": FP_TOP[g][1], "rows": None, "colperm": None})
+        elif rule is not None:
+            sib = layout["targets"].get(f"blk.{parts[1]}.{rule[2]}") if rule[2] else None
+            if rule[2] and sib is None:
+                bad.append(f"{g}: needs the column order of blk.{parts[1]}.{rule[2]}, absent from the layout")
+                continue
+            cp = sib["colperm"] if sib is not None else None
+            plan.append({"gguf": g, "param": f"model.layers.{parts[1]}.{rule[0]}", "fn": rule[1], "rows": None,
+                         "colperm": cp})
+        elif t["mapping"] == "direct":
+            plan.append({"gguf": g, "param": t["src"], "fn": "id", "rows": t["rows"], "colperm": t["colperm"]})
+        else:
+            bad.append(f"{g}: {t['mapping']}")
+    if bad:
+        raise SystemExit(f"FP_SEED_FAIL {len(bad)} PrismML tensors without a mapping: {bad[:6]}")
+    return plan
+
+
+def fp_to_hf(y: torch.Tensor, entry: dict, current: torch.Tensor) -> torch.Tensor:
+    """Invert the converter for one plan entry: GGUF values -> the student parameter (shape of ``current``)."""
+    fn = entry["fn"]
+    if fn == "+1":
+        y = y - 1
+    elif fn == "-exp":
+        if bool((y >= 0).any()):
+            raise SystemExit(f"FP_SEED_FAIL {entry['gguf']}: ssm_a has non-negative values (not -exp(A_log))")
+        y = torch.log(-y)
+    elif fn != "id":
+        raise ValueError(fn)
+    out = current.detach().float().clone()
+    if entry["rows"] is None:
+        y = y.reshape(-1)
+        if entry["colperm"] is not None:
+            y = y[torch.argsort(entry["colperm"].long())]
+        if y.numel() != out.numel():
+            raise SystemExit(f"FP_SEED_FAIL {entry['gguf']}: {y.numel()} values vs {entry['param']} {out.numel()}")
+        return y.reshape(out.shape)
+    flat = out.reshape(-1, out.shape[-1]) if out.dim() > 1 else out.reshape(1, -1)
+    x = y.reshape(-1, flat.shape[-1]) if y.numel() % flat.shape[-1] == 0 else None
+    rows = entry["rows"].long()
+    if x is None or x.shape[0] != rows.numel():
+        raise SystemExit(f"FP_SEED_FAIL {entry['gguf']}: shape {list(y.shape)} vs {entry['param']} {list(out.shape)}")
+    if entry["colperm"] is not None:
+        x = x[:, torch.argsort(entry["colperm"].long())]
+    flat[rows] = x
+    cover = torch.zeros(flat.shape[0], dtype=torch.bool)
+    cover[rows] = True
+    if not bool(cover.all()):
+        raise SystemExit(f"FP_SEED_FAIL {entry['gguf']}: covers {int(cover.sum())}/{flat.shape[0]} rows")
+    return flat.reshape(out.shape)
+
+
+def compare_fp(export, ref, skip=("token_embd.weight",)) -> dict:
+    """Per tensor kind, max |export - ref| over the non-ternary tensors both GGUFs hold (F32/F16/BF16/Q8_0)."""
+    from .ternary import TYPES, gguf_tensor_index
+
+    ie, _ = gguf_tensor_index(Path(export))
+    ir, _ = gguf_tensor_index(Path(ref))
+    tc = set(TYPES.values())
+    out = collections.defaultdict(lambda: {"n": 0, "max_abs": 0.0, "types": set()})
+
+    def read(path, info):
+        return gguf_q8_0(path, info) if info["type"] == 8 else gguf_float(path, info)
+
+    for g in sorted(set(ie) & set(ir)):
+        if g in skip or ie[g]["type"] in tc or ir[g]["type"] in tc:
+            continue
+        a, b = read(export, ie[g]), read(ref, ir[g])
+        kind = ".".join(g.split(".")[2:]) if g.startswith("blk.") else g
+        o = out[kind]
+        o["n"] += 1
+        o["max_abs"] = max(o["max_abs"], float((a - b).abs().max()))
+        o["types"].add(f"{ie[g]['type']}<-{ir[g]['type']}")
+    return {k: dict(v, types=sorted(v["types"])) for k, v in sorted(out.items())}
+
+
 def _or_none(x):
     return torch.tensor([-1]) if x is None else x.long()
 
 
 def main(argv=None) -> None:
-    """CLI: ``stats`` (see the module docstring)."""
+    """CLI: ``stats`` (see the module docstring) / ``compare``."""
     ap = argparse.ArgumentParser(prog="omk_qad.delta_seed")
     sub = ap.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("stats", help="per-class delta norms + re-ternarization change share, streaming, CPU")
@@ -158,7 +297,14 @@ def main(argv=None) -> None:
     st.add_argument("--alphas", default="0.5,1.0")
     st.add_argument("--method", default="top:86")
     st.add_argument("--out", default="")
+    cp = sub.add_parser("compare", help="per-kind max |export - ref| over the non-ternary tensors of two GGUFs")
+    cp.add_argument("--export", required=True)
+    cp.add_argument("--ref", required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "compare":
+        res = compare_fp(a.export, a.ref)
+        print("FP_COMPARE " + json.dumps(res))
+        return
     res = delta_stats(a.model, a.base, a.layout, a.gguf, tuple(float(x) for x in a.alphas.split(",")), a.method)
     txt = json.dumps(res, indent=1)
     print("DELTA_STATS_DONE " + json.dumps(res["total"]))

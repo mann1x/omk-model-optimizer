@@ -481,8 +481,9 @@ def test_delta_seeded_student_forward_is_bonsai_unfold_plus_alpha_delta(tmp_path
         bon[t["rows"][:, None], cols[None, :]] = u  # back to HF rows / columns
         w = lat[p].model_weight().reshape(v6[p].shape)
         assert torch.allclose(w, bon + delta[p], atol=2e-3), (name, (w - bon - delta[p]).abs().max())
-        x = torch.randn(3, n)
-        assert torch.allclose(x @ w.T, x @ (bon + delta[p]).T, atol=2e-2)
+        x = torch.randn(3, n, generator=torch.Generator().manual_seed(1))
+        err = (w - bon - delta[p]).abs().max()  # fp16 latent rounding; the forward error is bounded by it
+        assert torch.allclose(x @ w.T, x @ (bon + delta[p]).T, atol=float(err * x.abs().sum(1).max()) + 1e-5)
 
 
 def test_delta_stats_tool_streams_the_same_numbers(tmp_path):
@@ -515,7 +516,114 @@ def test_delta_seed_on_a_gdn_ssm_out_matches_the_runtime_plus_delta(tmp_path):
                              Control(hadamard_block=BLOCK), None, torch.float16)}
     seed_from_ternary_gguf(str(f), lat, lambda m: None, lay, delta_model=str(dv6), delta_base=str(dbase),
                            delta_alpha=0.5)
-    x_hf = torch.randn(4, 768)
+    x_hf = torch.randn(4, 768, generator=torch.Generator().manual_seed(2))
     y_rt = ternary.fwht(_runtime_grouped(x_hf[:, cp], 6, 2) * table[768], BLOCK) @ decode(tr, d).T
-    y = x_hf @ lat["src.ssm"].model_weight().reshape(8, 768).T
-    assert torch.allclose(y, y_rt + 0.5 * x_hf @ (v6 - base).T, atol=2e-2)
+    w = lat["src.ssm"].model_weight().reshape(8, 768)
+    y = x_hf @ w.T
+    want = y_rt + 0.5 * x_hf @ (v6 - base).T
+    tol = 4e-3 * float(x_hf.abs().sum(1).max())  # fp16 latent (|values| ~1: ulp 1e-3) folded back: well inside
+    assert torch.allclose(y, want, atol=tol), (y - want).abs().max()
+    assert (y - want).abs().max() < 0.05 * want.abs().max()
+
+
+def _fp_case(tmp_path):
+    """A PrismML-like file with the non-ternary kinds of Bonsai-2 (F32 norms / ssm_*, BF16 small_proj) + layout."""
+    gguf = _gguf()
+    g = torch.Generator().manual_seed(31)
+    perm6 = torch.randperm(6, generator=g)
+    vals = {"blk.0.attn_norm.weight": 1 + 0.3 * torch.rand(512, generator=g),  # stored +1 (HF w ~ 0.0-0.3)
+            "output_norm.weight": 0.6 + torch.rand(512, generator=g),
+            "blk.0.ssm_a": -torch.exp(torch.randn(6, generator=g)),
+            "blk.0.ssm_dt.bias": torch.randn(6, generator=g),
+            "blk.0.ssm_alpha.weight": torch.randn(6, 512, generator=g).bfloat16().float()}
+    w = gguf.GGUFWriter(tmp_path / "prism_fp.gguf", "qwen35")
+    for n, v in vals.items():
+        if n.endswith("ssm_alpha.weight"):
+            w.add_tensor(n, v.bfloat16().view(torch.uint16).numpy(), raw_dtype=gguf.GGMLQuantizationType.BF16)
+        else:
+            w.add_tensor(n, v.numpy())
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    un = {"src": None, "rows": None, "colperm": None, "mapping": "unsupported: transformed", "type": "F32"}
+    lay = {"targets": {
+        "blk.0.attn_norm.weight": dict(un, shape=[512]), "output_norm.weight": dict(un, shape=[512]),
+        "blk.0.ssm_a": dict(un, shape=[6]),
+        "blk.0.ssm_dt.bias": {"shape": [6], "type": "F32", "src": "model.layers.0.linear_attn.dt_bias",
+                              "rows": torch.tensor([0]), "colperm": perm6, "mapping": "direct"},
+        "blk.0.ssm_alpha.weight": {"shape": [6, 512], "type": "Q8_0", "cls": "small_proj",
+                                   "src": "model.layers.0.linear_attn.in_proj_a.weight", "rows": perm6,
+                                   "colperm": None, "mapping": "direct"}}}
+    student = nn.Module()
+    for n, shp in (("model.layers.0.input_layernorm.weight", (512,)), ("model.norm.weight", (512,)),
+                   ("model.layers.0.linear_attn.A_log", (6,)), ("model.layers.0.linear_attn.dt_bias", (6,)),
+                   ("model.layers.0.linear_attn.in_proj_a.weight", (6, 512))):
+        mod = student
+        parts = n.split(".")
+        for q in parts[:-1]:
+            if not hasattr(mod, q):
+                mod.add_module(q, nn.Module())
+            mod = getattr(mod, q)
+        mod.register_parameter(parts[-1], nn.Parameter(torch.zeros(shp)))
+    return tmp_path / "prism_fp.gguf", lay, vals, perm6, student
+
+
+def _convert(student, perm6):
+    """What the qwen35 converter writes from the student (the transforms measured on the v6 export)."""
+    p = dict(student.named_parameters())
+    return {"blk.0.attn_norm.weight": p["model.layers.0.input_layernorm.weight"].data + 1,
+            "output_norm.weight": p["model.norm.weight"].data + 1,
+            "blk.0.ssm_a": -torch.exp(p["model.layers.0.linear_attn.A_log"].data[perm6]),
+            "blk.0.ssm_dt.bias": p["model.layers.0.linear_attn.dt_bias"].data[perm6],
+            "blk.0.ssm_alpha.weight": p["model.layers.0.linear_attn.in_proj_a.weight"].data[perm6]}
+
+
+def test_fp_seed_inverts_the_converter_so_the_export_writes_the_file_back(tmp_path):
+    from omk_qad.train import seed_fp_from_ternary_gguf
+
+    f, lay, vals, perm6, student = _fp_case(tmp_path)
+    log = []
+    seed_fp_from_ternary_gguf(str(f), student, {}, lay, log.append)
+    assert log[-1].startswith("SEED_FP_GGUF") and "5 non-ternary tensors" in log[-1]
+    back = _convert(student, perm6)
+    for n in ("blk.0.attn_norm.weight", "output_norm.weight", "blk.0.ssm_dt.bias", "blk.0.ssm_alpha.weight"):
+        assert torch.equal(back[n], vals[n]), n  # bit for bit (norms in [0.5, 2]: y - 1 + 1 is exact)
+    assert torch.allclose(back["blk.0.ssm_a"], vals["blk.0.ssm_a"], rtol=4e-7, atol=0)  # log/exp: <= ~2 ulp
+
+
+def test_fp_seed_into_a_quantized_latent_and_refusals(tmp_path):
+    from omk_qad.delta_seed import fp_seed_plan
+    from omk_qad.fakequant import Control, Latent
+    from omk_qad.train import seed_fp_from_ternary_gguf
+
+    f, lay, vals, perm6, student = _fp_case(tmp_path)
+    p = dict(student.named_parameters())["model.layers.0.linear_attn.in_proj_a.weight"]
+    lat = {"model.layers.0.linear_attn.in_proj_a.weight": Latent("model.layers.0.linear_attn.in_proj_a.weight", p, [],
+                                                                 Control(), None, torch.float32)}
+    seed_fp_from_ternary_gguf(str(f), student, lat, lay, lambda m: None)
+    w = lat["model.layers.0.linear_attn.in_proj_a.weight"].model_weight()
+    assert torch.equal(w[perm6], vals["blk.0.ssm_alpha.weight"])
+    index, _ = ternary.gguf_tensor_index(f)
+    bad = dict(lay, targets={k: v for k, v in lay["targets"].items() if k != "blk.0.ssm_dt.bias"})
+    with pytest.raises(SystemExit, match="FP_SEED_FAIL"):
+        fp_seed_plan(bad, index)
+    unmapped = dict(lay, targets=dict(lay["targets"], **{"blk.0.ssm_alpha.weight": dict(
+        lay["targets"]["blk.0.ssm_alpha.weight"], mapping="unsupported: merged")}))
+    with pytest.raises(SystemExit, match="without a mapping"):
+        fp_seed_plan(unmapped, index)
+
+
+def test_compare_fp_and_q8_0_decode(tmp_path):
+    from omk_qad.delta_seed import compare_fp, gguf_q8_0
+
+    f, lay, vals, perm6, student = _fp_case(tmp_path)
+    res = compare_fp(f, f)
+    assert res["ssm_a"]["max_abs"] == 0 and res["attn_norm.weight"]["n"] == 1
+    d = np.float16(0.5)
+    q = np.arange(-16, 16, dtype=np.int8)
+    raw = np.concatenate([np.frombuffer(d.tobytes(), np.uint8), q.view(np.uint8)])
+    path = tmp_path / "q8.bin"
+    path.write_bytes(raw.tobytes())
+    out = gguf_q8_0(path, {"shape": [32], "offset": 0})
+    assert torch.equal(out, torch.from_numpy(q.astype(np.float32) * 0.5))

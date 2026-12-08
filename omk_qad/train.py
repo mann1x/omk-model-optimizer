@@ -1805,6 +1805,48 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
     return what
 
 
+@torch.no_grad()
+def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> str:
+    """Seed every non-ternary tensor a PrismML file has (norms, ssm_a / dt / conv1d / norm, small_proj) from it.
+
+    bm-905: the plain Bonsai seed put v6's (= stock Qwen3.8's) fp params next to Bonsai's trits, but PrismML retrained
+    them. The converter's transforms are inverted exactly (omk_qad.delta_seed.fp_seed_plan / fp_to_hf: RMSNorm +1,
+    ssm_a = -exp(A_log), layout rows / colperm), so a step-0 export writes Bonsai's F32 values back; a quantized
+    small_proj (Q8_0 here, BF16 in the file) starts from the file's values. The embedding and MTP keep the model's.
+    """
+    from .delta_seed import fp_seed_plan, fp_to_hf, gguf_float
+    from .ternary import gguf_tensor_index
+
+    index, _ = gguf_tensor_index(Path(src))
+    plan = fp_seed_plan(layout, index)
+    params = dict(student.named_parameters())
+    by_lat = {lat.param.data_ptr(): n for n, lat in latents.items()}
+    shift = collections.defaultdict(float)
+    n_lat = n_fp = 0
+    for e in plan:
+        p = params.get(e["param"])
+        lat = latents.get(e["param"])
+        if p is None and lat is None:
+            raise SystemExit(f"FP_SEED_FAIL {e['gguf']}: student has no parameter {e['param']}")
+        cur = lat.model_weight() if lat is not None else p.data
+        new = fp_to_hf(gguf_float(src, index[e["gguf"]]), e, cur.cpu())
+        kind = ".".join(e["gguf"].split(".")[2:]) if e["gguf"].startswith("blk.") else e["gguf"]
+        shift[kind] = max(shift[kind], float((new - cur.float().cpu()).abs().max()))
+        if lat is not None:
+            lat.set_model_weight(new)
+            n_lat += 1
+        else:
+            if p.data_ptr() in by_lat:
+                raise SystemExit(f"FP_SEED_FAIL {e['param']}: a latent parameter reached the fp path")
+            p.data.copy_(new.to(p.device, p.dtype))
+            n_fp += 1
+    what = (f"{src}: {len(plan)} non-ternary tensors ({n_fp} fp params, {n_lat} quantized latents) <- the file "
+            f"(max |file - model| per kind: {json.dumps({k: round(v, 5) for k, v in sorted(shift.items())})}); "
+            "embedding + MTP keep the model's")
+    say(f"SEED_FP_GGUF {what}")
+    return what
+
+
 def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False) -> dict:
     """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -2504,6 +2546,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             origin["init_from"] = seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method,
                                                          delta_model=a.model, delta_base=a.init_delta_base or None,
                                                          delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
+            if a.init_fp_from_gguf:
+                origin["init_fp_from"] = seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)
         elif bf16 and (meta["args"].get("teacher_gguf") or not same_model(meta["args"]["model"], a.model)):
             # another teacher: KL is the gap, not ~0. With --teacher-gguf the cache's --model only gave the tokenizer
             # (bm-889: the 31B GGUF cache carries the 26B student's dir there and would have failed the gate)
@@ -2786,6 +2830,8 @@ def phase_export(a) -> None:
         seed_from_ternary_gguf(a.init_from_gguf, latents, say, layout, a.ternary_method, delta_model=a.model,
                                delta_base=a.init_delta_base or None,
                                delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
+        if a.init_fp_from_gguf:
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)
     from .imatrix import load as load_imatrix
     from .imatrix import load_any
 
@@ -2979,6 +3025,9 @@ def main(argv=None) -> None:
     ap.add_argument("--init-delta-base", default="", help="with --init-from-gguf: stock base HF dir; every ternary "
                     "latent gets + alpha * fold(W_model - W_base) (delta seed, bm-905)")
     ap.add_argument("--init-delta-alpha", type=float, default=1.0, help="delta seed scale (with --init-delta-base)")
+    ap.add_argument("--init-fp-from-gguf", action="store_true", help="with --init-from-gguf: every non-ternary tensor "
+                    "the file has (norms, ssm_a/dt/conv1d/norm, small_proj) seeds the student too (embedding + MTP "
+                    "stay the model's; bm-905)")
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--sft-epochs", type=int, default=1,
                     help="--loss ce: passes over --sft-data in ONE run, one after the other, each its own seeded "
@@ -3004,6 +3053,8 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if getattr(a, "init_latents", "") and getattr(a, "init_from_gguf", ""):
         raise SystemExit("--init-latents and --init-from-gguf are two different step-0 students: pass one")
+    if getattr(a, "init_fp_from_gguf", False) and not getattr(a, "init_from_gguf", ""):
+        raise SystemExit("--init-fp-from-gguf seeds from the --init-from-gguf file: pass both")
     if getattr(a, "init_delta_base", "") and not getattr(a, "init_from_gguf", ""):
         raise SystemExit("--init-delta-base is a delta on top of --init-from-gguf: pass both")
     _CLI.update(argv=list(sys.argv[1:] if argv is None else argv), parser=ap)
