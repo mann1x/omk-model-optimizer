@@ -218,3 +218,56 @@ def test_census_mismatch_is_refused(tmp_path):
     ternary.set_sign_table(None)  # the layout carries the table but it was never installed
     with pytest.raises(SystemExit, match="installed seeded"):
         seed_from_ternary_gguf(str(f), {}, print, lay)
+
+
+class _KV:
+    """Records what qad_export._prism_kv writes."""
+
+    def __init__(self):
+        self.kv = {}
+
+    def __getattr__(self, name):
+        if not name.startswith("add_"):
+            raise AttributeError(name)
+        return lambda key, value: self.kv.__setitem__(key, value)
+
+
+def test_embedding_arm_seeds_bonsai_embedding_and_writes_its_convention(tmp_path):
+    """Arm E-bonsai: token_embd ternary in the layout too.
+
+    No census difference, seeded bit for bit, and the export's prism.hadamard KV puts it where PrismML does
+    (inverse_weight_names, version 1, untied).
+    """
+    from omk_qad.fakequant import Control, Latent, Segment
+    from omk_qad.qad_export import _prism_kv
+    from omk_qad.train import seed_from_ternary_gguf, ternary_census
+
+    table, enc = _table(), _encodings()
+    g = torch.Generator().manual_seed(3)
+    etr, ed = ternarize(torch.randn(16, 512, generator=g), "top:86")
+    enc_e = dict(enc, **{"token_embd.weight": ("PQ2_0", etr, ed)})
+    f = _write(tmp_path / "prism_embd.gguf", table, enc_e)
+    base = _layout(torch.arange(6), None)
+    index, _ = ternary.gguf_tensor_index(f)
+    rep_v6 = ternary_census(index, base)  # arm E-v6: the embedding difference is reported
+    assert rep_v6["file_ternary_kept_nonternary"] == {"token_embd.weight": "Q8_0"}
+    lay = _layout(torch.arange(6), None)
+    lay["targets"]["token_embd.weight"].update(type="PQ2_0", cls="embedding")
+    lay = ternary.attach_prism_signs(lay, f)
+    rep = ternary_census(index, lay)
+    assert rep["file_ternary_kept_nonternary"] == {} and rep["ternary"] == 3 and rep["layout_only"] == 0
+    ternary.install_layout_signs(lay)
+    lat = _latents(lay)
+    seg = Segment(gguf="token_embd.weight", qtype="PQ2_0", rows=torch.arange(16), colperm=None, inv=None, n_rows=16)
+    lat["emb"] = Latent("emb", nn.Parameter(torch.randn(16, 512)), [seg], Control(hadamard_block=BLOCK), None,
+                        torch.float16)
+    what = seed_from_ternary_gguf(str(f), lat, lambda m: None, lay, "top:86")
+    assert torch.equal(lat["emb"].param.data.float(), decode(etr, ed)) and "3 ternary latents" in what
+    tg = dict(lay["targets"], **{"output.weight": {"shape": [16, 512], "type": "PQ2_0"}})
+    w = _KV()
+    kv = _prism_kv(w, tg, BLOCK)
+    assert kv["version"] == 1 and kv["tied_output"] is False
+    assert w.kv["prism.hadamard.inverse_weight_names"] == ["token_embd.weight"]
+    assert "token_embd.weight" not in w.kv["prism.hadamard.weight_names"]
+    assert w.kv["prism.hadamard.sign_widths"] == [512, 768]
+    assert w.kv["prism.hadamard.sign_values"][:512] == [int(v) for v in table[512].tolist()]  # the installed table

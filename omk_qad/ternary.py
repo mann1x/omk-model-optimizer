@@ -487,10 +487,12 @@ def register_gguf_types(gguf) -> None:
 
 
 def main(argv=None) -> None:
-    """``python -m omk_qad.ternary attach-prism-signs --layout IN --gguf PRISM.gguf --out OUT`` (bm-905).
+    """``python -m omk_qad.ternary attach-prism-signs --layout IN --gguf PRISM.gguf --out OUT [--retype CLS=TYPE]``.
 
     Writes a copy of a ternary layout carrying the PrismML file's Hadamard sign table (``hadamard_signs``); every
-    trainer phase that loads it folds with those signs. OUT must not exist.
+    trainer phase that loads it folds with those signs. ``--retype`` first moves whole classes to another type
+    (omk_qad.layout.retype), e.g. ``embedding=PQ2_0`` for the arm that keeps Bonsai-2's ternary embedding (bm-905).
+    OUT must not exist.
     """
     import argparse
     import pathlib
@@ -501,11 +503,24 @@ def main(argv=None) -> None:
     at.add_argument("--layout", required=True)
     at.add_argument("--gguf", required=True)
     at.add_argument("--out", required=True)
+    at.add_argument("--retype", action="append", default=[], metavar="CLS=TYPE",
+                    help="retype a whole class before attaching (repeatable), e.g. embedding=PQ2_0")
     a = ap.parse_args(argv)
     out = pathlib.Path(a.out)
     if out.exists():
         raise SystemExit(f"{out} exists: refusing to overwrite a layout")
-    lay = attach_prism_signs(torch.load(a.layout, weights_only=False), a.gguf)
+    lay = torch.load(a.layout, weights_only=False)
+    if a.retype:
+        from .layout import retype
+
+        cls_types = dict(r.split("=", 1) for r in a.retype)
+        missing = sorted(set(cls_types) - {t.get("cls") for t in lay["targets"].values()})
+        if missing:
+            raise SystemExit(f"--retype: no targets of class {missing} in {a.layout}")
+        lay = retype(lay, cls_types)
+        lay.pop("hadamard_signs", None)  # attached below from --gguf
+        lay["retyped"] = cls_types
+    lay = attach_prism_signs(lay, a.gguf)
     hs = lay["hadamard_signs"]
     lay["hadamard_signs_from_layout"] = str(a.layout)
     torch.save(lay, out)

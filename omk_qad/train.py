@@ -1615,7 +1615,7 @@ def ternary_census(index: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTER
     absent = sorted(set(tgt) - set(index))
     types = collections.Counter()
     for g in set(tgt) & set(index):
-        if g not in lay_t and tgt[g]["type"] != "F32":
+        if g not in lay_t and g not in kept and tgt[g]["type"] != "F32":  # kept: reported on its own line
             types[(tgt[g]["type"], inv.get(index[g]["type"], str(index[g]["type"])))] += 1
     ftypes = collections.Counter(inv[index[g]["type"]] for g in file_t - set(kept))
     return {"ternary": len(lay_t), "file_ternary_types": dict(ftypes),
