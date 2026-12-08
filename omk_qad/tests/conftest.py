@@ -66,6 +66,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_imatrix_fused.py": ("imatrix", "qad"),
     "test_losses.py": ("losses",),
     "test_qad_cpu.py": ("qad",),
+    "test_freeze_cpu.py": ("qad",),  # bm-905 --train-classes: frozen latents/fp params, export identity
     "test_run_safety_cpu.py": ("qad", "runctl"),
     "test_telemetry.py": ("qad",),
     "test_import_pinning_cpu.py": ("qad",),  # lazy ModelOpt import must not pin train_step frames (bm-903)

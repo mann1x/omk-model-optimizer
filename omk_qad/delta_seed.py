@@ -300,7 +300,23 @@ def main(argv=None) -> None:
     cp = sub.add_parser("compare", help="per-kind max |export - ref| over the non-ternary tensors of two GGUFs")
     cp.add_argument("--export", required=True)
     cp.add_argument("--ref", required=True)
+    fz = sub.add_parser("freeze-census", help="the TRAINABLE census --train-classes gives on a layout (no model)")
+    fz.add_argument("--layout", required=True)
+    fz.add_argument("--train-classes", required=True)
+    fz.add_argument("--train-norms", choices=["yes", "no"], default="no")
+    fz.add_argument("--mtp", choices=["train", "freeze"], default="train")
     a = ap.parse_args(argv)
+    if a.cmd == "freeze-census":
+        from .train import freeze_plan
+
+        lay = torch.load(a.layout, weights_only=False)
+        params = {n: (int(np.prod(s)), "?") for n, s in lay["params"].items()}
+        _, census = freeze_plan(lay, params, a.train_classes.split(","), a.train_norms == "yes", a.mtp == "train")
+        tot = [sum(v["train"][1] for v in census.values()), sum(v["frozen"][1] for v in census.values())]
+        print("TRAINABLE " + json.dumps({"train_classes": a.train_classes, "train_norms": a.train_norms == "yes",
+                                         "mtp": a.mtp, "trainable_params": tot[0], "frozen_params": tot[1],
+                                         "by_class": census}))
+        return
     if a.cmd == "compare":
         res = compare_fp(a.export, a.ref)
         print("FP_COMPARE " + json.dumps(res))

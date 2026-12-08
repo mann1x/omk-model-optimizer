@@ -376,6 +376,9 @@ class Latent:
         self.latent_dtype = latent_dtype
         self.basis = None  # ternary: the latent is H(s * W) in GGUF column order (omk_qad.ternary.HadamardBasis)
         self.colperm = self.inv = None
+        self.frozen = False  # --train-classes: fixed at its seed (served without autograd, never updated; bm-905)
+        self.offloaded = False  # a frozen ternary latent's storage lives on the CPU once its payloads are cached
+        self.dev = param.device
         if any(seg.qtype in TERNARY_TYPES for seg in segments):
             self._init_folded()
         else:
@@ -448,9 +451,10 @@ class Latent:
     @torch.no_grad()
     def _served_folded(self, dtype: torch.dtype) -> torch.Tensor:
         w = self.param.data.reshape(self.rows, self.cols)
+        dev = self.dev  # == w.device unless the frozen storage was offloaded to the CPU
         if self.ctl.bypass:
-            return self._to_model(w).to(dtype).reshape(self.shape)
-        out = torch.empty(self.rows, self.cols, dtype=dtype, device=w.device)
+            return self._to_model(w.to(dev)).to(dtype).reshape(self.shape)
+        out = torch.empty(self.rows, self.cols, dtype=dtype, device=dev)
         k = 0
         for seg in self.segments:
             for rows, n, expert in seg.chunks:
@@ -458,10 +462,10 @@ class Latent:
                 if hit is not None and hit[0] == self.version:
                     payload = hit[2]
                 else:
-                    payload = self.codec.encode(seg.qtype, w[rows].float(), self.importance(seg, expert))
+                    payload = self.codec.encode(seg.qtype, w[rows].to(dev).float(), self.importance(seg, expert))
                     self._cache[k] = (self.version, self.ctl.step, payload)
                     self.ctl.stats["encodes"] += 1
-                d = self.codec.decode(seg.qtype, payload, n, self.cols, w.device)
+                d = self.codec.decode(seg.qtype, payload, n, self.cols, dev)
                 if hit is not None and hit[2] is not payload and self.ctl.track_move:
                     self._track_move(seg.qtype, hit[2], payload, d)
                 out[rows] = self._to_model(d).to(dtype)
@@ -513,7 +517,10 @@ class Latent:
         """The weight the model runs with: latent with every quantized segment encoded/decoded."""
         dtype = dtype or self.ctl.compute_dtype
         if self.basis is not None:
-            return self._served_folded(dtype)
+            out = self._served_folded(dtype)
+            if self.frozen and not self.ctl.bypass:
+                self.offload()  # every chunk is cached now: the storage is only needed to re-encode after a write
+            return out
         lat = self.param.data
         if self.ctl.bypass or not self.segments:
             return lat.to(dtype)
@@ -543,6 +550,19 @@ class Latent:
                 out[rows] = d.to(dtype)
                 k += 1
         return out.reshape(self.shape)
+
+    def freeze(self) -> None:
+        """Fix this latent at its current value: no gradient, no update, its payloads encoded once (bm-905)."""
+        self.frozen = True
+
+    def offload(self) -> None:
+        """A frozen ternary latent serves from its cached payloads (2.1 bpw): keep its fp16/fp32 storage on the CPU.
+
+        A later write (checkpoint load) drops the cache; the next serve re-encodes from the CPU copy, chunk by chunk.
+        """
+        if self.frozen and self.basis is not None and not self.offloaded and self.param.device.type != "cpu":
+            self.param.data = self.param.data.cpu()
+            self.offloaded = True
 
     def payloads(self) -> dict[str, list]:
         """Current encoded payload chunks per GGUF tensor (re-encoded if stale); for tests/inspection."""
@@ -750,6 +770,8 @@ class _Served(torch.autograd.Function):
 
 def served_tensor(lat: Latent) -> torch.Tensor:
     """Served weight inside the autograd graph; counts a pending gradient when called in a forward pass."""
+    if lat.frozen:  # fixed at its seed: no gradient for it, the input gradient still flows through the module
+        return lat.served()
     if torch.is_grad_enabled() and torch._C._current_graph_task_id() == -1:
         lat.add_use()  # recompute during backward (checkpointing) is not a new use
     return _Served.apply(lat.ctl.dummy, lat)

@@ -1847,6 +1847,61 @@ def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> 
     return what
 
 
+def is_norm_param(name: str) -> bool:
+    """An RMSNorm weight (input / post-attention / q / k / linear-attention / final norm)."""
+    return name.endswith("norm.weight")
+
+
+def freeze_plan(layout: dict, params: dict, train_classes, train_norms: bool, mtp_train: bool) -> tuple[dict, dict]:
+    """Which parameters train under ``--train-classes`` (bm-905): ``params`` = {name: (numel, "latent"|"fp")}.
+
+    A parameter trains iff its layout class is listed, or it is an RMSNorm weight and ``train_norms``, or its class
+    is ``mtp`` and the MTP head trains (``--mtp train``). Unknown class names and parameters without a class refuse.
+    Returns ({name: trainable}, census {class: {"train": [n, numel], "frozen": [n, numel]}}).
+    """
+    classes = layout["classes"]
+    want = {c for c in train_classes if c}
+    unknown = sorted(want - set(classes.values()))
+    if unknown:
+        raise SystemExit(f"--train-classes: unknown class {unknown} (this layout has {sorted(set(classes.values()))})")
+    missing = sorted(n for n in params if n not in classes)
+    if missing:
+        raise SystemExit(f"FREEZE_FAIL {len(missing)} student parameters have no layout class, e.g. {missing[:4]}")
+    trainable, census = {}, {}
+    for n, (numel, _) in sorted(params.items()):
+        c = classes[n]
+        t = c in want or (train_norms and is_norm_param(n)) or (mtp_train and c == "mtp")
+        trainable[n] = t
+        row = census.setdefault(c, {"train": [0, 0], "frozen": [0, 0]})
+        row["train" if t else "frozen"][0] += 1
+        row["train" if t else "frozen"][1] += numel
+    return trainable, census
+
+
+def apply_freeze(a, layout: dict, student, latents: dict, fp_params: list, say) -> dict:
+    """--train-classes: freeze every latent / fp parameter outside the trained classes (in place; fp_params filtered).
+
+    Frozen latents serve without autograd and never update (their payloads are encoded once, the ternary storage is
+    then kept on the CPU); frozen fp params get requires_grad False and no optimizer / clip-norm share.
+    """
+    named = dict(student.named_parameters())
+    params = {n: (p.numel(), "latent" if n in latents else "fp") for n, p in named.items()}
+    train_norms = getattr(a, "train_norms", "no") == "yes"
+    trainable, census = freeze_plan(layout, params, a.train_classes.split(","), train_norms, a.mtp == "train")
+    for n, p in named.items():
+        if n in latents:
+            if not trainable[n]:
+                latents[n].freeze()
+        else:
+            p.requires_grad_(trainable[n])
+    fp_params[:] = [p for p in fp_params if p.requires_grad]
+    tot = [sum(v["train"][1] for v in census.values()), sum(v["frozen"][1] for v in census.values())]
+    say("TRAINABLE " + json.dumps({"train_classes": a.train_classes, "train_norms": train_norms,
+                                   "mtp": a.mtp, "trainable_params": tot[0], "frozen_params": tot[1],
+                                   "by_class": census}))
+    return trainable
+
+
 def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False) -> dict:
     """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -2451,6 +2506,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         install_layout_signs(layout, say)  # before build_student: the folded latents take the basis at construction
         student, latents, fp_params, ctl, head_name = build_student(a, layout)
         head = latents[head_name]
+        if getattr(a, "train_classes", ""):  # before the optimizer: frozen fp params get no state (bm-905)
+            apply_freeze(a, layout, student, latents, fp_params, say)
     ctl.accum, ctl.beta1, ctl.state_dtype = a.accum, a.beta1, STATE_DTYPES[a.state_dtype]
     if a.accum > 1 or a.beta1:
         say(f"OPTIM accum {a.accum} x bs {a.bs} = {a.accum * a.bs} rows/update, beta1 {a.beta1}, "
@@ -3028,6 +3085,11 @@ def main(argv=None) -> None:
     ap.add_argument("--init-fp-from-gguf", action="store_true", help="with --init-from-gguf: every non-ternary tensor "
                     "the file has (norms, ssm_a/dt/conv1d/norm, small_proj) seeds the student too (embedding + MTP "
                     "stay the model's; bm-905)")
+    ap.add_argument("--train-classes", default="", help="train only these layout classes (comma list, e.g. "
+                    "attention,linear_attn); every other latent / fp param stays at its seed: no gradient, no "
+                    "optimizer state, payloads encoded once (bm-905)")
+    ap.add_argument("--train-norms", choices=["yes", "no"], default="no", help="with --train-classes: RMSNorm weights "
+                    "train too (default no)")
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--sft-epochs", type=int, default=1,
                     help="--loss ce: passes over --sft-data in ONE run, one after the other, each its own seeded "
