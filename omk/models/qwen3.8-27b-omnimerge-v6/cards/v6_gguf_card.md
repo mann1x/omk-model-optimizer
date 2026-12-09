@@ -60,12 +60,12 @@ GGUF quantizations of [`ManniX-ITA/Qwen3.8-27B-Omnimerge-v6`](https://huggingfac
 
 ## Available Quantizations
 
-### Re-done on v6's own traffic (2026-12, tier by tier)
+### Re-done on v6's own traffic (complete, 2026-12-07)
 
-Every tier is being re-rounded with the **on-policy recipe**: K-FAC factors and imatrix collected on v6's **own**
+Every tier was re-rounded with the **on-policy recipe**: K-FAC factors and imatrix collected on v6's **own**
 generations instead of Gemma traces, MLP **and** attention K-FAC rounded (same file sizes and tensor types as before).
 KL here is scored on v6's own held-out traffic (211,855 positions) — a different, harder eval than the table further
-down, so **compare within a table only**. A tier moves here, and leaves the table below, when its new file replaces it.
+down, so **compare within a table only**. All 22 rounded tiers have been replaced; IQ2_XXS, a QAD student, is listed below.
 
 <!-- onpolicy-tiers:start -->
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** (MLP + attention) | ΔKL | Notes |
@@ -79,22 +79,22 @@ down, so **compare within a table only**. A tier moves here, and leaves the tabl
 | Q4_K_L | 17.95 GB | 0.00605 | **0.00409** | −32.4 % |  |
 | Q4_K_M | 17.01 GB | 0.00611 | **0.00420** | −31.3 % | ollama `:latest` — 24 GB cards |
 | Q4_K_S | 15.84 GB | 0.00705 | **0.00491** | −30.4 % |  |
-| IQ4_XS | 15.54 GB | 0.00755 | **0.00505** | −33.1 % | smallest 4-bit; attention type lift (lift, re-published 2026-11-29) |
+| IQ4_XS | 15.54 GB | 0.00755 | **0.00505** | −33.1 % | smallest 4-bit; attention type lift (lift) |
 | IQ4_NL | 16.23 GB | 0.00734 | **0.00497** | −32.3 % |  |
-| Q3_K_XL | 14.82 GB | 0.02649 | **0.01388** | −47.6 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.00714), Q3_K_M is 1.1 GB smaller at about the same KL (0.00834); attention type lift (lift, re-published 2026-11-29) |
-| Q3_K_L | 14.95 GB | 0.02393 | **0.01239** | −48.2 % | not much sense: IQ4_XS is 0.33 GB larger with 49 % less KL (0.00366); attention type lift (lift, re-published 2026-11-29) |
-| Q3_K_M | 13.71 GB | 0.02658 | **0.01397** | −47.4 % | attention type lift (lift, re-published 2026-11-29) |
-| Q3_K_S | 12.26 GB | 0.05202 | **0.02293** | −55.9 % | attention type lift (full, re-published 2026-11-29) |
-| IQ3_M | 12.97 GB | 0.02519 | **0.01700** | −32.5 % | attention type lift (lift, re-published 2026-11-29) |
-| IQ3_XS | 12.41 GB | 0.02859 | **0.02006** | −29.8 % | attention type lift (lift, re-published 2026-11-29) |
-| IQ3_XXS | 11.70 GB | 0.04096 | **0.02644** | −35.5 % | attention type lift (full, re-published 2026-11-29) |
-| Q2_K | 11.30 GB | 0.06470 | **0.04638** | −28.3 % | attention type lift (full, re-published 2026-11-29) |
-| IQ2_M | 10.61 GB | 0.07590 | **0.04791** | −36.9 % | attention type lift (full, re-published 2026-11-29) |
-| IQ2_S | 10.01 GB | 0.10578 | **0.06853** | −35.2 % | attention type lift (full, re-published 2026-11-29) |
+| Q3_K_XL | 14.82 GB | 0.02649 | **0.01388** | −47.6 % | not worth it: Q3_K_L is 0.13 GB larger and better (KL 0.01239), Q3_K_M is 1.1 GB smaller at about the same KL (0.01397); attention type lift (lift) |
+| Q3_K_L | 14.95 GB | 0.02393 | **0.01239** | −48.2 % | not much sense: IQ4_XS is 0.59 GB larger with 59 % less KL (0.00505); attention type lift (lift) |
+| Q3_K_M | 13.71 GB | 0.02658 | **0.01397** | −47.4 % | attention type lift (lift) |
+| Q3_K_S | 12.26 GB | 0.05202 | **0.02293** | −55.9 % | attention type lift (full) |
+| IQ3_M | 12.97 GB | 0.02519 | **0.01700** | −32.5 % | attention type lift (lift) |
+| IQ3_XS | 12.41 GB | 0.02859 | **0.02006** | −29.8 % | attention type lift (lift) |
+| IQ3_XXS | 11.70 GB | 0.04096 | **0.02644** | −35.5 % | attention type lift (full) |
+| Q2_K | 11.30 GB | 0.06470 | **0.04638** | −28.3 % | attention type lift (full) |
+| IQ2_M | 10.61 GB | 0.07590 | **0.04791** | −36.9 % | attention type lift (full) |
+| IQ2_S | 10.01 GB | 0.10578 | **0.06853** | −35.2 % | attention type lift (full) |
 | IQ2_XS | 9.75 GB | 0.09447 | **0.06112** | −35.3 % | **smallest recommended — 12 GB cards**; attention type lift |
 <!-- onpolicy-tiers:end -->
 
-### Previous recipe (Gemma-trace eval) — being replaced
+### IQ2_XXS: the on-policy QAD student (Gemma-trace eval)
 
 | Tier | Size | KL, plain `llama-quantize` + imatrix | KL, **K-FAC** | ΔKL | Notes |
 |---|---|---|---|---|---|
@@ -276,11 +276,11 @@ The published ladder had been calibrated on a 128-chunk in-repo corpus, and six 
 (Q6_K_L, Q6_K, Q5_K_L, Q5_K_M, Q4_K_L, Q4_K_M) carried **no imatrix at all** — an
 exclusion policy measured on a different model family that should never have applied
 here. (Q8_0 also carries none, but that is correct: it is imatrix-free by rule.)
-Every `_K`/`IQ` tier is being rebuilt on
+Every `_K`/`IQ` tier was then rebuilt on
 [AtomicChat/calib-corpora](https://huggingface.co/datasets/AtomicChat/calib-corpora)
-`builds/qwen3.8-27b` at the **full 9,703 chunks**, ~76× the previous basis. The Q6_K
-above is the recalibrated file; the remaining tiers are re-uploading and this note will
-be removed when the ladder is complete.
+`builds/qwen3.8-27b` at the **full 9,703 chunks**, ~76× the previous basis (the Q6_K
+above is that file). The current ladder goes further: every tier is K-FAC rounded and
+quantized with the combined AtomicChat + on-policy-cache imatrix (see *Available Quantizations*).
 
 Read these four deltas as a wash, not a win or a loss. The two negatives (IFEval −2.00 pp
 = 2 questions of 100; HumanEval −0.60 pp = 1 of 164) and the one positive (MultiPL-E
@@ -413,11 +413,11 @@ The published ladder had been calibrated on a 128-chunk in-repo corpus, and six 
 (Q6_K_L, Q6_K, Q5_K_L, Q5_K_M, Q4_K_L, Q4_K_M) carried **no imatrix at all** — an
 exclusion policy measured on a different model family that should never have applied
 here. (Q8_0 also carries none, but that is correct: it is imatrix-free by rule.)
-Every `_K`/`IQ` tier is being rebuilt on
+Every `_K`/`IQ` tier was then rebuilt on
 [AtomicChat/calib-corpora](https://huggingface.co/datasets/AtomicChat/calib-corpora)
-`builds/qwen3.8-27b` at the **full 9,703 chunks**, ~76× the previous basis. The Q6_K
-above is the recalibrated file; the remaining tiers are re-uploading and this note will
-be removed when the ladder is complete.
+`builds/qwen3.8-27b` at the **full 9,703 chunks**, ~76× the previous basis (the Q6_K
+above is that file). The current ladder goes further: every tier is K-FAC rounded and
+quantized with the combined AtomicChat + on-policy-cache imatrix (see *Available Quantizations*).
 
 Read these four deltas as a wash, not a win or a loss. The two negatives (IFEval −2.00 pp
 = 2 questions of 100; HumanEval −0.60 pp = 1 of 164) and the one positive (MultiPL-E

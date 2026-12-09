@@ -17,9 +17,14 @@ rounding, QAD): what it needs, what it produces, why, its limits, and what a new
 
 Used for every tier of [ManniX-ITA/gemma-4-26B-A4B-agentic-GGUF](https://huggingface.co/ManniX-ITA/gemma-4-26B-A4B-agentic-GGUF)
 and [ManniX-ITA/gemma-4-20B-v9-agentic-GGUF](https://huggingface.co/ManniX-ITA/gemma-4-20B-v9-agentic-GGUF)
-(IQ2_XXS = the seeded QAD). Model folders with every script as run:
+(IQ2_XXS = the seeded QAD), [ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF](https://huggingface.co/ManniX-ITA/Qwen3.8-27B-Omnimerge-v6-MTP-GGUF)
+(dense / hybrid, MLP + attention, on-policy recipe; IQ2_XXS = the on-policy QAD) and
+[ManniX-ITA/Cyber-Tiel-Coder-27B-A3B-GGUF](https://huggingface.co/ManniX-ITA/Cyber-Tiel-Coder-27B-A3B-GGUF)
+(hybrid MoE: routed + shared expert + attention). Model folders with every script as run:
 [`models/gemma-4-26b-a4b`](../models/gemma-4-26b-a4b/README.md) (`kfac/`),
-[`models/gemma-4-20b-v9-agentic`](../models/gemma-4-20b-v9-agentic/README.md) (`quant/`).
+[`models/gemma-4-20b-v9-agentic`](../models/gemma-4-20b-v9-agentic/README.md) (`quant/`),
+[`models/qwen3.8-27b-omnimerge-v6`](../models/qwen3.8-27b-omnimerge-v6/README.md) (`quant/`, `onpolicy/`),
+[`models/cyber-tiel-coder-27b-a3b`](../models/cyber-tiel-coder-27b-a3b/README.md) (`corpus/`, `kfac/`, `publish/`).
 
 Contents: [1. What K-FAC is](#1-what-k-fac-is) · [2. Where it comes from: OBS, OBQ, GPTQ](#2-where-it-comes-from-obs-obq-gptq-and-what-this-adds) ·
 [3. How the pieces fit](#3-how-the-pieces-fit) · [4. How to build a K-FAC ladder](#4-how-to-build-a-k-fac-ladder-step-by-step) ·
@@ -156,6 +161,8 @@ rounding the factors produced.
 | [`quant/kfac_ladder_archive.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_ladder_archive.sh), [`kfac_publish_bs2.py`](../models/gemma-4-20b-v9-agentic/quant/kfac_publish_bs2.py), [`kfac_ollama_bs2.sh`](../models/gemma-4-20b-v9-agentic/quant/kfac_ollama_bs2.sh) | sha-verified archive to the backup host, HF upload with card rendering, ollama tags |
 | [`kfac/qad_seeded_E_chain.sh`](../models/gemma-4-26b-a4b/kfac/qad_seeded_E_chain.sh), [`qad/qad20_seeded_E_chain.sh`](../models/gemma-4-20b-v9-agentic/qad/qad20_seeded_E_chain.sh) | the IQ2_XXS chain: layout → PTQ reference → K-FAC seed → seed gate → QAD → export |
 | v6 [`quant/v6_attn_kfac.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_attn_kfac.sh), [`v6_qad_seed.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_qad_seed.sh), [`v6_qad_iq2xxs.sh`](../models/qwen3.8-27b-omnimerge-v6/quant/v6_qad_iq2xxs.sh) | v6: attention factors + attention rounding per tier; the attention + MLP seed of the IQ2_XXS QAD; the QAD driver (split layout, seeded, every tensor trained) |
+| v6 on-policy [`onpolicy/ladder/v6l_tier.sh`](../models/qwen3.8-27b-omnimerge-v6/onpolicy/ladder/v6l_tier.sh), [`v6l_lane.sh`](../models/qwen3.8-27b-omnimerge-v6/onpolicy/ladder/v6l_lane.sh), [`v6l_publish_tier.sh`](../models/qwen3.8-27b-omnimerge-v6/onpolicy/ladder/v6l_publish_tier.sh) | the §6.4 ladder: one tier = twin → MLP rounding → attention rounding on top → both scored; lanes across two GPUs; per-tier publish |
+| Cyber-Tiel [`kfac/ct_tier.sh`](../models/cyber-tiel-coder-27b-a3b/kfac/ct_tier.sh), [`ct_ladder.sh`](../models/cyber-tiel-coder-27b-a3b/kfac/ct_ladder.sh), [`ct_lift_flags.py`](../models/cyber-tiel-coder-27b-a3b/kfac/ct_lift_flags.py), [`publish/ct_publish.sh`](../models/cyber-tiel-coder-27b-a3b/publish/ct_publish.sh) | the §6.5 hybrid-MoE ladder: `--stems qwen_moe_attn` (routed + shared expert + attention in one pass), MTP-head floor, `full`/`lift` attention template from a `--dry-run`, per-tier HF + ollama publish |
 
 ## 4. How to build a K-FAC ladder, step by step
 
@@ -876,6 +883,50 @@ on the on-policy eval and is **not comparable with §6.3** (same file, different
 | IQ2_XS | 9.75 | 0.09447 / 0.8933 | **0.06112 / 0.9183** | −35.3 % | 0.624x | 0.489x | 62 min (11 / 38 / 6 / 4 min) |
 <!-- onpolicy-tiers:end -->
 
+### 6.5 A hybrid MoE: Cyber-Tiel-Coder-27B-A3B (Qwen3.6-A3B)
+
+The first MoE with a hybrid attention stack: `qwen35moe`, 40 layers (30 GatedDeltaNet + 10 full attention), 184 routed
+experts top-8 plus a shared expert, ~3B active. One pass rounds everything with factors: `kfac_round --stems
+qwen_moe_attn` = per-expert gate/up/down (as on the Gemma MoEs), the shared expert as a dense MLP, and every attention
+projection (as on v6). Assets are on-policy from the start (the §5.2 recipe): corpus of the model's own generations
+(6,446 × 16k windows, 17.0 M scored positions), BF16 top-64 cache, combined AtomicChat `ornith-1.5-moe` + cache imatrix,
+factors 512 × 2048 (88 GB, 5.6 h), grow cut 1.103. The MTP head gets a floor (Q4_K on the 3-bit tiers and IQ4_XS, the
+tier's own type from Q4_K_M up) and the low tiers the v6 attention template (`full`, or `lift` = only where it adds
+bits). Scored on 147,831 held-out positions; the BF16 GGUF itself scores **0.00742 / 0.9785** (route flips on backend
+rounding), the floor every tier sits on. Recipe and scripts:
+[`models/cyber-tiel-coder-27b-a3b`](../models/cyber-tiel-coder-27b-a3b/README.md).
+
+| tier | size (GB) | llama-quantize + imatrix | **K-FAC** (MLP + attention) | ΔKL | status |
+|---|---:|---|---|---:|---|
+| Q8_0 | 27.91 | 0.00900 / 0.9764 | **0.00859 / 0.9762** | −4.6 % | published |
+| Q6_K | 21.57 | 0.01195 / 0.9717 | **0.01051 / 0.9738** | −12.1 % | published |
+| Q5_K_M | 18.73 | 0.01690 / 0.9660 | **0.01429 / 0.9692** | −15.4 % | published |
+| Q4_K_M | 16.06 | 0.03453 / 0.9512 | **0.02658 / 0.9573** | −23.0 % | published |
+| IQ4_XS (lift) | 14.26 | 0.03696 / 0.9481 | **0.02755 / 0.9565** | −25.5 % | published |
+| Q3_K_M (lift) | 12.84 | 0.06034 / 0.9351 | **0.04465 / 0.9443** | −26.0 % | published |
+| IQ3_XXS (full) | 10.48 | 0.10552 / 0.9114 | **0.07756 / 0.9253** | −26.5 % | published, lowest tier |
+| IQ2_M (full) | 9.01 | 0.14252 / 0.8962 | 0.10684 / 0.9128 | −25.0 % | withdrawn |
+| IQ2_XS (full) | 8.18 | 0.21351 / 0.8714 | 0.14426 / 0.8955 | −32.4 % | withdrawn |
+
+The gain is smallest at the top (−4.6 % at Q8_0, where the 0.00742 BF16 floor is most of the number) and about a quarter
+from Q4_K_M down. **The two 2-bit tiers were
+built, scored and published, then withdrawn after use (2026-12-09)**: K-FAC took a quarter to a third off their KL, but
+they were not usable — this model does not hold up below 3 bits without a full QAD. The KL did not show that cliff
+(IQ2_M is 1.4× IQ3_XXS); on an A3B MoE treat a tier above ~0.1 on this basis as a QAD candidate, not a release.
+
+### 6.6 In progress: ternary (Bonsai 2 PTQ1_0) attention — the scale refit (bm-917)
+
+The v6 ternary student (Bonsai 2 MLP frozen, attention trained by QAD) stores each 128-weight group as trits × one fp16
+scale. The trainer and exporter pick that scale with a diagonal importance rule (`ternarize`). The PTQ proxy
+([`omk_qad/ptq_proxy.py`](../../omk_qad/ptq_proxy.py), relative K-FAC error `tr(ΔAΔᵀG)/tr(WAWᵀG)` on v6 layers) shows that
+in the Hadamard basis this rule is far off: on layer 31 `q_proj` the top-86 scale gives 0.088, a joint per-row scale
+refit under the full input factor `A` 0.020, GPTQ 0.011 (IQ2_XXS 0.013 plain, 0.0067 with K-FAC GPTQ). The refit
+changes no trit and no byte layout — only the scale field — so it needs no runtime change.
+[`omk_qad/tern_refit.py`](../../omk_qad/tern_refit.py) applies it to an exported PTQ1_0 GGUF (factor rotated into the
+latent basis: `fold_colperm` + the layout's Hadamard signs), toward either the trained latents or the BF16 weights; the
+end-to-end KL of both is being scored. [`omk_qad/layer_dp.py`](../../omk_qad/layer_dp.py) is the exact budgeted per-layer
+choice (adjacent-pair costs) for a mixed-precision plan from per-layer costs. Not published; results go here when scored.
+
 ## 7. Limits and what the probes taught
 
 - **A quadratic in Δ holds while Δ is small.** It is excellent at 4–8 bits, good at 3, and at 2 bits the rounding
@@ -900,7 +951,9 @@ on the on-policy eval and is **not comparable with §6.3** (same file, different
   and keep the stock rounding.
 - **What is not yet done**: `--ste` refinement on `G Δ A` is implemented but unused on the published ladders; a
   cross-layer bit budget from the per-layer quadratics needs the per-layer calibration scalar the early layers lack;
-  attention and embeddings are not re-rounded.
+  embeddings, the output head and the MTP head are not re-rounded (no factors).
+- **KL does not show a usability cliff.** The Cyber-Tiel 2-bit tiers (§6.5) scored 0.107 / 0.144 — 1.4–1.9× the IQ3_XXS
+  that works — and were unusable in practice. Low tiers of a small-active MoE need a use test (or a QAD) before release.
 
 ## 8. References
 
