@@ -35,8 +35,14 @@ __global__ void q8_0_encode(const float *__restrict__ x, int64_t nblocks, uint8_
   uint8_t *p = out + b * kBytes;
   *reinterpret_cast<uint16_t *>(p) = __half_as_ushort(__float2half_rn(d));  // GGML_FP32_TO_FP16, one u16 store
   for (int j = 0; j < kBlock; ++j) {
-    const float x0 = __fmul_rn(xb[j], id);
-    p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(roundf(x0)));
+    const float r = roundf(__fmul_rn(xb[j], id));
+    // libggml's `(int8_t)roundf(x0)` is a float -> int conversion; on x86 (cvttss2si, what llama-quantize runs) a
+    // value that is not finite or out of int32 range becomes INT32_MIN, whose low byte is 0. It happens when d is a
+    // float32 SUBNORMAL (amax < ~1.5e-36, e.g. the 7.8e-38 dead rows of merged experts): 1/d overflows to inf, x * inf
+    // = inf. CUDA's cvt saturates instead (inf -> 0xFF here), so emulate x86 explicitly (bm-910 Q8_0 mismatch,
+    // 2026-12-09). The fp16 scale of such a block is 0, so both payloads DECODE to 0 -- only the bytes differed.
+    const int32_t v = (r >= -2147483648.f && r < 2147483648.f) ? static_cast<int32_t>(r) : INT32_MIN;
+    p[2 + j] = static_cast<uint8_t>(v);
   }
 }
 

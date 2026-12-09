@@ -30,6 +30,13 @@ def _cases():
     x[0, :32] = 0.0  # a zero block: d = 0, id = 0, codes 0
     x[1, 32:64] = 1e-30  # sub-eps block: d is a float32 denormal, fp16 d = 0, codes = roundf(x / d) nonzero
     x[2] = x[2].abs()  # one-signed block
+    # float32-SUBNORMAL d (amax / 127 < 1.18e-38): 1 / d overflows to inf, x * inf = inf, and the int8 cast of inf is
+    # where x86 libggml (cvttss2si -> INT32_MIN -> byte 0) and CUDA (saturating cvt -> 0xFF) differed: the 7.8e-38 dead
+    # rows of the Cyber-Tiel Coder's merged experts (bm-910 Q8_0, 2026-12-09)
+    x[3, :32] = 7.78765e-38
+    x[3, 32:64] = -7.78765e-38
+    x[3, 64:96] = torch.where(torch.arange(32) % 2 == 0, 7.78765e-38, -7.78765e-38)
+    x[4, :32] = 1e-37
     yield "degenerate", x
     # exact halves: amax = 127 so d = 1 and id = 1; roundf(0.5) = 1, roundf(-0.5) = -1, roundf(2.5) = 3 (torch.round
     # would give 0, 0, 2)
