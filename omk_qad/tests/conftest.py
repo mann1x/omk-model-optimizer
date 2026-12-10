@@ -67,6 +67,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_losses.py": ("losses",),
     "test_qad_cpu.py": ("qad",),
     "test_freeze_cpu.py": ("qad",),  # bm-905 --train-classes: frozen latents/fp params, export identity
+    "test_loop_cpu.py": ("loop",),  # bm-918 loop adapter port (upstream names, identity, ckpt)
     "test_run_safety_cpu.py": ("qad", "runctl"),
     "test_telemetry.py": ("qad",),
     "test_import_pinning_cpu.py": ("qad",),  # lazy ModelOpt import must not pin train_step frames (bm-903)
@@ -81,6 +82,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_runctl_cpu.py": ("runctl",),
 }
 SUITE_DOC = {
+    "loop": "loop adapter (recurrent depth) port of upstream MLX LoopedQwen38",
     "kernels": "native encoders vs libggml (IQ2/IQ3/IQ4/Q8_0; CUDA tests skip without a GPU)",
     "iq2": "IQ2_XXS/XS/S", "iq3": "IQ3_XXS/S", "iq4": "IQ4_XS/NL", "q8": "Q8_0",
     "kfac": "K-FAC factors, rounder, seeded latents", "ternary": "T1 ternary codec + ternarizers",
