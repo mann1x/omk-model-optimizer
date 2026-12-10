@@ -327,7 +327,7 @@ def main(argv=None) -> None:
                 (loss / max(1, a.grad_accum)).backward()
                 rec["Ts"].append(n_pass)
                 rec["loss"] += loss.item() / max(1, a.grad_accum)
-                rec["kl"] += float(aux["kl"]) / max(1, a.grad_accum)
+                rec["kl"] += float(torch.as_tensor(aux["kl"]).detach()) / max(1, a.grad_accum)
                 rec["ce"] += (aux["ce_terms"][-1].item() if aux["ce_terms"] else 0.0) / max(1, a.grad_accum)
                 rec["tokens"] += int(ids.shape[1])
                 rec["ret"] += int(is_ret)
