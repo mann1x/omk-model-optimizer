@@ -54,23 +54,34 @@ def run_mlx(a) -> None:
     for r, ids_l in enumerate(_rows(a.data, a.rows, a.len)):
         ids = mx.array([ids_l], dtype=mx.int32)
         anchor, s0, _ = model.compute_stem(ids)
+        nxt_ids = [*ids_l[1:], 0]  # last position has no next token: dropped below
         for t in passes:
             if t == 1:
                 model._set_coda_lora_active(False)
-                logits, _ = model._head(s0, coda_caches=None, ckpt=False)
+                h, _ = model._head(s0, coda_caches=None, ckpt=False, skip_lm_head=True)
             else:
-                logits = model.forward_from_stem(anchor, s0, num_passes=t, deep_supervision=False)
-            lp = logits[0].astype(mx.float32)
-            lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
-            idx = mx.argpartition(-lp, kth=a.k - 1, axis=-1)[:, : a.k]
-            top = mx.take_along_axis(lp, idx, axis=-1)
-            nxt = mx.take_along_axis(lp[:-1], mx.array(ids_l[1:], dtype=mx.int32)[:, None], axis=-1)[:, 0]
-            mx.eval(idx, top, nxt)
-            res[f"r{r}_t{t}_idx"] = np.array(idx, dtype=np.int32)
-            res[f"r{r}_t{t}_lp"] = np.array(top, dtype=np.float32)
-            res[f"r{r}_t{t}_nxt"] = np.array(nxt, dtype=np.float32)
+                h = model.forward_from_stem(anchor, s0, num_passes=t, deep_supervision=False, skip_lm_head=True)
+            mx.eval(h)
+            idx_p, top_p, nxt_p = [], [], []
+            for s in range(0, len(ids_l), a.chunk):  # project the 248k-vocab head per chunk (bug-1089: full = OOM)
+                e = min(s + a.chunk, len(ids_l))
+                lp = model._project_logits(h[:, s:e])[0].astype(mx.float32)
+                lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
+                idx = mx.argpartition(-lp, kth=a.k - 1, axis=-1)[:, : a.k]
+                top = mx.take_along_axis(lp, idx, axis=-1)
+                nxt = mx.take_along_axis(lp, mx.array(nxt_ids[s:e], dtype=mx.int32)[:, None], axis=-1)[:, 0]
+                mx.eval(idx, top, nxt)
+                idx_p.append(np.array(idx, dtype=np.int32))
+                top_p.append(np.array(top, dtype=np.float32))
+                nxt_p.append(np.array(nxt, dtype=np.float32))
+                del lp, idx, top, nxt
+            res[f"r{r}_t{t}_idx"] = np.concatenate(idx_p)
+            res[f"r{r}_t{t}_lp"] = np.concatenate(top_p)
+            res[f"r{r}_t{t}_nxt"] = np.concatenate(nxt_p)[:-1]
             print(f"PAR_MLX row {r} T={t} nll {-float(np.mean(res[f'r{r}_t{t}_nxt'])):.5f}", flush=True)
-            del logits, lp
+            del h
+            mx.clear_cache()
+        del anchor, s0
         mx.clear_cache()
     np.savez(a.out, **res)
     print(f"PAR_MLX_DONE {a.out}", flush=True)
@@ -137,6 +148,7 @@ def main() -> None:
     ap.add_argument("--len", type=int, default=4096)
     ap.add_argument("--passes", default="1,2,3")
     ap.add_argument("--k", type=int, default=64)
+    ap.add_argument("--chunk", type=int, default=256, help="positions per head projection")
     ap.add_argument("--ref", help="MLX dump (torch side)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--max-kl", type=float, default=1e-3)
