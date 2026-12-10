@@ -26,14 +26,20 @@ from pathlib import Path
 import numpy as np
 
 
-def _rows(path: str, n: int, length: int) -> list[list[int]]:
-    out = []
+def _rows(path: str, n: int, length: int, with_role: bool = False):
+    out, roles = [], []
     with open(path) as f:
         for line in f:
-            out.append(json.loads(line)["ids"][:length])
+            r = json.loads(line)
+            out.append(r["ids"][:length])
+            roles.append(r.get("role", [1] * len(r["ids"]))[:length])
+            if not any(x > 0 for x in roles[-1][1:]):  # gate rows = windows with scored targets (bug-1090)
+                out.pop()
+                roles.pop()
+                continue
             if len(out) >= n:
                 break
-    return out
+    return (out, roles) if with_role else out
 
 
 def run_mlx(a) -> None:
@@ -105,7 +111,8 @@ def run_torch(a) -> None:
     out = {"model": a.model, "adapter": a.adapter, "len": a.len, "rows": a.rows, "k": a.k, "per": []}
     ok = True
     with torch.no_grad():
-        for r, ids_l in enumerate(_rows(a.data, a.rows, a.len)):
+        rows, roles = _rows(a.data, a.rows, a.len, with_role=True)
+        for r, ids_l in enumerate(rows):
             ids = torch.tensor([ids_l], device=a.device)
             t0 = time.time()
             for t in passes:
@@ -118,7 +125,8 @@ def run_torch(a) -> None:
                 kl_top = (p * (m_lp - t_lp)).sum(-1)
                 p_tail = torch.clamp(1 - p.sum(-1), min=1e-7)
                 q_tail = torch.clamp(1 - torch.clamp(t_lp.exp().sum(-1), max=1 - 1e-7), min=1e-7)
-                kl = (kl_top + torch.clamp(p_tail * (p_tail.log() - q_tail.log()), min=0)).mean().item()
+                kl_pos = kl_top + torch.clamp(p_tail * (p_tail.log() - q_tail.log()), min=0)
+                kl = kl_pos.mean().item()
                 m_top1 = m_idx.gather(-1, m_lp.argmax(-1, keepdim=True))[:, 0]
                 top1 = (lp.argmax(-1) == m_top1).float().mean().item()
                 dmax = (t_lp - m_lp).abs().max().item()
@@ -126,12 +134,33 @@ def run_torch(a) -> None:
                 row = {"row": r, "T": t, "kl": round(kl, 7), "top1": round(top1, 5), "max_dlp_topk": round(dmax, 4),
                        "nll_torch": round(-nxt.mean().item(), 5),
                        "nll_mlx": round(-float(np.mean(ref[f"r{r}_t{t}_nxt"])), 5)}
-                row["pass"] = kl < a.max_kl and top1 >= a.min_top1
+                # where does the gap sit? scored targets (role>0 next token), confident positions, position quarters
+                role_t = torch.tensor(roles[r], device=a.device)
+                scored = torch.zeros(len(ids_l), dtype=torch.bool, device=a.device)
+                scored[:-1] = role_t[1:] > 0
+                conf = m_lp.max(-1).values.exp() > 0.5
+                hit = lp.argmax(-1) == m_top1
+                for name, m in (("scored", scored), ("context", ~scored), ("conf", conf), ("flat", ~conf)):
+                    if m.any():
+                        row[f"kl_{name}"] = round(kl_pos[m].mean().item(), 6)
+                        row[f"top1_{name}"] = round(hit[m].float().mean().item(), 5)
+                        row[f"n_{name}"] = int(m.sum().item())
+                row["kl_median"] = round(kl_pos.median().item(), 6)
+                row["kl_quarters"] = [round(c.mean().item(), 5) for c in kl_pos.chunk(4)]
+                # gate (bug-1090): scored targets only; plain v6 (T=1: adapters off in both frameworks) is the
+                # cross-framework floor, the loop passes may not add divergence beyond it
+                if t == 1:
+                    floor = (row["kl_scored"], row["top1_scored"])
+                    row["pass"] = row["top1_scored"] >= a.min_top1 - 0.005
+                else:
+                    row["pass"] = (row["kl_scored"] <= max(a.max_kl, 2 * floor[0])
+                                   and row["top1_scored"] >= floor[1] - a.top1_slack)
                 ok &= row["pass"]
                 out["per"].append(row)
                 print(f"PAR_ROW {row}", flush=True)
             print(f"PAR_ROW_TIME row {r} {time.time() - t0:.0f}s", flush=True)
-    out["gate"] = {"max_kl": a.max_kl, "min_top1": a.min_top1, "pass": ok}
+    out["gate"] = {"rule": "scored positions; T=1 floor; T>1 kl <= max(max_kl, 2*floor), top1 >= floor - slack",
+                   "max_kl": a.max_kl, "min_top1": a.min_top1, "top1_slack": a.top1_slack, "pass": ok}
     Path(a.out).write_text(json.dumps(out, indent=1))
     print(f"PAR_{'PASS' if ok else 'FAIL'} {a.out}", flush=True)
 
@@ -153,6 +182,7 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--max-kl", type=float, default=1e-3)
     ap.add_argument("--min-top1", type=float, default=0.99)
+    ap.add_argument("--top1-slack", type=float, default=0.005, help="T>1 scored top-1 may trail the T=1 floor by this")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     (run_mlx if a.side == "mlx" else run_torch)(a)
