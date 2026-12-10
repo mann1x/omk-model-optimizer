@@ -129,8 +129,11 @@ def g_dropnpy(r: Repo, prefix: str) -> None:
         r.delete(fs, f"K-FAC rounding-cache payloads under {prefix}: byte-identical to the published GGUF tensors")
 
 
-def g_kfpack(r: Repo, prefix: str, level: int) -> None:
-    """Replace PREFIX/layer_*.pt by lossless .kfpack.zst files."""
+def g_kfpack(r: Repo, prefix: str, level: int, batch: int = 8) -> None:
+    """Replace PREFIX/layer_*.pt by lossless .kfpack.zst files, in batches (upload + verify + delete every BATCH files).
+
+    Staging stays bounded (~BATCH packed files); the manifest accumulates and is re-uploaded with every batch.
+    """
     pre = prefix.rstrip("/") + "/"
     remote = r.files()
     todo = sorted(p for p in remote if p.startswith(pre) and Path(p).name.startswith("layer_") and p.endswith(".pt"))
@@ -139,24 +142,42 @@ def g_kfpack(r: Repo, prefix: str, level: int) -> None:
     out.mkdir(parents=True, exist_ok=True)
     mp = out / asset_pack.MANIFEST
     man = json.loads(mp.read_text()) if mp.exists() else {"version": 1, "files": {}}
-    say(f"RA_KFPACK {len(todo)} factor files under {prefix} ({sum(remote[p][0] for p in todo) / 1e9:.1f} GB)")
+    if not man["files"] and pre + asset_pack.MANIFEST in remote:  # resume after staged files were cleared
+        man = json.loads(Path(r.download(pre + asset_pack.MANIFEST)).read_text())
+    gb = sum(remote[p][0] for p in todo) / 1e9
+    say(f"RA_KFPACK {len(todo)} factor files under {prefix} ({gb:.1f} GB), batch {batch}")
+    pending: list[str] = []
+
+    def flush() -> None:
+        if not pending:
+            return
+        tmp = mp.with_name(mp.name + ".partial")
+        tmp.write_text(json.dumps(man, indent=1))
+        os.replace(tmp, mp)
+        r.upload(up)
+        r.verify(up)
+        r.delete(list(pending), f"{len(pending)} K-FAC factor files under {prefix} replaced by lossless .kfpack.zst")
+        for p in pending:
+            (out / man["files"][Path(p).name]["packed"]).unlink(missing_ok=True)
+        shutil.rmtree(up / ".cache", ignore_errors=True)
+        pending.clear()
+
     for p in todo:
         name = Path(p).name
-        if name in man["files"] and (out / man["files"][name]["packed"]).exists():
+        if name in man["files"] and (pre + man["files"][name]["packed"]) in remote:
+            pending.append(p)  # packed copy already on the Hub, original not yet deleted
             continue
         src = r.download(p)
         ent = asset_pack.pack_file(src, out, level, 8)
         if ent["orig_sha256"] != remote[p][1]:
             raise SystemExit(f"RA_FAIL {p}: downloaded sha {ent['orig_sha256']} != Hub LFS sha {remote[p][1]}")
         man["files"][name] = ent
-        tmp = mp.with_name(mp.name + ".partial")
-        tmp.write_text(json.dumps(man, indent=1))
-        os.replace(tmp, mp)
         src.unlink()
         say(f"RA_PACKED {p} {ent['orig_size'] / 1e9:.2f} -> {ent['packed_size'] / 1e9:.2f} GB ({ent['sec']}s)")
-    r.upload(up)
-    r.verify(up)
-    r.delete(todo, f"K-FAC factors under {prefix} replaced by lossless .kfpack.zst (omk_qad.asset_pack)")
+        pending.append(p)
+        if len(pending) >= batch:
+            flush()
+    flush()
     o, k = sum(e["orig_size"] for e in man["files"].values()), sum(e["packed_size"] for e in man["files"].values())
     say(f"RA_KFPACK_DONE {prefix} {o / 1e9:.1f} -> {k / 1e9:.1f} GB")
     shutil.rmtree(up)
@@ -166,7 +187,7 @@ def g_zst(r: Repo, prefix: str, level: int, min_mb: float) -> None:
     """Replace files >= min_mb under PREFIX by .zst files."""
     pre = prefix.rstrip("/") + "/" if prefix else ""
     remote = r.files()
-    todo = sorted(p for p, (sz, _) in remote.items() if p.startswith(pre) and not p.endswith(".zst")
+    todo = sorted(p for p, (sz, *_) in remote.items() if p.startswith(pre) and not p.endswith(".zst")
                   and sz >= min_mb * 1e6 and not p.endswith((".md", ".gitattributes")))
     up = r.stage / "up" / f"zst.{prefix.replace('/', '__') or 'root'}"
     up.mkdir(parents=True, exist_ok=True)
@@ -212,9 +233,9 @@ def g_tar(r: Repo, prefix: str, level: int, local_src: str | None = None) -> Non
         if src.name != base:
             raise SystemExit(f"RA_FAIL --local-src basename {src.name} != {base}")
         dl = src.parent
-        loc = sorted(base + "/" + x.relative_to(src).as_posix() for x in src.rglob("*") if x.is_file())
-        if loc != todo:
-            raise SystemExit(f"RA_FAIL local copy file list != Hub ({len(loc)} vs {len(todo)})")
+        miss = [p for p in todo if not (dl / p).is_file()]
+        if miss:
+            raise SystemExit(f"RA_FAIL {len(miss)} Hub files missing from the local copy, e.g. {miss[:3]}")
     else:
         dl = r.stage / "dl"
         snapshot_download(r.id, repo_type=r.type, local_dir=str(dl), allow_patterns=[pre + "**"], max_workers=4)
@@ -233,7 +254,11 @@ def g_tar(r: Repo, prefix: str, level: int, local_src: str | None = None) -> Non
     up.mkdir(parents=True, exist_ok=True)
     tarp = up / f"{base}.tar.zst"
     tarp.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["tar", "-h", "-C", str(dl), "-I", f"zstd -{level} -T8", "-cf", str(tarp), base], check=True)
+    lst_in = up / "tar.files"
+    lst_in.write_text("".join(p + "\n" for p in todo))  # exactly the Hub's files (a local copy may hold extras)
+    subprocess.run(["tar", "-h", "-C", str(dl), "-I", f"zstd -{level} -T8", "-cf", str(tarp),
+                    "--files-from", str(lst_in)], check=True)
+    lst_in.unlink()
     lst = subprocess.run(["tar", "-I", "zstd -d", "-tf", str(tarp)], check=True, capture_output=True, text=True).stdout
     n_in = sum(1 for x in lst.splitlines() if not x.endswith("/"))
     if n_in != len(todo):
@@ -260,6 +285,7 @@ def main(argv=None) -> None:
     ap.add_argument("--stage", required=True)
     ap.add_argument("--level", type=int, default=None)
     ap.add_argument("--min-mb", type=float, default=1.0)
+    ap.add_argument("--batch", type=int, default=8, help="kfpack: upload + verify + delete every N packed files")
     ap.add_argument("--local-src", default=None, help="tar: verified local copy of PREFIX/ (basename == PREFIX)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
@@ -272,7 +298,7 @@ def main(argv=None) -> None:
     if a.group == "dropnpy":
         g_dropnpy(r, a.prefix)
     elif a.group == "kfpack":
-        g_kfpack(r, a.prefix, a.level or 3)
+        g_kfpack(r, a.prefix, a.level or 3, a.batch)
     elif a.group == "zst":
         g_zst(r, a.prefix, a.level or 3, a.min_mb)
     elif a.group == "tar":
