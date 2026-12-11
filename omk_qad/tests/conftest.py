@@ -62,6 +62,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_bonsai_init_cpu.py": ("ternary", "qad"),  # bm-905 PrismML sign table + seeding from a ternary GGUF
     "test_layout_floors.py": ("layout",),
     "test_layout_ref.py": ("layout",),
+    "test_layer_dp.py": ("layout",),  # bm-917 budgeted per-layer type choice (dynamic programming), was unlisted
     "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type
     "test_imatrix_fused.py": ("imatrix", "qad"),
     "test_losses.py": ("losses",),
