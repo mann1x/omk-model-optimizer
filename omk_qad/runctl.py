@@ -20,6 +20,8 @@ The rules (docs: backup_models/docs/plans/plan_omk_qad_run_safety.md):
                                      One-shot REQUESTS (``REQUESTS``): ``snapshot [label]`` in the file, or SIGRTMIN
                                      (``kill -s RTMIN <pid>``) = snapshot; ``take("snapshot")`` returns the label once
                                      and resets the file to run (the run keeps going)
+  SyncedControl(control, bcast)      data parallel (omk_qad.dp): rank 0 owns the Control (file + signals) and
+                                     broadcasts every decision (``plan``, ``boundary``); the other ranks hold none
   State(path)                        ``update(status=..., **fields)`` -> atomic json with pid + time
   check_identity(path, current, allow)
                                      first run writes the manifest; later runs compare and refuse on a difference
@@ -238,6 +240,39 @@ class Control:
             while (m := self.mode()) == "pause":
                 time.sleep(poll)
             self.log(f"{now()} {self.name}: {'RESUMED' if m == 'run' else 'drain while paused'}")
+        return m
+
+
+class SyncedControl:
+    """Run control of a data-parallel run: rank 0 reads and broadcasts, every rank acts on the same decision.
+
+    Only rank 0 constructs a :class:`Control` (its ``__init__`` rewrites the control file and installs the signal
+    handlers); the others pass ``None`` and follow. ``bcast(obj)`` returns rank 0's ``obj`` on every rank. Nobody waits
+    in a gradient collective while paused: the pause loop is one broadcast per ``poll`` seconds.
+    """
+
+    def __init__(self, control: Control | None, bcast, log=print):
+        """``control``: rank 0's Control, None on the other ranks."""
+        self.control, self.bcast, self.log = control, bcast, log
+
+    def plan(self, local: dict | None) -> dict:
+        """Rank 0's step plan (``local`` on rank 0, ignored elsewhere) on every rank."""
+        return self.bcast(local if self.control is not None else None)
+
+    def boundary(self, poll: float = 2.0) -> str:
+        """:meth:`Control.boundary` for every rank: blocks while rank 0's mode is pause; returns "run" or "drain"."""
+        c = self.control
+        m = self.bcast(c.mode() if c is not None else None)
+        if m != "pause":
+            return m
+        if c is not None:
+            self.log(f"{now()} {c.name}: PAUSED (control file {c.path} -> run to resume, or SIGUSR2)")
+        while m == "pause":
+            if c is not None:
+                time.sleep(poll)
+            m = self.bcast(c.mode() if c is not None else None)
+        if c is not None:
+            self.log(f"{now()} {c.name}: {'RESUMED' if m == 'run' else 'drain while paused'}")
         return m
 
 
