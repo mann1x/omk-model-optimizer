@@ -308,3 +308,21 @@ def test_grad_reducer_orders_zero_fills_and_skips():
     for r in (r0, r1):
         assert torch.equal(r["fp"][0], torch.full((5,), 3.0)) and torch.equal(r["fp"][1], torch.full((5,), 7.0))
         assert r["fp"][2] is None and r["order_after"] == 0
+
+
+def test_fingerprint_names_do_not_depend_on_the_rank_device(monkeypatch):
+    """Fingerprint names are equal across ranks; only the values may differ.
+
+    bm-905 GPU smoke: the RNG entry was named after the device (rng:cuda:0 / rng:cuda:1), so two GPU ranks always
+    'fingerprinted other tensors' at the start-up check.
+    """
+    from types import SimpleNamespace
+
+    from omk_qad.dp import fingerprint
+
+    student = torch.nn.Linear(2, 2).requires_grad_(False)  # nothing trainable: only the RNG entry is device-specific
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda device=None: torch.zeros(16, dtype=torch.uint8))
+    ctl = SimpleNamespace(stats={})
+    n0, v0 = fingerprint({}, student, None, ctl, "cuda:0")
+    n1, v1 = fingerprint({}, student, None, ctl, "cuda:1")
+    assert n0 == n1 == ["rng:cuda"] and v0 == v1

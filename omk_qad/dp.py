@@ -240,8 +240,8 @@ def fingerprint(latents: dict, student, opt, ctl, device: str, full: bool = Fals
     if device == "cpu":  # the generator sr_cast draws from on CPU latents
         names.append("rng:cpu")
         vals.append(_hash64(torch.get_rng_state().numpy().tobytes()))
-    else:
-        names.append(f"rng:{device}")
+    else:  # rank-independent name: each rank's own device (cuda:0 / cuda:1) must hold the same generator state
+        names.append("rng:cuda")
         vals.append(_hash64(torch.cuda.get_rng_state(device).numpy().tobytes()))
     return names, vals
 
