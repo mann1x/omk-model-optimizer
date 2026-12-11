@@ -4,7 +4,10 @@ Data: an omk window corpus (``{"ids": [...], "role": [...]}`` JSONL, e.g.
 ``runs/v6_onpolicy/corpus_v1/train.roles.jsonl``), cut to ``--seq-len``. Each micro-batch samples a depth T
 (``sample_depth``), runs the frozen stem once (no grad), builds the T=1 top-k teacher on the last ``--kl-window``
 scored positions, and trains on the scored targets (role > 0); a ``--ret-frac`` share of rows is KL-only retention on
-the window tail. Optimizer = upstream's seven AdamW groups (gate / gamma / slow / decayed low-rank / LoRA), each
+the window tail. ``--teacher-cache`` (bm-920): the rows AND the KL teacher come from an omk_qad QAD cache
+(``train_NNNN.pt`` shards: ``x`` / ``role`` / top-k ``idx`` / log-prob ``val`` per position) instead of ``--data`` and
+the frozen base at T=1, so a loop on a quantized base (the v6 ternary) learns toward the cache's teacher (v6 BF16).
+Optimizer = upstream's seven AdamW groups (gate / gamma / slow / decayed low-rank / LoRA), each
 clipped to grad norm 1, warmup + cosine (``lr_at``); phase A = ``--freeze-lora-steps``, phase B = ``--anchor-dropout``
 / ``--lam-margin`` / ``--lam-prog``.
 
@@ -100,6 +103,56 @@ class Rows:
         return rid, torch.tensor([ids], device=device), torch.tensor(role, device=device)
 
 
+class CacheRows:
+    """``--teacher-cache``: the windows of an omk_qad QAD cache with their cached teacher top-k (bm-920).
+
+    Same ``rows`` / ``tensors`` contract as ``Rows`` (rows with no scored target dropped), plus ``teacher(i, pos)`` =
+    the cached ``(idx, logprob)`` at hidden positions ``pos`` (position j predicts token j + 1, as ``idx`` / ``val``
+    of the cache). Shards are memory-mapped; ``check`` refuses positions the cache did not score (a GGUF-teacher cache
+    leaves unscored positions empty: their top-k log-probs do not sum to <= 1).
+    """
+
+    def __init__(self, cache: str, seq_len: int, limit: int = 0):
+        """Index the cache's rows."""
+        self.cache, self.seq_len = Path(cache), seq_len
+        meta = json.loads((self.cache / "cache.json").read_text())
+        self.n_seq, self.shard, self.topk = int(meta["n_seq"]), int(meta["shard"]), int(meta["topk"])
+        self.open: dict[int, dict] = {}
+        self.rows = []
+        for r in range(self.n_seq):
+            sh, j = self._shard(r // self.shard), r % self.shard
+            role = sh["role"][j][:seq_len] if "role" in sh else torch.ones(sh["x"].shape[1], dtype=torch.int8)
+            if bool((role[1:] > 0).any()):
+                self.rows.append(r)
+            if limit and len(self.rows) >= limit:
+                break
+
+    def _shard(self, k: int) -> dict:
+        if k not in self.open:
+            self.open[k] = torch.load(self.cache / f"train_{k:04d}.pt", mmap=True, weights_only=True)
+        return self.open[k]
+
+    def tensors(self, i: int, device: str) -> tuple[str, torch.Tensor, torch.Tensor]:
+        """Row i as ``(id, ids [1, L], role [L])``."""
+        r = self.rows[i]
+        sh, j = self._shard(r // self.shard), r % self.shard
+        ids = sh["x"][j][: self.seq_len].long()
+        role = sh["role"][j][: self.seq_len] if "role" in sh else torch.ones(len(ids), dtype=torch.int8)
+        return f"cache{r}", ids[None].to(device), role.to(device)
+
+    def teacher(self, i: int, pos: torch.Tensor, device: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Cached teacher at hidden positions ``pos`` of row i: ``(idx long [1, P, k], logprob f32 [1, P, k])``."""
+        r = self.rows[i]
+        sh, j = self._shard(r // self.shard), r % self.shard
+        pc = pos.cpu()
+        idx, lp = sh["idx"][j][pc].long(), sh["val"][j][pc].float()
+        mass = torch.logsumexp(lp, -1)
+        if not bool(torch.isfinite(lp).all()) or float(mass.max()) > 1e-2:
+            raise SystemExit(f"LOOP_FAIL --teacher-cache row {r}: cached top-k at {int((mass > 1e-2).sum())} of "
+                             f"{len(pc)} positions is not a log-probability (unscored by the cache's teacher?)")
+        return idx[None].to(device), lp[None].to(device)
+
+
 @torch.no_grad()
 def state_gain(model: LoopedModel, rows: Rows, device: str, passes=(2, 3)) -> dict:
     """Held-out NLL on scored targets: stock T=1, 1-pass same-LoRA control, T=2.. (upstream eval_state_gain_suite).
@@ -160,7 +213,10 @@ def build_args(argv=None):
     """CLI."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--data", required=True, help="role-tagged window JSONL (train)")
+    ap.add_argument("--data", default=None, help="role-tagged window JSONL (train); or --teacher-cache")
+    ap.add_argument("--teacher-cache", default=None,
+                    help="omk_qad QAD cache dir: training rows + their cached top-k teacher (e.g. v6 BF16) replace "
+                         "--data and the T=1 self-teacher (bm-920: loop on a quantized base)")
     ap.add_argument("--eval", default=None, help="role-tagged window JSONL (held-out state-gain validation)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cuda")
@@ -210,6 +266,8 @@ def build_args(argv=None):
 def main(argv=None) -> None:
     """Train."""
     a = build_args(argv)
+    if bool(a.data) == bool(a.teacher_cache):
+        raise SystemExit("give exactly one of --data / --teacher-cache (the cache carries its own rows)")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     lock = RunLock(out / "run.lock", "omk_qad.loop.train")
@@ -241,13 +299,18 @@ def main(argv=None) -> None:
     groups = opt_groups(model, a)
     opt = torch.optim.AdamW([{k: v for k, v in g.items() if k in ("params", "lr", "weight_decay")} for g in groups],
                             betas=(0.9, 0.999), eps=1e-8)
-    train = Rows(a.data, a.seq_len, a.train_limit)
+    train = CacheRows(a.teacher_cache, a.seq_len, a.train_limit) if a.teacher_cache else Rows(a.data, a.seq_len,
+                                                                                                a.train_limit)
     val = Rows(a.eval, a.seq_len, a.val_n) if a.eval and a.val_every > 0 else None
     head = lm.get_output_embeddings()
     start, best = 0, float("inf")
     last = out / "last.pt"
     if last.exists():
         st = torch.load(last, map_location=a.device, weights_only=False)
+        for k in ("teacher_cache", "data"):
+            if (st.get("args") or {}).get(k, getattr(a, k)) != getattr(a, k):
+                raise SystemExit(f"RUN_REFUSED resume: --{k.replace('_', '-')} {getattr(a, k)} differs from the "
+                                 f"run's {st['args'][k]}")
         with torch.no_grad():
             for k, p in model.named_adapter_params():
                 p.copy_(st["adapter"][k].to(p.device))
@@ -256,7 +319,8 @@ def main(argv=None) -> None:
         start, best = int(st["step"]), float(st.get("best", best))
         say(f"LOOP_RESUME step {start}")
     say(f"LOOP_START params {model.num_trainable_parameters():,} rows {len(train.rows)} seq {a.seq_len} "
-        f"steps {a.steps} groups {[(g['name'], len(g['keys'])) for g in groups]} drm {drm}")
+        f"teacher {'cache ' + a.teacher_cache if a.teacher_cache else 'T=1 self'} steps {a.steps} "
+        f"groups {[(g['name'], len(g['keys'])) for g in groups]} drm {drm}")
     wb = None
     if a.wandb_project:
         import wandb
@@ -300,7 +364,8 @@ def main(argv=None) -> None:
                 n_pass = a.force_passes or sample_depth(rng, a.max_train_passes, a.t2_prob)
                 weights = pass_weights(n_pass, final_only=not a.multi_coda_ds)
                 is_ret = rng.random() < a.ret_frac
-                _, ids, role = train.tensors(rng.randrange(len(train.rows)), a.device)
+                ri = rng.randrange(len(train.rows))
+                _, ids, role = train.tensors(ri, a.device)
                 anchor, s0, ctx = model.compute_stem(ids)
                 pos_all = scored_positions(role)
                 ref = None
@@ -308,8 +373,11 @@ def main(argv=None) -> None:
                     n = ids.shape[1]
                     rpos = (torch.arange(max(0, n - 1 - a.kl_window), n - 1, device=a.device) if is_ret
                             else pos_all[-a.kl_window:])
-                    with torch.no_grad():
-                        idx, lp = topk_teacher(model.head_t1(s0, ctx, rpos), a.kl_topk)
+                    if a.teacher_cache:
+                        idx, lp = train.teacher(ri, rpos, a.device)
+                    else:
+                        with torch.no_grad():
+                            idx, lp = topk_teacher(model.head_t1(s0, ctx, rpos), a.kl_topk)
                     ref = (rpos, idx, lp)
                 force_carry, ce_ao, ce_prev = False, None, None
                 if not is_ret and not lora_frozen:

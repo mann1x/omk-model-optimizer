@@ -214,3 +214,105 @@ def test_trainer_end_to_end_and_resume(tmp_path):
     assert (out / "final.safetensors").exists() and json.loads((out / "state.json").read_text())["status"] == "done"
     m = _loop(delta_rms_match=True, mixer_rank=8, entry_rank=8, lora_rank=4, coda_lora_rank=4)
     assert not m.load_adapters(out / "final.safetensors")["missing"]
+
+
+def _tiny_model_dir(tmp_path: Path) -> Path:
+    import shutil
+
+    from huggingface_hub import hf_hub_download
+
+    from omk_qad.tiny import REFERENCE, TOKENIZER_FILES
+
+    model_dir = tmp_path / "tiny"
+    _tiny_lm().save_pretrained(model_dir)
+    for fname in TOKENIZER_FILES:
+        shutil.copy(hf_hub_download(REFERENCE["dense"], fname), model_dir / fname)
+    return model_dir
+
+
+def _teacher_cache(path: Path, n: int, length: int, k: int, seed: int, teacher=None, empty_unscored=False) -> None:
+    """An omk_qad QAD cache (cache.json + one train_0000.pt shard): x / role / top-k idx / log-prob val.
+
+    ``teacher`` = a causal LM whose log-softmax gives the cached top-k (default: a random distribution per position).
+    ``empty_unscored`` mimics a GGUF-teacher cache, which leaves unscored positions zero.
+    """
+    path.mkdir(parents=True)
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(0, 512, (n, length), generator=g)
+    role = torch.zeros(n, length, dtype=torch.int8)
+    role[:, length // 3:] = 1
+    if teacher is not None:
+        with torch.no_grad():
+            lp_full = torch.log_softmax(teacher(x).logits[:, :-1].float(), -1)
+    else:
+        lp_full = torch.log_softmax(torch.randn(n, length - 1, 512, generator=g) * 3.0, -1)
+    val, idx = torch.topk(lp_full, k, dim=-1)
+    if empty_unscored:
+        un = ~(role[:, 1:] > 0)
+        idx[un], val[un] = 0, 0.0
+    torch.save({"x": x.to(torch.int32), "idx": idx.to(torch.int32), "val": val.to(torch.float16), "role": role},
+               path / "train_0000.pt")
+    (path / "cache.json").write_text(json.dumps({"n_seq": n, "shard": 64, "topk": k, "seq": length}))
+
+
+def _cache_args(model_dir: Path, tmp_path: Path, cache: Path, out: Path) -> list[str]:
+    return ["--model", str(model_dir), "--teacher-cache", str(cache), "--eval", str(tmp_path / "eval.jsonl"),
+            "--out", str(out), "--device", "cpu", "--seq-len", "64", "--grad-accum", "1", "--max-train-passes", "3",
+            "--core-start", "4", "--core-end", "8", "--coda-lora-layers", "2", "--mixer-rank", "8", "--lora-rank", "4",
+            "--coda-lora-rank", "4", "--kl-window", "8", "--ckpt-every", "2", "--keep", "1", "--val-every", "2",
+            "--val-n", "2", "--freeze-lora-steps", "1", "--delta-rms-match", "--lr", "1e-3", "--gate-lr", "2e-3",
+            "--ret-frac", "0.5", "--seed", "3"]
+
+
+def test_teacher_cache_rows_and_teacher_match_the_cache(tmp_path):
+    from omk_qad.loop.train import CacheRows
+
+    _teacher_cache(tmp_path / "c", 3, 64, 16, 5)
+    sh = torch.load(tmp_path / "c" / "train_0000.pt")
+    rows = CacheRows(str(tmp_path / "c"), 48)
+    assert len(rows.rows) == 3
+    rid, ids, role = rows.tensors(1, "cpu")
+    assert rid == "cache1" and ids.shape == (1, 48) and torch.equal(ids[0], sh["x"][1, :48].long())
+    assert torch.equal(role, sh["role"][1, :48])
+    pos = torch.tensor([20, 30, 46])
+    idx, lp = rows.teacher(1, pos, "cpu")
+    assert idx.shape == (1, 3, 16) and torch.equal(idx[0], sh["idx"][1, pos].long())
+    assert torch.equal(lp[0], sh["val"][1, pos].float())
+
+
+def test_teacher_cache_refuses_positions_the_cache_did_not_score(tmp_path):
+    from omk_qad.loop.train import CacheRows
+
+    _teacher_cache(tmp_path / "c", 2, 64, 16, 5, empty_unscored=True)
+    rows = CacheRows(str(tmp_path / "c"), 64)
+    rows.teacher(0, torch.tensor([40, 50]), "cpu")  # scored positions: fine
+    with pytest.raises(SystemExit, match="not a log-probability"):
+        rows.teacher(0, torch.tensor([5, 50]), "cpu")  # position 5 is unscored (role 0)
+
+
+def test_trainer_with_teacher_cache(tmp_path):
+    from omk_qad.loop import train
+
+    model_dir = _tiny_model_dir(tmp_path)
+    _corpus(tmp_path / "eval.jsonl", 2, 64, 2)
+    # 1. the cache's teacher IS the frozen base: a zero-init adapter starts at KL ~ 0 (same as the T=1 self-teacher)
+    _teacher_cache(tmp_path / "self", 4, 64, 16, 7, teacher=_tiny_lm())
+    out1 = tmp_path / "run_self"
+    train.main([*_cache_args(model_dir, tmp_path, tmp_path / "self", out1), "--steps", "1", "--lam-kl", "1.0"])
+    r1 = json.loads((out1 / "train.jsonl").read_text().splitlines()[0])
+    assert r1["kl"] < 0.05, r1["kl"]  # top-16 of 512 + tail term, the base equals the teacher
+    # 2. a different teacher (random distributions): KL is large, training runs, resumes, refuses a teacher change
+    _teacher_cache(tmp_path / "other", 4, 64, 16, 8)
+    out = tmp_path / "run"
+    base = _cache_args(model_dir, tmp_path, tmp_path / "other", out)
+    train.main([*base, "--steps", "2", "--lam-kl", "1.0"])
+    train.main([*base, "--steps", "4", "--lam-kl", "1.0"])
+    recs = [json.loads(x) for x in (out / "train.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in recs] == [0, 1, 2, 3]
+    assert all(math.isfinite(r["loss"]) and math.isfinite(r["grad_norm"]) for r in recs)
+    assert recs[0]["kl"] > 10 * max(r1["kl"], 1e-3)
+    assert (out / "final.safetensors").exists()
+    with pytest.raises(SystemExit, match="RUN_REFUSED"):
+        train.main([*_cache_args(model_dir, tmp_path, tmp_path / "self", out), "--steps", "6"])
+    with pytest.raises(SystemExit, match="exactly one"):
+        train.main([*base, "--data", str(tmp_path / "eval.jsonl"), "--steps", "6"])
