@@ -85,6 +85,8 @@ def load_spec(path: Path) -> dict:
         clash = OWNED & set(s.get("train", {}))
         if clash:
             raise SystemExit(f"student {s['name']}: {sorted(clash)} are set by omk_qad.multi, not in 'train'")
+        if any(k == "dp" or k.startswith("dp_") for k in s.get("train", {})):  # one GPU per student (preflight fit)
+            raise SystemExit(f"student {s['name']}: data parallel (--dp) is not supported under omk_qad.multi")
     if OWNED & set(spec.get("cache", {})) - {"layout"}:
         raise SystemExit(f"cache: {sorted(OWNED & set(spec['cache']))} are set by omk_qad.multi")
     spec.setdefault("llama_cpp", "/opt/llama.cpp")

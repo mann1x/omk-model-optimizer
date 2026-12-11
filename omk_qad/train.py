@@ -29,6 +29,7 @@ import netrc
 import os
 import random
 import re
+import signal
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from . import dp as _dp
 from .fakequant import (
     Control,
     Latent,
@@ -54,6 +56,7 @@ from .runctl import Control as RunControl
 from .runctl import (
     RunLock,
     State,
+    SyncedControl,
     atomic_json,
     atomic_torch_save,
     check_identity,
@@ -65,12 +68,44 @@ LOG = [None]
 
 
 def say(*x) -> None:
-    """Print and append to the run log."""
+    """Print and append to the run log.
+
+    Data parallel: a rank >= 1 writes its own ``log.rank<r>.txt`` with an ``[r<r>]`` prefix and prints only its DP_* and
+    refusal lines (rank 0 prints the run).
+    """
     s = " ".join(str(v) for v in x)
-    print(s, flush=True)
+    ctx = _dp.current()
+    if ctx is not None and ctx.rank:
+        loud = s.startswith("DP_") or "REFUSED" in s
+        s = f"[r{ctx.rank}] {s}"
+        if loud:
+            print(s, flush=True)
+    else:
+        print(s, flush=True)
     if LOG[0]:
         LOG[0].write(s + "\n")
         LOG[0].flush()
+
+
+class _Inert:
+    """State / Telemetry of a data-parallel rank >= 1: rank 0 alone writes the run's files."""
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: None
+
+
+def _prewarm() -> None:
+    """Data parallel, before a sharded eval: serve every latent, so each rank encodes what the full eval would.
+
+    A rank whose shard is empty would otherwise skip encodes the others make: different ``encodes`` stats and, with a
+    refresh window (--refresh N > 1), different payload ages, i.e. different served weights later.
+    """
+    ctx = _dp.current()
+    if ctx is None or not ctx.latents:
+        return
+    with torch.no_grad():
+        for lat in ctx.latents.values():
+            lat.served()
 
 
 # ===================================================================================================== data
@@ -1083,8 +1118,11 @@ def evaluate(student, head, ev, a, tag, extra=None, sets=None) -> dict:
     With an MTP head also ``*_mtp``: its prediction of x_{t+2} vs the teacher's distribution at t+1
     (``top1_mtp`` is the draft-acceptance proxy). ``sets`` (--eval-set): named role eval sets, scored only where
     training distils from the teacher, reported under ``sets`` beside the cache's own eval.
+
+    Data parallel: every rank scores its own groups of rows and the sums are combined (``_score``).
     """
     student.eval()
+    _prewarm()
     res = {"tag": tag, **_score(student, head, ev, a)}
     if sets:
         res["sets"] = {nm: _score(student, head, s, a) for nm, s in sets.items()}
@@ -1107,8 +1145,11 @@ def sft_evaluate(student, head, ev: "SftRows", a, tag, extra=None, sets=None) ->
     ``rep_top1`` (share of loop positions where it is the argmax); the record carries the pooled ``loop`` block.
     ``ent`` / ``ent_loop``: mean predictive entropy (nats) over a source's scored / loop positions.
     Lead-in (4) positions are not scored. A source with loop positions only has no ``nll``.
+    Data parallel: rank r scores the row groups r, r+W, ...; the per-source sums are combined in rank order.
     """
     student.eval()
+    _prewarm()
+    ctx = _dp.current()
     cuda = a.device != "cpu"
     wh = head.served()
     acc: dict = {}  # source -> [nll sum, scored tokens]
@@ -1116,7 +1157,9 @@ def sft_evaluate(student, head, ev: "SftRows", a, tag, extra=None, sets=None) ->
     eacc: dict = {}  # source -> [entropy sum over scored (1/2) positions, entropy sum over loop (3) positions]
     # bm-889 sft4: rows per forward keep sft3's eval attention load (4 x 16k^2): 4 at 16k, 1 at 32k (4 at 32k ran OOM)
     nb = max(1, int(4 * (16384 / ev.x.shape[1]) ** 2))
-    for i0 in range(0, len(ev), nb):
+    for gi, i0 in enumerate(range(0, len(ev), nb)):
+        if ctx is not None and gi % ctx.world != ctx.rank:
+            continue
         sel = list(range(i0, min(i0 + nb, len(ev))))
         x = ev.x[sel].long().to(a.device)
         h = isolated_hidden(student, x, cuda)
@@ -1149,6 +1192,8 @@ def sft_evaluate(student, head, ev: "SftRows", a, tag, extra=None, sets=None) ->
                     s[1] += pr.sum().item()
                     s[2] += int((lg.float().argmax(-1) == xn)[ml].sum())
                     s[3] += int(ml.sum())
+    if ctx is not None:  # rank order: a fixed summation order on every rank
+        acc, lacc, eacc = _merge_sums(ctx.gather((acc, lacc, eacc)))
     n = sum(c for _, c in acc.values())
     nll = sum(v for v, _ in acc.values()) / max(1, n)
     fam = {k: {"nll": v / c, "ppl": math.exp(v / c), "scored": c} for k, (v, c) in acc.items()}
@@ -1173,8 +1218,25 @@ def sft_evaluate(student, head, ev: "SftRows", a, tag, extra=None, sets=None) ->
     return res
 
 
+def _merge_sums(parts: list) -> tuple:
+    """Data-parallel eval: per-rank tuples of {key: [sums]} dicts -> one tuple, summed key by key in rank order."""
+    out = tuple({} for _ in parts[0])
+    for part in parts:
+        for dst, src in zip(out, part, strict=True):
+            for k, v in src.items():
+                cur = dst.setdefault(k, [0] * len(v))
+                for j, x in enumerate(v):
+                    cur[j] += x
+    return out
+
+
 def _score(student, head, ev, a) -> dict:
-    """The metrics of one eval set: every position, or with a ``role`` only the teacher-scored ones (+ ``scored``)."""
+    """The metrics of one eval set: every position, or with a ``role`` only the teacher-scored ones (+ ``scored``).
+
+    Data parallel: rank r scores the row groups r, r+W, ... and the sums are combined in rank order (only the
+    summation order differs from one process: ~1e-15 relative).
+    """
+    ctx = _dp.current()
     cuda = a.device != "cpu"
     wh = head.served()
     mtp = has_mtp(student)
@@ -1188,7 +1250,9 @@ def _score(student, head, ev, a) -> dict:
     def mask(i, t0, t1):  # None: every position counts
         return None if role is None else teacher_scored(role[i, t0:t1]).to(a.device)
 
-    for i0 in range(0, len(ev["x"]), 4):
+    for gi, i0 in enumerate(range(0, len(ev["x"]), 4)):
+        if ctx is not None and gi % ctx.world != ctx.rank:
+            continue
         x = ev["x"][i0 : i0 + 4].long().to(a.device)
         h = hidden_of(student, x, cuda)
         z = mtp_hidden(student, x, h, cuda) if mtp else None
@@ -1231,6 +1295,15 @@ def _score(student, head, ev, a) -> dict:
                     tot["klk_m"] += k.sum().item()
                     tot["top1_m"] += t1.sum().item()
                     n_m += c1 - c0 if m is None else int(m.sum())
+    if ctx is not None:
+        keys = list(tot)
+        sums = {"tot": [tot[k] for k in keys], "n": [n, n_m]}
+        sums.update({f"per{j}": [f[k] for k in ("jac", "klk", "rkl", "nll", "top1", "n")] for j, f in enumerate(per)})
+        (merged,) = _merge_sums(ctx.gather((sums,)))
+        tot = dict(zip(keys, merged["tot"], strict=True))
+        n, n_m = merged["n"]
+        for j, f in enumerate(per):
+            f.update(zip(("jac", "klk", "rkl", "nll", "top1", "n"), merged[f"per{j}"], strict=True))
     if not n:
         raise SystemExit("eval set without a teacher-scored position (roles 1 / 3)")
     res = {"jaccard": tot["jac"] / n, "klk": tot["klk"] / n, "rkl": tot["rkl"] / n,
@@ -1413,11 +1486,17 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
         h.backward(hd.grad)
     for lat in latents.values():
         lat.flush()
+    reducer = getattr(getattr(head, "ctl", None), "dp", None)  # data parallel (omk_qad.dp.GradReducer), else None
+    if reducer is not None and apply:  # the rest in the fixed order (zeros for what never came), every update applied
+        reducer.finish()
     if fp_params and opt is not None and apply:  # opt None: gradients are left in .grad (gradient checks)
-        if getattr(a, "accum", 1) > 1:  # .grad summed over the micro-batches: their mean, as the latents get
+        world = reducer.world if reducer is not None else 1
+        if reducer is not None:  # one flat bucket: every rank's .grad summed
+            reducer.reduce_fp(fp_params)
+        if getattr(a, "accum", 1) * world > 1:  # .grad summed over the micro-batches: their mean, as the latents get
             for p in fp_params:
                 if p.grad is not None:
-                    p.grad.div_(a.accum)
+                    p.grad.div_(getattr(a, "accum", 1) * world)
         gn = torch.nn.utils.clip_grad_norm_(fp_params, 1.0)
         if info is not None:
             info["fp_grad_norm"] = float(gn)
@@ -1442,18 +1521,43 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
     return tot
 
 
-def _rng_state() -> dict:
+def _rng_state(device: str | None = None) -> dict:
+    """RNG of this process. ``cuda_dev``: the generator of the training device (what ``sr_cast`` draws from).
+
+    One process also keeps every device's state (``cuda``, the format before data parallel). A data-parallel rank
+    keeps only its own device's (``get_rng_state_all`` would open a CUDA context on every visible GPU); every rank's
+    is the same (DP_CHECK), so rank 0's checkpoint restores all of them.
+    """
     st = {"torch": torch.get_rng_state(), "python": random.getstate()}
     if torch.cuda.is_available():
-        st["cuda"] = torch.cuda.get_rng_state_all()
+        if _dp.current() is None:
+            st["cuda"] = torch.cuda.get_rng_state_all()
+        if device and device != "cpu":
+            st["cuda_dev"] = torch.cuda.get_rng_state(device)
     return st
 
 
-def _set_rng_state(st: dict) -> None:
+def _set_rng_state(st: dict, device: str | None = None, saved_device: str | None = None) -> None:
+    """Inverse of :func:`_rng_state` onto ``device`` (a data-parallel rank's own; one process: every device as saved).
+
+    A checkpoint without ``cuda_dev`` (one process, before data parallel) gives a rank the state of the device it
+    trained on (``saved_device``, its args' --device).
+    """
     torch.set_rng_state(st["torch"])
     random.setstate(st["python"])
-    if "cuda" in st and torch.cuda.is_available():
+    if not torch.cuda.is_available():
+        return
+    if _dp.current() is None and "cuda" in st:
         torch.cuda.set_rng_state_all(st["cuda"])
+        return
+    if not device or device == "cpu":
+        return
+    dev_state = st.get("cuda_dev")
+    if dev_state is None and "cuda" in st:
+        idx = int(str(saved_device or "cuda:0").partition(":")[2] or 0)
+        dev_state = st["cuda"][min(idx, len(st["cuda"]) - 1)]
+    if dev_state is not None:
+        torch.cuda.set_rng_state(dev_state, device)
 
 
 def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, results=None, extra=None) -> None:
@@ -1466,7 +1570,8 @@ def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, result
                  if n not in latents and (p.requires_grad or getattr(a, "train_classes", ""))},
           # bm-905: a --train-classes run also writes its FROZEN fp params (2.7M here): they may come from a seed
           # (--init-fp-from-gguf) that the model dir does not hold, and a checkpoint must be self-contained
-          "rng": _rng_state(), "stats": dict(ctl.stats) if ctl else {}, "results": results or [],
+          "rng": _rng_state(getattr(a, "device", None)), "stats": dict(ctl.stats) if ctl else {},
+          "results": results or [],
           "folded": {n: lat.basis.block for n, lat in latents.items() if lat.basis is not None},
           # a refresh window serves payloads older than the latent: a resume must serve the same ones
           "payloads": {n: lat.cache_state() for n, lat in latents.items()}
@@ -1905,9 +2010,14 @@ def apply_freeze(a, layout: dict, student, latents: dict, fp_params: list, say) 
     return trainable
 
 
-def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False) -> dict:
-    """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh."""
-    ck = torch.load(path, map_location="cpu", weights_only=False)
+def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False, device: str | None = None,
+               mmap: bool = False) -> dict:
+    """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh.
+
+    ``device``: where the CUDA RNG goes (a data-parallel rank's own device). ``mmap``: every rank of a data-parallel
+    run reads the same file, the page cache holds it once.
+    """
+    ck = torch.load(path, map_location="cpu", weights_only=False, mmap=mmap)
     if set(ck["latents"]) != set(latents):
         raise SystemExit(f"{path}: latent set differs from this student's")
     changed = {n: ck["latents"][n].dtype for n, lat in latents.items() if ck["latents"][n].dtype != lat.param.dtype}
@@ -1937,7 +2047,7 @@ def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = 
         if opt is not None and ck.get("adamw"):
             opt.load_state_dict(ck["adamw"])
         if ck.get("rng"):
-            _set_rng_state(ck["rng"])
+            _set_rng_state(ck["rng"], device, ck.get("args", {}).get("device"))
         if ctl is not None and ck.get("stats"):
             ctl.stats.update(ck["stats"])
     say(f"loaded {path} (step {ck['step']}{', weights only' if weights_only else ''})")
@@ -1961,7 +2071,8 @@ RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "save_e
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
                 "llama_cpp", "teacher_gguf_bin", "teacher_ngl", "teacher_ubatch", "cache_bs", "gguf", "out_hf",
                 "loss_chunk", "eval_set",  # an eval set only measures: a run may gain one on resume
-                "source_window", "sft_eval"}  # telemetry / measurement only
+                "source_window", "sft_eval",  # telemetry / measurement only
+                "dp_check_every", "dp_timeout_min"}  # data parallel: how often ranks are compared, collective timeout
 
 
 def _model_id(model: str) -> dict:
@@ -2042,6 +2153,11 @@ def train_identity(a) -> dict:
         ident.pop("loop_weight", None)
     if ident.get("cache_epochs") == 1:  # likewise every run before --cache-epochs
         ident.pop("cache_epochs", None)
+    if ident.get("dp", 1) <= 1:  # one process: what every run before --dp was (a change of world size is refused)
+        ident.pop("dp", None)
+        ident.pop("dp_reduce_dtype", None)
+    elif ident.get("dp_reduce_dtype") == "fp32":  # the default reduce: a 1-GPU resume then differs only by dp
+        ident.pop("dp_reduce_dtype", None)
     ident["id_model"] = _model_id(a.model)
     cmeta = json.loads((Path(a.cache) / "cache.json").read_text())
     ident["id_cache"] = ({k: cmeta.get(k) for k in ("identity", "n_seq", "anchor_model")} if "identity" in cmeta
@@ -2212,7 +2328,8 @@ def same_model(p: str, q: str) -> bool:
 _CLI: dict = {}  # main() records argv + parser: a snapshot request carries the export command of THIS run
 # train-only options a snapshot's export must not inherit (the worker adds --load / --gguf / --device itself)
 SNAPSHOT_EXPORT_DROP = ("--phase", "--out", "--load", "--device", "--gguf", "--wandb-project", "--wandb-name",
-                        "--wandb-entity", "--no-wandb", "--allow-change", "--stop-at")
+                        "--wandb-entity", "--no-wandb", "--allow-change", "--stop-at", "--dp", "--dp-reduce-dtype",
+                        "--dp-check-every", "--dp-timeout-min")
 
 
 def export_argv_of(argv: list[str] | None = None, parser: argparse.ArgumentParser | None = None) -> list[str]:
@@ -2261,10 +2378,18 @@ def phase_train(a) -> None:
     failed. Control: ``touch <run>/PAUSE`` or SIGTERM/SIGINT/SIGUSR1 = checkpoint at the step boundary and exit
     (PAUSED; a 2nd SIGTERM exits at once, last.pt intact); ``echo pause > <run>/control`` (or SIGUSR2) = checkpoint
     and wait in-process until ``run``.
+
+    Data parallel (``--dp N``, omk_qad.dp): only rank 0 holds the state, the control file and the signal handlers (the
+    ``--dp`` supervisor holds ``run.lock``; under torchrun rank 0 takes it); the other ranks write only their log.
     """
     run = run_dir_of(a)
     run.mkdir(parents=True, exist_ok=True)
-    lock = RunLock(run / "run.lock", f"train {run}")
+    ctx = _dp.current()
+    if ctx is not None and ctx.rank > 0:  # a follower: rank 0 decides, saves and reports
+        _phase_train(a, run, _Inert(), None)
+        return
+    supervised = ctx is not None and os.environ.get(_dp.ENV_SUPERVISED) == "1"
+    lock = None if supervised else RunLock(run / "run.lock", f"train {run}")
     st = State(run / "state.json", run=str(run))
     ctl_run = RunControl(run / "control", name=f"train {run.name}", log=say)
     try:
@@ -2274,7 +2399,8 @@ def phase_train(a) -> None:
         raise
     finally:
         ctl_run.restore()
-        lock.release()
+        if lock is not None:
+            lock.release()
 
 
 class CacheRows:
@@ -2424,6 +2550,41 @@ class SourceLoss:
         return {k: sum(d) / len(d) for k, d in self.recent.items() if d}
 
 
+def _dp_merge_step(ctx, loss: float, info: dict, mb_ids: list, ctl, und0: int) -> tuple[float, dict, list]:
+    """Data parallel: this step's per-rank loss / telemetry -> what one process at ``--accum A*W`` would hold.
+
+    ``loss`` becomes the mean over every micro-batch of every rank (so the guard decides the same on every rank); the
+    rows and their own losses are ordered as micro-batches k*W + r; token counts and role sums add up. The stats'
+    ``undelivered`` (a use whose gradient never came: the only per-rank counter) becomes the sum over the ranks; every
+    other stat is already the same everywhere (the updates come from the reduced gradient).
+    """
+    parts = ctx.gather({"loss": loss, "info": info, "ids": mb_ids, "und": ctl.stats["undelivered"] - und0})
+    world, accum = len(parts), len(mb_ids)
+    ctl.stats["undelivered"] = und0 + sum(p["und"] for p in parts)
+    out = dict(info)  # fp_grad_norm: the same on every rank (clipped after the reduce)
+    for k in ("tokens", "role_loss", "loop_loss", "loop_tokens", "lead_tokens", "lb_loss"):
+        if any(k in p["info"] for p in parts):
+            out[k] = sum(p["info"].get(k, 0) for p in parts)
+    if any("token_penalty" in p["info"] for p in parts):
+        tp: dict = {}
+        for p in parts:
+            for nm, v in p["info"].get("token_penalty", {}).items():
+                t = tp.setdefault(nm, [0, 0.0, 0.0])
+                for j in range(3):
+                    t[j] += v[j]
+        out["token_penalty"] = tp
+    if all("row_loss" in p["info"] for p in parts):
+        rl, off = [], [0] * world
+        for k in range(accum):
+            for r, p in enumerate(parts):
+                n = len(p["ids"][k])
+                rl += p["info"]["row_loss"][off[r] : off[r] + n]
+                off[r] += n
+        out["row_loss"] = rl
+    ids = [i for k in range(accum) for p in parts for i in p["ids"][k]]
+    return sum(p["loss"] for p in parts) / world, out, ids
+
+
 def legacy_data_order(run: Path, order: str, log=print) -> str:
     """A run started before --data-order (its identity has no data_order) continues in the cache order."""
     idp = run / "identity.json"
@@ -2434,10 +2595,21 @@ def legacy_data_order(run: Path, order: str, log=print) -> str:
     return order
 
 
-def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
-    LOG[0] = open(run / "log.txt", "a")
+def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
+    ctx = _dp.current()  # data parallel (omk_qad.dp); None: one process
+    world, rank = (ctx.world, ctx.rank) if ctx is not None else (1, 0)
+    main = rank == 0  # rank 0 alone writes the run's files (checkpoints, state, summary, snapshots, identity)
+
+    def on_main(fn):  # rank 0 runs fn, every rank gets its result (or its refusal)
+        return fn() if ctx is None else ctx.on_main(fn)
+
+    def barrier():
+        if ctx is not None:
+            ctx.barrier()
+
+    LOG[0] = open(run / ("log.txt" if main else f"log.rank{rank}.txt"), "a")
     say("args", json.dumps(vars(a)))
-    a.data_order = legacy_data_order(run, a.data_order, say)
+    a.data_order = on_main(lambda: legacy_data_order(run, a.data_order, say))
     torch.manual_seed(a.seed)
     meta = json.load(open(os.path.join(a.cache, "cache.json")))
     sh = meta["shard"]
@@ -2461,14 +2633,14 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             if a.loss != "ce":
                 raise SystemExit("--sft-data rows carry \"w\" loss weights: only --loss ce uses them")
             say(f"ROW_WEIGHTS {json.dumps(sorted(collections.Counter(rows.w).items()))} (weight, rows)")
-        if len(rows) < last * a.bs * a.accum:
-            raise SystemExit(f"--sft-data holds {len(rows)} rows, the run needs {last * a.bs * a.accum}")
+        if len(rows) < last * a.bs * a.accum * world:
+            raise SystemExit(f"--sft-data holds {len(rows)} rows, the run needs {last * a.bs * a.accum * world}")
         sft_ev = SftRows(sft_eval_files(a, sft), sft_seq, "cache", a.seed)
         say(f"SFT_EVAL {len(sft_ev)} held-out rows, {int((sft_ev.role[:, 1:] > 0).sum())} scored positions: "
             + json.dumps(collections.Counter(sft_ev.source)))
-    elif meta["n_seq"] * max(1, getattr(a, "cache_epochs", 1)) < last * a.bs * a.accum:
+    elif meta["n_seq"] * max(1, getattr(a, "cache_epochs", 1)) < last * a.bs * a.accum * world:
         raise SystemExit(f"cache holds {meta['n_seq']} sequences x {max(1, getattr(a, 'cache_epochs', 1))} epoch(s), "
-                         f"the run needs {last * a.bs * a.accum} (--cache-epochs)")
+                         f"the run needs {last * a.bs * a.accum * world} (--cache-epochs)")
     if not sft and sh % a.bs:
         raise SystemExit("--bs must divide the cache shard size")
     final = run / "final.pt"
@@ -2493,11 +2665,11 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         a.imatrix = str(Path(a.cache) / "imatrix.pt") if (Path(a.cache) / "imatrix.pt").exists() and not bf16 \
             else "none"
     if getattr(a, "imatrix_combine", None):
-        a.imatrix = combined_imatrix(a, say)
-    if (run / "last.pt").exists() and not (run / "identity.json").exists():
+        a.imatrix = on_main(lambda: combined_imatrix(a, say))
+    if main and (run / "last.pt").exists() and not (run / "identity.json").exists():
         say("identity.json created for an existing run: earlier segments are checked by their saved args only")
-    check_identity(run / "identity.json", train_identity(a), parse_allow(a.allow_change), what=f"train {run}",
-                   log=say)
+    on_main(lambda: check_identity(run / "identity.json", train_identity(a), parse_allow(a.allow_change),
+                                   what=f"train {run}", log=say))
     if bf16:
         from .recovery import build_student_bf16
 
@@ -2515,6 +2687,12 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
     if a.accum > 1 or a.beta1:
         say(f"OPTIM accum {a.accum} x bs {a.bs} = {a.accum * a.bs} rows/update, beta1 {a.beta1}, "
             f"state {a.state_dtype}")
+    if ctx is not None:  # gradients through the reducer; every latent is fingerprinted and pre-served for evals
+        ctl.dp = _dp.GradReducer(ctx, _dp.REDUCE_DTYPES[a.dp_reduce_dtype])
+        ctx.latents = latents
+        say(f"DP_TRAIN world {world} rank {rank} device {a.device}: {a.accum} x {world} micro-batches of {a.bs} rows "
+            f"= {a.accum * world * a.bs} rows/update (== --accum {a.accum * world} on one GPU), reduce "
+            f"{a.dp_reduce_dtype}, check every {a.dp_check_every} steps")
     allow = parse_allow(a.allow_change)
     opt = None
     if fp_params:
@@ -2539,6 +2717,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                 f"{a.router_gate or 'off'}, telemetry {a.router_telemetry}")
         elif gate_spec:
             raise SystemExit("--router-gate needs the router telemetry (--router-telemetry on)")
+        if probe is not None and ctx is not None:
+            raise SystemExit("QAD_REFUSED --dp: the router telemetry / load balance need cross-rank reductions (not "
+                             "in data parallel v1); pass --router-telemetry off and no --lb-weight / --router-gate")
         if fp_named:
             drift = FpDrift(fp_groups(fp_named))
             say("FP_GROUPS " + json.dumps({g: sum(p.numel() for p in ps) for g, ps in drift.groups.items()}))
@@ -2551,6 +2732,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         origin["imatrix_folded"] = str(fpath)
     results: list = []
     start = 1
+    rows0 = 0  # rows of the order consumed before step `start` (the data cursor; checkpoint field rows_done)
     guard = Guard(a, latents, student, opt)
 
     def run_eval(tag: str) -> dict:  # an SFT run on its own held-out rows; a distillation run on the cache's
@@ -2580,12 +2762,14 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
     if resume:  # full state: continue exactly where it stopped
         if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: checkpoints before this fix lack the FROZEN fp params
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # load overwrites the saved ones
-        ck = load_state(resume, latents, student, opt, ctl)
+        ck = load_state(resume, latents, student, opt, ctl, device=a.device, mmap=ctx is not None)
         check_resume_args(ck.get("args", {}), a, allow, resume)
         start, results = int(ck["step"]) + 1, ck.get("results", [])
+        # a checkpoint before the cursor came from one process: rows = step x bs x accum (what s0 assumed before)
+        rows0 = int(ck.get("rows_done", ck["step"] * a.bs * a.accum))
         origin["init_from"] = ck.get("init_from", "")
         guard.load(ck.get("guard"))
-        say(f"RESUME from step {ck['step']} ({resume})")
+        say(f"RESUME from step {ck['step']} ({resume})" + (f", rows done {rows0}" if ctx is not None else ""))
         if probe is not None:
             if (run / "router_init.pt").exists():
                 ri = torch.load(run / "router_init.pt", weights_only=False)
@@ -2625,9 +2809,13 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             if g["klk"] > a.gate:
                 raise SystemExit("unquantized student does not reproduce the teacher cache")
         results.append(run_eval("init"))
+    ck = None  # the loaded checkpoint (tens of GB, memory-mapped under --dp): only its small fields were kept
+    if ctx is not None:  # every rank loaded or seeded the same student: compare all of it, frozen latents included
+        n_fp, dt = ctx.check(latents, student, opt, ctl, full=True)
+        say(f"DP_CHECK ok start step {start - 1}: {n_fp} fingerprints equal on {world} ranks ({dt * 1e3:.0f} ms)")
     tel = Telemetry(a, run, {**vars(a), "origin": origin, "cache_meta": {k: meta[k] for k in ("n_seq", "seq", "topk")
                                                                          if k in meta}},
-                    resume_step=start - 1 if resume else None)
+                    resume_step=start - 1 if resume else None) if main else _Inert()
     if not resume:  # a resumed run's W&B run already holds its init eval
         tel.eval(results[-1], start - 1)
     pause_file = run / "PAUSE"
@@ -2639,19 +2827,37 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
     how = f" (seed {a.seed}): first rows {rows.rows[:8]}" if a.data_order == "shuffle" else ": cache rows in sequence"
     say(f"DATA {src}order {a.data_order}{how}")
     per_src = None
-    if a.source_window:
+    if a.source_window and main:
         names = rows.source if sft else cache_row_sources(meta)
         if names is None:
             say("SRCLOSS off: the cache's row sources cannot be redrawn (its rows_per_source does not match)")
         else:
-            per_src = SourceLoss(names, rows.rows[: last * a.bs * a.accum], a.source_window)
+            per_src = SourceLoss(names, rows.rows[: last * a.bs * a.accum * world], a.source_window)
             say(f"SRCLOSS window {a.source_window} rows, trained share "
                 + json.dumps({k: round(v, 4) for k, v in per_src.share.items()}))
     t0, t_save = time.time(), time.time()
+    checked = [None]  # step of the last DP_CHECK: a save right after this step's check is not compared again
+
+    def dp_check(step, why):  # every rank: the training state must be the same bits everywhere
+        if ctx is None or checked[0] == step:
+            return
+        n_fp, dt = ctx.check(latents, student, opt, ctl)
+        checked[0] = step
+        say(f"DP_CHECK ok step {step} ({why}): {n_fp} fingerprints equal on {world} ranks ({dt * 1e3:.0f} ms)")
+
+    def rows_done(step):  # the data cursor after `step`: rows of the order consumed
+        return rows0 + (step - start + 1) * a.bs * a.accum * world
+
+    def save(path, step, extra):  # every rank calls it: ranks compared, rank 0 writes, the others wait (gloo)
+        dp_check(step, "save")
+        if main:
+            save_state(path, step, latents, student, opt, a, ctl, results,
+                       {**extra, "rows_done": rows_done(step),
+                        **({"dp": {"world": world, "rows_done": rows_done(step)}} if ctx is not None else {})})
+        barrier()
 
     def checkpoint(step, path=last_ck):
-        save_state(path, step, latents, student, opt, a, ctl, results,
-                   {**origin, "guard": guard.state()} if guard.on else origin)
+        save(path, step, {**origin, "guard": guard.state()} if guard.on else origin)
         say(f"CHECKPOINT step {step} -> {path}")
 
     def take_snapshot(step, label, saved_at, numbered_at):
@@ -2663,27 +2869,34 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         exports when a GPU is free.
         """
         sd = run / "snapshots"
-        sd.mkdir(exist_ok=True)
         tag = re.sub(r"[^A-Za-z0-9._-]+", "-", label)[:40].strip("-.")
         name = f"snap_step{step:07d}" + (f"_{tag}" if tag else "")
         dst = sd / f"{name}.pt"
-        if dst.exists():
-            say(f"SNAPSHOT_SKIP step {step}: {dst} exists (never overwritten)")
+
+        def link() -> str:  # rank 0: "skip", "hardlink of <name>", or "saved" (a copy is needed: every rank saves)
+            sd.mkdir(exist_ok=True)
+            if dst.exists():
+                say(f"SNAPSHOT_SKIP step {step}: {dst} exists (never overwritten)")
+                return "skip"
+            src = run / f"ckpt_step{step:07d}.pt" if numbered_at == step else (last_ck if saved_at == step else None)
+            if src is not None:
+                try:
+                    os.link(src, dst)
+                    os.link(src.with_suffix(".json"), dst.with_suffix(".json"))
+                    return f"hardlink of {src.name}"
+                except OSError as e:
+                    for f in (dst, dst.with_suffix(".json")):
+                        f.unlink(missing_ok=True)
+                    say(f"SNAPSHOT hardlink of {src} failed ({e}): writing a copy")
+            return "saved"
+
+        how = on_main(link)
+        if how == "skip":
             return
-        src = run / f"ckpt_step{step:07d}.pt" if numbered_at == step else (last_ck if saved_at == step else None)
-        how = "saved"
-        if src is not None:
-            try:
-                os.link(src, dst)
-                os.link(src.with_suffix(".json"), dst.with_suffix(".json"))
-                how = f"hardlink of {src.name}"
-            except OSError as e:
-                for f in (dst, dst.with_suffix(".json")):
-                    f.unlink(missing_ok=True)
-                say(f"SNAPSHOT hardlink of {src} failed ({e}): writing a copy")
-                src = None
-        if src is None:
+        if how == "saved":
             checkpoint(step, dst)
+        if not main:
+            return
         ev = next((r for r in reversed(results) if r.get("tag") == f"step{step}"), results[-1] if results else None)
         eval_pt = Path(a.cache) / "eval.pt" if getattr(a, "cache", "") else None
         atomic_json(sd / f"{name}.request.json", {
@@ -2695,12 +2908,28 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         say(f"SNAPSHOT_REQUEST step {step} -> {dst} ({how}); {name}.request.json for omk_qad.snapshot_worker")
 
     def peak() -> str:  # read by omk_qad.multi preflight: what this student needs on its GPU
+        if ctx is not None:  # every rank calls it: the largest rank, and each rank's
+            mine = (0.0, 0.0) if a.device == "cpu" else (torch.cuda.max_memory_allocated(a.device) / 2**30,
+                                                          torch.cuda.max_memory_reserved(a.device) / 2**30)
+            allp = ctx.gather(mine)
+            return (f"PEAK_MEM allocated={max(p[0] for p in allp):.2f}GiB reserved={max(p[1] for p in allp):.2f}GiB"
+                    f" (dp {world}, per rank allocated {[round(p[0], 2) for p in allp]}"
+                    f"{', cpu' if a.device == 'cpu' else ''})")
         if a.device == "cpu":
             return "PEAK_MEM allocated=0.0GiB reserved=0.0GiB (cpu)"
         return (f"PEAK_MEM allocated={torch.cuda.max_memory_allocated(a.device) / 2**30:.2f}GiB "
                 f"reserved={torch.cuda.max_memory_reserved(a.device) / 2**30:.2f}GiB")
 
     step = start - 1
+    if rows_done(last) > len(rows.rows):  # a resume after a change of world size / bs / accum consumes rows differently
+        raise SystemExit(f"the run needs {rows_done(last)} rows of the order through step {last} (rows done {rows0} "
+                         f"at step {start - 1}), the data holds {len(rows.rows)}")
+    sync = SyncedControl(control, ctx.bcast, say) if ctx is not None else None
+
+    def save_late() -> bool:  # the time-based save: rank 0's clock decides for every rank
+        late = time.time() - t_save > a.save_minutes * 60
+        return late if ctx is None else ctx.bcast(late)
+
     numbered_at = None  # step of the numbered ckpt_step* written last (a snapshot request at that step hardlinks it)
     recent = collections.deque(maxlen=50)  # last losses: the median a SPIKE line is judged against
     guard.take(step)
@@ -2714,14 +2943,20 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
             for gq in opt.param_groups:
                 gq["lr"] = gq.get("base", a.fp_lr) * ctl.lr / a.lr
         loss, info, ids = 0.0, {}, []
+        mb_ids, und0 = [], ctl.stats["undelivered"]
         if drift is not None:
             drift.before()
+        if ctx is not None and os.environ.get("OMK_QAD_DP_KILL") == f"{rank}@step{step}":  # fault injection (tests)
+            say(f"DP_KILL rank {rank} at step {step} (OMK_QAD_DP_KILL)")
+            os.kill(os.getpid(), signal.SIGKILL)
         for k in range(a.accum):  # one update = accum micro-batches of bs rows; latents apply on the last
             ctl.apply = k == a.accum - 1
             if probe is not None:
                 probe.begin_train()
-            s0 = ((step - 1) * a.accum + k) * a.bs
-            ids += rows.rows[s0 : s0 + a.bs]
+            # micro-batch k of this update on rank r is the (k*W + r)-th of the update: --accum A*W on one process
+            s0 = rows0 + ((step - start) * a.accum * world + k * world + rank) * a.bs
+            mb_ids.append(rows.rows[s0 : s0 + a.bs])
+            ids += mb_ids[-1]
             b = rows.batch(s0, a.bs)
             if src_w or row_w:
                 a._row_scale = [src_w.get(rows.source[j], 1.0) * rows.w[j] for j in rows.rows[s0 : s0 + a.bs]]
@@ -2732,7 +2967,16 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                                apply=ctl.apply, info=info, probe=probe) / a.accum
         if probe is not None:
             probe.mode = "off"
+        if ctx is not None:  # the step as one process would log it: global loss (guard), rows, tokens, stats
+            loss, info, ids = _dp_merge_step(ctx, loss, info, mb_ids, ctl, und0)
+            if os.environ.get("OMK_QAD_DP_PERTURB") == f"{rank}@step{step}":  # fault injection (tests): one ulp
+                lat = next(lt for lt in latents.values() if not lt.frozen)
+                bits = lat.param.data.view(-1).view({2: torch.int16, 4: torch.int32}[lat.param.element_size()])
+                bits[0] += 1
+                say(f"DP_PERTURB rank {rank} step {step}: {lat.name}[0] moved by one ulp")
         rolled = guard.observe(step, loss)
+        if ctx is not None and (step - start < 20 or step % a.dp_check_every == 0):
+            dp_check(step, "step")
         om = opt_metrics(ctl)
         mm = move_metrics(ctl)
         rl = info.get("row_loss") or [loss]
@@ -2788,7 +3032,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                 raise SystemExit(f"OMK_QAD_FAIL_EVAL_AT: injected eval failure at step{step}")
             results.append(run_eval(f"step{step}"))
             tel.eval(results[-1], step)
-            atomic_json(run / "summary.json", {"args": vars(a), "origin": origin, "results": results})
+            if main:
+                atomic_json(run / "summary.json", {"args": vars(a), "origin": origin, "results": results})
             if probe is not None and gate_spec and rstate["init"] is not None:
                 from .router_telemetry import gate as router_gate
 
@@ -2806,32 +3051,42 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         if a.snapshot_every and step % a.snapshot_every == 0:
             checkpoint(step, run / f"ckpt_step{step:07d}.pt")
             numbered_at = step
-            for old in prune_snapshots(run, a.snapshot_keep):
+            for old in prune_snapshots(run, a.snapshot_keep) if main else []:
                 say(f"SNAPSHOT pruned {old.name} (keep {a.snapshot_keep})")
-        hook = os.environ.get("OMK_QAD_SNAPSHOT_AT", "")  # tests only: "stepN[:label]" writes a request at step N
-        if hook.partition(":")[0] == f"step{step}":
-            control.path.write_text(f"snapshot {hook.partition(':')[2]}".strip() + "\n")
-        if not guard.bad and (label := control.take("snapshot")) is not None:  # held while the guard suspects a step
+        if main:
+            hook = os.environ.get("OMK_QAD_SNAPSHOT_AT", "")  # tests only: "stepN[:label]" writes a request at step N
+            if hook.partition(":")[0] == f"step{step}":
+                control.path.write_text(f"snapshot {hook.partition(':')[2]}".strip() + "\n")
+            if os.environ.get("OMK_QAD_DRAIN_AT") == f"step{step}":  # tests only: a drain request at step N
+                control.path.write_text("drain\n")
+        if ctx is None:
+            label = control.take("snapshot") if not guard.bad else None  # held while the guard suspects a step
+        else:  # data parallel: rank 0 reads the run control once per step, every rank acts on the same plan
+            plan = sync.plan({"label": control.take("snapshot") if not guard.bad else None, "mode": control.mode(),
+                              "pause_file": pause_file.exists()} if main else None)
+            label = plan["label"]
+        if label is not None:
             take_snapshot(step, label, saved_at, numbered_at)
         st.update(step=step, loss=loss)
-        mode = control.mode()
-        why = f"pause file {pause_file}" if pause_file.exists() else ("drain" if mode == "drain" else "")
+        mode, paused_file = (control.mode(), pause_file.exists()) if ctx is None else (plan["mode"], plan["pause_file"])
+        why = f"pause file {pause_file}" if paused_file else ("drain" if mode == "drain" else "")
         if mode == "pause" and not why and not guard.bad:  # in-process pause: checkpoint first, keep the model loaded
             checkpoint(step)
             t_save = time.time()
             st.update(status="paused", step=step)
-            if control.boundary() == "drain":
+            if (control.boundary() if ctx is None else sync.boundary()) == "drain":
                 why = "drain while paused"
             st.update(status="running")
         if guard.bad and not why:  # never roll the saved state forward onto a step the guard suspects
             continue
         finishing = step == a.steps and not why  # final.pt is written right after the loop: no second copy
         if not finishing and saved_at != step and (why or rolled or step % a.save_every == 0 or step == last
-                                                   or time.time() - t_save > a.save_minutes * 60):
+                                                   or save_late()):
             checkpoint(step)
             t_save = time.time()
         if why:
-            pause_file.unlink(missing_ok=True)
+            if main:
+                pause_file.unlink(missing_ok=True)
             st.update(status="drained", step=step)
             say(f"PAUSED at step {step} ({why}); relaunch the same command to resume from {last_ck}")
             say(peak())
@@ -2842,12 +3097,17 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
         say(f"RESUME at the final step {step}: its eval did not finish before, running it now")
         results.append(run_eval(f"step{step}"))
         tel.eval(results[-1], step)
-        atomic_json(run / "summary.json", {"args": vars(a), "origin": origin, "results": results})
+        if main:
+            atomic_json(run / "summary.json", {"args": vars(a), "origin": origin, "results": results})
     if step == a.steps and (step >= start or resumed_at_end):
-        save_state(final, step, latents, student, opt, a, ctl, results, origin)
-        for f in (last_ck, last_ck.with_suffix(".json")):  # a finished stage never resumes (final.pt is immutable)
-            f.unlink(missing_ok=True)
+        save(final, step, origin)
+        if main:
+            for f in (last_ck, last_ck.with_suffix(".json")):  # a finished stage never resumes (final.pt is immutable)
+                f.unlink(missing_ok=True)
         say(f"STAGE_DONE stage {a.stage}{' branch ' + a.branch if a.branch else ''}: {final}")
+    dump = os.environ.get("OMK_QAD_DP_DUMP", "")  # tests only: a rank >= 1 writes its latents (lockstep check)
+    if dump and not main:
+        torch.save({n: lat.param.data.cpu() for n, lat in latents.items()}, f"{dump}.rank{rank}.pt")
     say(peak())
     st.update(status="done", step=step)
     say(f"QAD_DONE at step {step} in {time.time() - t0:.0f}s")
@@ -3119,6 +3379,19 @@ def main(argv=None) -> None:
                     help="train: run-critical settings allowed to differ from the run's identity.json / checkpoint")
     ap.add_argument("--load", default="", help="train: resume from this full checkpoint (default: <run>/last.pt "
                     "if present); export: checkpoint whose weights to export")
+    ap.add_argument("--dp", type=int, default=1,
+                    help="train: data parallel over N GPUs (cuda:0..N-1; --device cpu: N gloo processes), one full "
+                         "replica each, gradients all-reduced inside backward (omk_qad.dp). An update is N x --accum "
+                         "micro-batches of --bs rows: the same as --accum N*A on one GPU (--steps still counts "
+                         "updates). Also accepts torchrun's RANK / WORLD_SIZE / LOCAL_RANK")
+    ap.add_argument("--dp-reduce-dtype", choices=sorted(_dp.REDUCE_DTYPES), default="fp32",
+                    help="--dp: dtype of the gradient all-reduce (bf16 halves the traffic; fp32 = bit-equal to "
+                         "--accum on one process with fp32 latents)")
+    ap.add_argument("--dp-check-every", type=int, default=25,
+                    help="--dp: compare the ranks' full training state (DP_CHECK) every N steps (always for the "
+                         "first 20 steps of a segment and before every checkpoint)")
+    ap.add_argument("--dp-timeout-min", type=float, default=30.0,
+                    help="--dp: timeout of a gradient collective (a dead-man switch; control waits up to 6 h)")
     a = ap.parse_args(argv)
     if getattr(a, "init_latents", "") and getattr(a, "init_from_gguf", ""):
         raise SystemExit("--init-latents and --init-from-gguf are two different step-0 students: pass one")
@@ -3127,6 +3400,45 @@ def main(argv=None) -> None:
     if getattr(a, "init_delta_base", "") and not getattr(a, "init_from_gguf", ""):
         raise SystemExit("--init-delta-base is a delta on top of --init-from-gguf: pass both")
     _CLI.update(argv=list(sys.argv[1:] if argv is None else argv), parser=ap)
+    env = _dp.torchrun_env()
+    if a.dp > 1 or env is not None:
+        dp_refusals(a, env)
+        if env is None:  # the --dp supervisor: one worker process per rank (omk_qad.dp.supervise)
+            code = _dp.supervise(a, _CLI["argv"], run_dir_of(a))
+            if code:
+                raise SystemExit(code)
+            return
+        if a.dp == 1:  # torchrun without --dp: the world size is the launcher's
+            a.dp = env[1]
+        ctx = _dp.init_worker(a, env)
+        _main_phase(a)
+        ctx.shutdown()  # only after success: a failing rank leaves its groups to the process exit (a peer may block)
+        return
+    _main_phase(a)
+
+
+def dp_refusals(a, env: tuple[int, int, int] | None) -> None:
+    """What data parallel v1 does not support (refused before any process or GPU is touched)."""
+    if a.phase != "train":
+        raise SystemExit(f"QAD_REFUSED --dp: data parallel is a train-phase option (--phase {a.phase} runs on one "
+                         "process)")
+    if a.dp < 1:
+        raise SystemExit(f"QAD_REFUSED --dp {a.dp}: must be >= 1")
+    if env is not None and a.dp not in (1, env[1]):
+        raise SystemExit(f"QAD_REFUSED --dp {a.dp} under a launcher with WORLD_SIZE {env[1]}")
+    if a.device not in ("cpu", "cuda", "cuda:0"):
+        raise SystemExit(f"QAD_REFUSED --dp with --device {a.device}: rank r uses cuda:r (choose GPUs with "
+                         "CUDA_VISIBLE_DEVICES), or --device cpu")
+    if a.mode == "bf16" and (a.lb_weight > 0 or a.router_gate or a.router_telemetry == "on"):
+        raise SystemExit("QAD_REFUSED --dp: --lb-weight / --router-gate / --router-telemetry on need cross-rank "
+                         "router reductions (not in data parallel v1)")
+    if a.pref_beta > 0 and a.bs != 2:
+        raise SystemExit("QAD_REFUSED --dp with --pref-beta: the pair loss needs its two rows in one micro-batch "
+                         "(--bs 2 per rank)")
+
+
+def _main_phase(a) -> None:
+    """Process-wide encoder options, then the phase (every rank of a data-parallel run runs this)."""
     if a.token_penalty:
         if a.loss != "ce":
             raise SystemExit("--token-penalty needs --loss ce")
