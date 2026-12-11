@@ -110,6 +110,31 @@ def test_dp2_is_bit_identical_to_accum2_on_one_process(setup, kind):
     assert sorted(sa) == [1, 2, 3] and sa == sb  # the same rows per step (micro-batch k*W + r), the same loss
 
 
+
+def test_one_process_accum2_checkpoint_resumes_under_dp2(setup):
+    """bm-905: a one-process --accum 2 checkpoint (no rows_done, as before --dp) resumes under --dp 2 --accum 1.
+
+    The cursor continues at step x 2 rows and the final state equals the straight one-process run.
+    """
+    ref, out = _fresh("run_dp_switch_ref"), _fresh("run_dp_switch")
+    one = ("--bs", "1", "--accum", "2", "--latent-dtype", "fp32")
+    _train(setup, "moe", ref, *one)
+    (out / "stage1").mkdir(parents=True)
+    (out / "stage1" / "PAUSE").touch()
+    p = _train(setup, "moe", out, *one)
+    assert "PAUSED at step 1" in p.stdout
+    ck_path = out / "stage1" / "last.pt"
+    ck = torch.load(ck_path, weights_only=False)
+    assert ck.pop("rows_done") == 2 and "dp" not in ck  # make it a pre-cursor checkpoint
+    torch.save(ck, ck_path)
+    p = _train(setup, "moe", out, "--bs", "1", "--dp", "2", "--latent-dtype", "fp32", "--allow-change", "accum", "dp")
+    assert "RESUME from step 1" in p.stdout and "rows done 2" in p.stdout, p.stdout[-3000:]
+    a, b = _final(ref), _final(out)
+    for key in ("latents", "adafactor", "fp", "adamw"):
+        _same(a[key], b[key], key)
+    assert b["rows_done"] == 6
+    assert _steps(ref) == _steps(out)  # steps 2-3 read rows [2, 3] and [4, 5] in both
+
 @pytest.fixture(scope="module")
 def straight(setup):
     """A straight --dp 2 fp16 run (refresh windows, an eval every 2 steps); rank 1 dumps its final latents."""
