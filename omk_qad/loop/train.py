@@ -175,6 +175,9 @@ def build_args(argv=None):
     ap.add_argument("--gate-lr", type=float, default=None)
     ap.add_argument("--lora-lr", type=float, default=3e-5)
     ap.add_argument("--delta-rms-match", action="store_true")
+    ap.add_argument("--force-plain-delta", action="store_true",
+                    help="evaluate an --init-from ckpt with delta_rms_match OFF even if trained with it "
+                         "(= what an engine without rms-matched deltas computes; opencoti c14 r29)")
     ap.add_argument("--freeze-lora-steps", type=int, default=0)
     ap.add_argument("--anchor-dropout", type=float, default=0.0)
     ap.add_argument("--lam-margin", type=float, default=0.0)
@@ -224,6 +227,8 @@ def main(argv=None) -> None:
     if a.init_from:
         meta = json.loads(Path(a.init_from).with_suffix(".json").read_text())
         drm = drm or bool(meta.get("loop_config", meta).get("delta_rms_match", False))
+    if a.force_plain_delta:
+        drm = False
     cfg = LoopConfig(core_start=a.core_start, core_end=a.core_end, num_passes=a.max_train_passes,
                      mixer_rank=a.mixer_rank, entry_rank=a.mixer_rank, lora_rank=a.lora_rank,
                      coda_lora_rank=a.coda_lora_rank, coda_lora_layers=a.coda_lora_layers, deep_supervision=True,
