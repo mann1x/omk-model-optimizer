@@ -108,6 +108,12 @@ def _prism_kv(writer, targets: dict, block: int, gdn_v_grouped: bool = False) ->
     return kv
 
 
+# general.file_type of PrismML's ternary GGUFs = LlamaFileType.MOSTLY_* in opencoti's gguf-py (c14r28
+# constants.py:5129-5131) and what Ternary-Bonsai-2-27B-{PQ2_0,PTQ1_0}.gguf carry (141 / 143; verified 2026-12-11).
+# Used only when the converter's gguf-py lacks the member; a gguf-py that knows the types wins (bm-905).
+TERNARY_FILE_TYPES = {"PQ2_0": 141, "PTQ1_0": 143}
+
+
 def stamp_file_type(conv, gguf, ftype: str) -> int:
     """Make ``conv`` write ``general.file_type`` = the layout's ftype (e.g. IQ2_M), not ALL_F32 (0).
 
@@ -116,6 +122,8 @@ def stamp_file_type(conv, gguf, ftype: str) -> int:
     the header is written, after the converter set its own value. Returns the id written.
     """
     member = gguf.LlamaFileType.__members__.get(f"MOSTLY_{ftype.upper()}")
+    if member is None and ftype.upper() in TERNARY_FILE_TYPES:  # b12386's gguf-py predates the Bonsai types
+        member = TERNARY_FILE_TYPES[ftype.upper()]
     if member is None:
         raise SystemExit(f"layout ftype {ftype!r} has no llama.cpp LlamaFileType.MOSTLY_{ftype.upper()}")
     writer = conv.gguf_writer

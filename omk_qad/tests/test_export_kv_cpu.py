@@ -1,4 +1,7 @@
-"""bm-903: qad_export.stamp_imatrix_kv writes llama-quantize's quantize.imatrix.* KVs from a GGUF imatrix (CPU)."""
+"""bm-903: qad_export.stamp_imatrix_kv writes llama-quantize's quantize.imatrix.* KVs from a GGUF imatrix (CPU).
+
+bm-905: stamp_file_type labels ternary exports PQ2_0 / PTQ1_0 (141 / 143) even with a gguf-py that predates them.
+"""
 import os
 import sys
 from pathlib import Path
@@ -9,7 +12,7 @@ import pytest
 LC = Path(os.environ.get("OMK_LLAMA_CPP", "/opt/llama.cpp"))
 sys.path.insert(0, str(LC / "gguf-py"))
 gguf = pytest.importorskip("gguf")
-from omk_qad.qad_export import stamp_imatrix_kv  # noqa: E402
+from omk_qad.qad_export import stamp_file_type, stamp_imatrix_kv  # noqa: E402
 
 
 class FakeWriter:
@@ -61,3 +64,32 @@ def test_kv_from_pt_record_and_none():
                               "entries": {"x": 1, "y": 2}}, gguf)
     assert kv == {"file": "imatrix.pt", "dataset": "mix.jsonl", "entries_count": 2, "chunks_count": 256}
     assert stamp_imatrix_kv(FakeWriter(), None, gguf) is None
+
+
+@pytest.mark.parametrize("ftype", ["PTQ1_0", "PQ2_0", "IQ2_XXS"])
+def test_stamp_file_type_ternary(tmp_path, ftype):
+    """The stamped id is read back from the written GGUF (ternary ids from the fallback table)."""
+    want = {"PTQ1_0": 143, "PQ2_0": 141}.get(ftype) or int(gguf.LlamaFileType.MOSTLY_IQ2_XXS)
+    w = gguf.GGUFWriter(str(tmp_path / "x.gguf"), arch="llama")
+    w.add_file_type(0)  # the converter's ALL_F32 label
+
+    class Conv:
+        gguf_writer = w
+
+    assert stamp_file_type(Conv, gguf, ftype) == want
+    w.add_tensor("t", np.ones(4, np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    f = gguf.GGUFReader(str(tmp_path / "x.gguf")).fields["general.file_type"]
+    assert int(f.parts[f.data[0]][0]) == want
+
+
+def test_stamp_file_type_unknown_refuses():
+    """A name neither gguf-py nor the ternary table knows still refuses."""
+    class Conv:
+        gguf_writer = gguf.GGUFWriter(os.devnull, arch="llama")
+
+    with pytest.raises(SystemExit):
+        stamp_file_type(Conv, gguf, "NOPE_9")

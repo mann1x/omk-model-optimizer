@@ -1462,7 +1462,10 @@ def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, result
     sd = {"step": step, "args": vars(a), "latents": {n: lat.param.data.cpu() for n, lat in latents.items()},
           "adafactor": adafactor_state(latents), "adamw": opt.state_dict() if opt else None,
           # trainable non-latents only (bf16 mode freezes everything outside its scope: never written here)
-          "fp": {n: p.detach().cpu() for n, p in named.items() if n not in latents and p.requires_grad},
+          "fp": {n: p.detach().cpu() for n, p in named.items()
+                 if n not in latents and (p.requires_grad or getattr(a, "train_classes", ""))},
+          # bm-905: a --train-classes run also writes its FROZEN fp params (2.7M here): they may come from a seed
+          # (--init-fp-from-gguf) that the model dir does not hold, and a checkpoint must be self-contained
           "rng": _rng_state(), "stats": dict(ctl.stats) if ctl else {}, "results": results or [],
           "folded": {n: lat.basis.block for n, lat in latents.items() if lat.basis is not None},
           # a refresh window serves payloads older than the latent: a resume must serve the same ones
@@ -1806,6 +1809,79 @@ def seed_from_ternary_gguf(src: str, latents, say, layout: dict, method: str = "
 
 
 @torch.no_grad()
+
+def _gguf_q4_0(path, info):
+    """Dequantized Q4_0 tensor (18-byte blocks: fp16 d + 16 bytes of nibbles; low nibbles = elements 0-15, high = 16-31,
+    value (q - 8) * d) as float32, numpy order (reversed ne)."""
+    import numpy as np
+
+    n = int(np.prod(info["shape"], dtype=np.int64))
+    raw = np.memmap(path, dtype=np.uint8, mode="r", offset=info["offset"], shape=(n // 32 * 18,)).reshape(-1, 18)
+    d = raw[:, :2].copy().view(np.float16).astype(np.float32)
+    qs = raw[:, 2:]
+    q = np.concatenate([qs & 0x0F, qs >> 4], axis=1).astype(np.float32) - 8.0
+    return torch.from_numpy((q * d).reshape(list(reversed(info["shape"]))))
+
+
+MTP_NORMS = {"attn_norm.weight": "mtp.layers.0.input_layernorm.weight",
+             "post_attention_norm.weight": "mtp.layers.0.post_attention_layernorm.weight",
+             "attn_q_norm.weight": "mtp.layers.0.self_attn.q_norm.weight",
+             "attn_k_norm.weight": "mtp.layers.0.self_attn.k_norm.weight",
+             "nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+             "nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+             "nextn.shared_head_norm.weight": "mtp.norm.weight"}
+
+
+def seed_mtp_from_gguf(src: str, student, latents, layout: dict, say) -> str:
+    """bm-905: the MTP (nextn) head of a PrismML ``-mtp`` file seeds the student's MTP head: its Q4_0 matrices dequantized
+    into the MTP latents (the layout's direct mappings: rows / colperm), its F32 norms (RMSNorm stored +1) into the fp
+    params. PrismML's head is NOT Hadamard-rotated (absent from prism.hadamard.weight_names): refused otherwise."""
+    from .delta_seed import fp_to_hf, gguf_float
+    from .ternary import gguf_kv, gguf_tensor_index
+
+    index, _ = gguf_tensor_index(Path(src))
+    rot = set(gguf_kv(Path(src), keys=("prism.hadamard.weight_names",)).get("prism.hadamard.weight_names", []))
+    blk = sorted(g for g in index if g.startswith("blk.") and ".nextn." in g)
+    if not blk:
+        raise SystemExit(f"MTP_SEED_FAIL {src}: no nextn tensors")
+    nb = blk[0].split(".")[1]
+    names = sorted(g for g in index if g.startswith(f"blk.{nb}."))
+    if rot & set(names):
+        raise SystemExit(f"MTP_SEED_FAIL {src}: rotated MTP tensors {sorted(rot & set(names))[:4]}")
+    params = dict(student.named_parameters())
+    shift, n_lat, n_fp = {}, 0, 0
+    for g in names:
+        info, kind = index[g], ".".join(g.split(".")[2:])
+        if info["type"] == 2:
+            y = _gguf_q4_0(src, info)
+        elif info["type"] in (0, 1, 30):
+            y = gguf_float(src, info)
+        else:
+            raise SystemExit(f"MTP_SEED_FAIL {g}: type {info['type']} not handled")
+        if kind in MTP_NORMS:
+            e = {"gguf": g, "param": MTP_NORMS[kind], "fn": "+1", "rows": None, "colperm": None}
+        else:
+            t = layout["targets"].get(g)
+            if t is None or t.get("cls") != "mtp" or t["mapping"] != "direct":
+                raise SystemExit(f"MTP_SEED_FAIL {g}: layout target {t and t.get('mapping')}")
+            e = {"gguf": g, "param": t["src"], "fn": "id", "rows": t["rows"], "colperm": t["colperm"]}
+        lat, p = latents.get(e["param"]), params.get(e["param"])
+        if lat is None and p is None:
+            raise SystemExit(f"MTP_SEED_FAIL {g}: student has no parameter {e['param']}")
+        cur = lat.model_weight() if lat is not None else p.data
+        new = fp_to_hf(y, e, cur.cpu())
+        shift[kind] = round(float((new - cur.float().cpu()).abs().max()), 5)
+        if lat is not None:
+            lat.set_model_weight(new)
+            n_lat += 1
+        else:
+            p.data.copy_(new.to(p.device, p.dtype))
+            n_fp += 1
+    what = (f"{src}: MTP blk.{nb} {len(names)} tensors ({n_lat} latents, {n_fp} fp params) <- the file "
+            f"(max |file - model| per kind: {json.dumps(shift, sort_keys=True)})")
+    say(f"SEED_MTP_GGUF {what}")
+    return what
+
 def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> str:
     """Seed every non-ternary tensor a PrismML file has (norms, ssm_a / dt / conv1d / norm, small_proj) from it.
 
@@ -2575,6 +2651,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                          "another checkpoint (use a new --branch, or --allow-change load)")
     resume = a.load or (str(last_ck) if last_ck.exists() else "")
     if resume:  # full state: continue exactly where it stopped
+        if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: checkpoints before this fix lack the FROZEN fp params
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # load overwrites the saved ones
         ck = load_state(resume, latents, student, opt, ctl)
         check_resume_args(ck.get("args", {}), a, allow, resume)
         start, results = int(ck["step"]) + 1, ck.get("results", [])
@@ -2605,6 +2683,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl) -> None:
                                                          delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
             if a.init_fp_from_gguf:
                 origin["init_fp_from"] = seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)
+            if getattr(a, "init_mtp_from_gguf", ""):
+                origin["init_mtp_from"] = seed_mtp_from_gguf(a.init_mtp_from_gguf, student, latents, layout, say)
         elif bf16 and (meta["args"].get("teacher_gguf") or not same_model(meta["args"]["model"], a.model)):
             # another teacher: KL is the gap, not ~0. With --teacher-gguf the cache's --model only gave the tokenizer
             # (bm-889: the 31B GGUF cache carries the 26B student's dir there and would have failed the gate)
@@ -2880,6 +2960,8 @@ def phase_export(a) -> None:
         a.imatrix = "none"
     student, latents, fp_params, _, _ = build_student(a, layout)
     if a.load:
+        if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: a --train-classes checkpoint (before the save fix) lacks
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # its FROZEN fp params
         load_state(a.load, latents, student, None, weights_only=True)
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
         seed_latents(a.init_latents, latents, say, layout)
@@ -3082,6 +3164,8 @@ def main(argv=None) -> None:
     ap.add_argument("--init-delta-base", default="", help="with --init-from-gguf: stock base HF dir; every ternary "
                     "latent gets + alpha * fold(W_model - W_base) (delta seed, bm-905)")
     ap.add_argument("--init-delta-alpha", type=float, default=1.0, help="delta seed scale (with --init-delta-base)")
+    ap.add_argument("--init-mtp-from-gguf", default="", help="with --init-from-gguf: a PrismML -mtp GGUF whose MTP (nextn) head "
+                    "seeds the student's MTP head (Q4_0 dequantized, norms +1 inverted; bm-905)")
     ap.add_argument("--init-fp-from-gguf", action="store_true", help="with --init-from-gguf: every non-ternary tensor "
                     "the file has (norms, ssm_a/dt/conv1d/norm, small_proj) seeds the student too (embedding + MTP "
                     "stay the model's; bm-905)")
