@@ -39,8 +39,12 @@ layout as PTQ1_0 (same trits, same basis).
 
 ## Recipe
 
-KL to the teacher (`--loss kl --anchor-as-teacher`), trainable attention + linear_attn + all ternary latents
-(`--train-classes attention,linear_attn`, norms frozen), `--ternary-method top:86`, fp16 latents, MTP trained at
+KL to the teacher (`--loss kl --anchor-as-teacher`), **attention only**: `--train-classes attention,linear_attn` trains
+the attention (64 tensors, 1.68B) + linear-attention (144, 5.54B) latents and the MTP head (15, 0.42B); the MLP, token
+embedding, lm_head, norms and every other vector stay Bonsai 2.5's (the run's `TRAINABLE` line; the step-1350 GGUF
+holds them byte-identical to Ternary-Bonsai-2.5 PTQ1_0). The export log's `QAD_TRAINED` line lists the latent classes
+the checkpoint carries, not what was trained.
+Rest of the recipe: `--ternary-method top:86`, fp16 latents, MTP trained at
 weight 0.3, LR 1e-5 (fp 1e-5, min 1e-7, warmup 50), beta1 0, clip 1, 3268 updates of 2 rows (`--dp 2 --bs 1`
 = one process `--accum 2`, bit-identical on CPU, `omk_qad/tests/test_dp_cpu.py`) = 6536 of the cache's 6537 rows in
 cache order, refresh 4. Eval every 100 updates on the cache's held-out `eval.pt`.
