@@ -83,6 +83,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_grpo_merge_cpu.py": ("recovery",),  # omk-grpo env: no pytest, run as a module (bm-898)
     "test_runctl_cpu.py": ("runctl",),
     "test_gguf_score_cpu.py": ("gguf",),  # bm-921: GGUF vs the cache eval set (was a run-dir script)
+    "test_gguf_unmerge_cpu.py": ("gguf",),  # bm-921: qwen35 shared-input split (was runs/v6_kfac/scripts/v6_unmerge.py)
 }
 SUITE_DOC = {
     "loop": "loop adapter (recurrent depth) port of upstream MLX LoopedQwen38",

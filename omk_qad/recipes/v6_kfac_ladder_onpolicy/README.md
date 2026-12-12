@@ -35,9 +35,8 @@ Q6_K_L Q8_0. Results per tier (klk / top-1, rounding errors, wall times): omk `d
   omk-main has since added run control (`runctl.open_run`, b00fa2746) and Qwen3.5-MoE support (2138a0cd2); the rounding
   arithmetic of a dense model is unchanged.
 - Scorer: `history/step0_gguf_student_eval.py` (sha256 dadb2c843d15b7ae) = the arithmetic `omk_qad.gguf_score` was ported from.
-- `history/v6_unmerge.py`: the qwen35 shared-input split (byte slices of whole rows). **Gap:** to move into omk_qad.
+- `history/v6_unmerge.py`: the qwen35 shared-input split as ran; now `omk_qad.gguf_unmerge` (byte-identical output).
 
 ## Not in omk_qad yet
 
-- `unmerge` (history/v6_unmerge.py, run with the omnimergekit env for gguf-py).
 - Publishing (HF upload + hub sha check, ollama tiers): `ollama_publish_tiers.sh` lives in `/srv/ml/scripts` on bs2.
