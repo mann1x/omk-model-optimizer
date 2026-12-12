@@ -464,12 +464,16 @@ def open_run(run: str | Path, name: str, log=print, **fixed) -> tuple[RunLock, C
 
 
 def run_files(run: Path) -> tuple[Path, Path, Path]:
-    """(control, lock, state) of RUN: a run dir, a train --out dir (its newest stage dir), or a sidecar prefix.
+    """(control, lock, state) of RUN: a run or cache dir, a train --out dir (its newest stage dir), or a sidecar prefix.
 
     Sidecar = ``RUN.control`` / ``RUN.lock`` / ``RUN.state.json`` next to an output (omk_qad.replay's capture dir).
     """
     if (run / "control").exists() or (run / "state.json").exists():
-        return run / "control", run / "run.lock", run / "state.json"
+        # train / kfac / ... hold run.lock; ``train --phase cache`` holds cache.lock in the cache dir
+        lock = run / "run.lock"
+        if not lock.exists() and (run / "cache.lock").exists():
+            lock = run / "cache.lock"
+        return run / "control", lock, run / "state.json"
     stages = sorted((d for d in run.glob("stage*") if (d / "state.json").exists()),
                     key=lambda d: (d / "state.json").stat().st_mtime)
     if stages:

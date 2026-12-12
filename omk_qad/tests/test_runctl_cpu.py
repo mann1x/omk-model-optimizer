@@ -244,3 +244,33 @@ def test_runctl_resolves_run_dirs_stage_dirs_and_sidecars(tmp_path):
     assert run_files(out) == (Path(f"{out}.control"), Path(f"{out}.lock"), Path(f"{out}.state.json"))
     with pytest.raises(SystemExit, match="no omk_qad run here"):
         run_files(tmp_path / "nothing")
+
+
+def test_runctl_controls_a_cache_build_through_its_cache_lock(tmp_path):
+    """bm-921: ``train --phase cache`` holds ``<cache>/cache.lock`` (not run.lock): runctl must see it live."""
+    from omk_qad.runctl import run_files
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "control").write_text("run\n")
+    atomic_json(cache / "state.json", {"status": "running", "step": "cache"})
+    (cache / "cache.lock").write_text("")
+    assert run_files(cache)[1] == cache / "cache.lock"
+    cli = [sys.executable, "-m", "omk_qad.runctl"]
+    holder = subprocess.Popen([sys.executable, "-c", textwrap.dedent(f"""
+        import time
+        from pathlib import Path
+        from omk_qad.runctl import RunLock
+        lock = RunLock({str(cache / "cache.lock")!r}, "cache test")
+        ctl = Path({str(cache / "control")!r})
+        while ctl.read_text().strip() != "drain":
+            time.sleep(0.2)
+        """)])
+    try:
+        time.sleep(1.5)
+        subprocess.run([*cli, "drain", str(cache), "--wait"], capture_output=True, text=True, check=True, timeout=60)
+        assert holder.wait(timeout=30) == 0
+    finally:
+        holder.kill()
+    (cache / "run.lock").write_text("")  # a dir with both: run.lock wins (train / kfac runs)
+    assert run_files(cache)[1] == cache / "run.lock"
