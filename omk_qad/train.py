@@ -3423,7 +3423,7 @@ def phase_export(a) -> None:
                                delta_base=a.init_delta_base or None,
                                delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
         if a.init_fp_from_gguf:
-            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say, exact=False)
     if a.out_hf:  # bm-920: the student as a plain HF checkpoint (served weights), instead of a GGUF
         from .recovery import export_dense
 
