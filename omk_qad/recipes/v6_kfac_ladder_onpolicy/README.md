@@ -28,10 +28,12 @@ Q6_K_L Q8_0. Results per tier (klk / top-1, rounding errors, wall times): omk `d
 
 ## As ran (history/)
 
-- `v6l_env.sh` + `v6_env.sh` (tier flags, tool paths), `v6l_tier.sh` (one tier), `v6l_lane.sh` (the tier loop),
+- `v6l_env.sh` + `v6_env.sh` (tier flags, tool paths), `v6l_tier.sh` (one tier; the final version: the first tier, Q4_K_M,
+  ran an earlier edit of it, not kept), `v6l_lane.sh` (the tier loop),
   `v6l_prep.sh` (BF16 re-convert + factor download), `v6l_publish_tier.sh` (HF replace + ollama via the canonical
   `ollama_publish_tiers.sh`).
-- Code: bs2 `code/omk-v6attn` = git **a06774c7b** (`kfac_round.py` byte-identical; `kfac.py` differs only by formatting).
+- Code: bs2 `code/omk-v6attn` = branch **asran/omk-v6attn** (3bf358490, its exact `omk_qad/` tree); `kfac_round.py` there
+  is byte-identical to a06774c7b, `kfac.py` differs from it only by formatting.
   omk-main has since added run control (`runctl.open_run`, b00fa2746) and Qwen3.5-MoE support (2138a0cd2); the rounding
   arithmetic of a dense model is unchanged.
 - Scorer: `history/step0_gguf_student_eval.py` (sha256 dadb2c843d15b7ae) = the arithmetic `omk_qad.gguf_score` was ported from.
