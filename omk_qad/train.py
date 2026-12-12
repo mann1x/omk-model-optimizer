@@ -2174,7 +2174,7 @@ STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 # Settings that do not change what a run computes: they may differ between the segments of one run.
 RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "save_every", "save_minutes", "snapshot_every",
-                "background_save", "ternary_type",
+                "background_save", "ternary_type", "export_device",
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
                 "llama_cpp", "teacher_gguf_bin", "teacher_ngl", "teacher_ubatch", "cache_bs", "gguf", "out_hf",
                 "loss_chunk", "eval_set",  # an eval set only measures: a run may gain one on resume

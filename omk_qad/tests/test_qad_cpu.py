@@ -1526,3 +1526,16 @@ def test_move_metrics_measure_the_served_change(setup):
     for lat in full.values():
         lat.served()
     assert fq.move_metrics(ctl) == {}
+
+
+def test_export_and_save_options_are_not_part_of_a_runs_identity():
+    """Options that only change how a run saves or exports never enter train_identity (bm-905 2026-12-12).
+
+    --export-device was not a runtime arg, so a resume under the code that added it was refused
+    (export_device: None -> ''). train_identity keeps every arg NOT in RUNTIME_ARGS.
+    """
+    from omk_qad.train import RUNTIME_ARGS
+
+    for k in ("export_device", "ternary_type", "background_save", "save_minutes", "save_every", "snapshot_every",
+              "snapshot_keep", "eval_every"):
+        assert k in RUNTIME_ARGS, k
