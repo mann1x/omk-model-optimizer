@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""K-FAC curvature of a decoder text model, collected in passes over cached windows.
-
-Gemma-4 MoE, or a dense / hybrid one with ``--dense`` (Qwen3.5-3.8 qwen3_5); bm-895, dense-only path 2026-11-27 for
-OmniMerge v6.
+"""K-FAC curvature of a decoder text model (Gemma-4 MoE, or a dense / hybrid one with ``--dense``: Qwen3.5-3.8
+qwen3_5), collected in passes over cached windows (bm-895; dense-only path 2026-11-27 for OmniMerge v6).
 
 Around the BF16 weights W0 a distillation student equals its teacher, so the loss gradient is ~0 and, for any
 quantization Δ = Q(W) − W0, ``L ≈ ½ Δᵀ H Δ``. Per linear layer H is approximated by Kronecker factors
@@ -671,8 +669,7 @@ def main(argv=None) -> None:
         print(f"KFAC_MATCH {a.match_factors}: same model, cache, rows, windows, seed and cut", flush=True)
     need = a.probe_grow or a.windows  # a probe reads its own N windows
     if need > len(rows.rows):
-        what = "--probe-grow" if a.probe_grow else "--windows"
-        raise SystemExit(f"KFAC_FAIL {what} {need} > {len(rows.rows)} cached rows")
+        raise SystemExit(f"KFAC_FAIL {'--probe-grow' if a.probe_grow else '--windows'} {need} > {len(rows.rows)} cached rows")
 
     device = torch.device(a.device)
     model, _ = load_text_causal_lm(a.model, str(device), torch.bfloat16)
@@ -739,8 +736,7 @@ def main(argv=None) -> None:
                 dt = time.time() - t0
                 print(f"KFAC pass {gi + 1}/{len(groups)} layers {group} window {w + 1}/{a.windows} "
                       f"{dt / (w + 1):.2f}s/window scored {scored} "
-                      f"mem {(torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0) / 2**30:.1f}GiB",
-                      flush=True)
+                      f"mem {(torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0) / 2**30:.1f}GiB", flush=True)
         attach(layers, {})
         for j, acc in accs.items():
             info = _save_layer(acc, out / f"layer_{j:02d}.pt",

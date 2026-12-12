@@ -5,7 +5,7 @@
 * the dense gate/up/down gradient hooks reproduce autograd: Σ_t g_t x_tᵀ == dL/dW for gate_proj, up_proj, down_proj;
 * a dense-only LayerAcc saves the dense_* factors (and no expert keys) that kfac_round's ``dense`` stems read.
 """
-# ruff: noqa: D103
+# ruff: noqa: D103, N806
 
 import pytest
 import torch
@@ -59,7 +59,7 @@ def test_dense_instrumented_logits_equal_original():
 
 
 @pytest.mark.parametrize("li", [0, 3])  # a linear-attention layer and the full-attention one
-def test_dense_g_matches_autograd_gradient(li):
+def test_dense_G_matches_autograd_gradient(li):
     m = tiny(2)
     x = torch.randint(0, 128, (1, 20))
     role = torch.ones(1, 20, dtype=torch.int8)

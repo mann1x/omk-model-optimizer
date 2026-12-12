@@ -419,13 +419,26 @@ def token_roles(tok, text: str, roles: np.ndarray) -> tuple[list[int], np.ndarra
     """Token ids of ``text`` and each token's role (highest-priority role among its characters)."""
     enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
     ids = enc["input_ids"]
-    if tok.decode(ids) != text:
-        raise ValueError("tokenization does not round-trip the rendered text")
     out = np.zeros(len(ids), np.int8)
     for t, (s, e) in enumerate(enc["offset_mapping"]):
         if e > s:
             r = roles[s:e]
             out[t] = r[PRIORITY[r].argmax()]
+    if tok.decode(ids) != text:
+        # v6 2026-12-02: tool output holding binary (an agent cat'ing a file) is Unicode-normalised by the tokenizer
+        # ("A" + U+0300 -> "À"), exactly as the server tokenised it. Only SCORED text must round-trip: every run of
+        # scored tokens must decode to its own characters, else the char <-> token role map would be wrong.
+        off, t, n = enc["offset_mapping"], 0, len(ids)
+        while t < n:
+            if out[t] <= 0:
+                t += 1
+                continue
+            u = t
+            while u + 1 < n and out[u + 1] > 0:
+                u += 1
+            if tok.decode(ids[t: u + 1]) != text[off[t][0]: off[u][1]]:
+                raise ValueError("tokenization does not round-trip the scored text")
+            t = u + 1
     return ids, out
 
 
@@ -546,7 +559,7 @@ def build(tok, rows, seq: int, stride: int, code_args=CODE_ARGS, history: str = 
         for k, (text, roles) in enumerate(items):
             try:
                 ids, troles = token_roles(tok, text, roles)
-            except ValueError:  # a text this tokenizer does not round-trip (the id <-> char map would be wrong)
+            except ValueError:  # a text this tokenizer does not round-trip (an id <-> char map would be wrong): refuse it
                 stats["refused_roundtrip"] = stats.get("refused_roundtrip", 0) + 1
                 continue
             add(f"{row.get('id', stats['rows'])}/s{k}", ids, troles)
@@ -803,6 +816,84 @@ def build_capture(tok, items, seq: int, stride: int, server_kwargs: dict, code_a
     return out, stats
 
 
+def _same_request(a: dict, b: dict) -> bool:
+    """Two request bodies that ask the same thing (a retry): same messages and tools."""
+    return a.get("messages") == b.get("messages") and a.get("tools") == b.get("tools")
+
+
+def build_trajectory(tok, items, seq: int, stride: int, server_kwargs: dict, code_args=CODE_ARGS, pack: bool = False):
+    """``--trajectory``: one example per prefix CHAIN of a session instead of one per request.
+
+    Requests of one session (``<session>/``) are taken in send order. A run of consecutive requests with the same
+    body (messages + tools) is a retry (a failed stream, or an SDK compaction call answered again after its output
+    was rejected): only the LAST of the run is kept, the others are counted (``retry_dropped``). Request k+1
+    continues request k's chain when request k's render (prompt + generated turn) is a string prefix of request
+    k+1's render, i.e. the template showed the model its own turn verbatim; the chain is then rendered once (its last
+    request) with the scored characters of every request laid onto it, and windowed with ``stride`` like any long
+    example, so every generated token is scored once with at least ``seq - stride`` tokens of context. A request whose
+    render does not continue the chain (a compaction call, a changed tool list) starts a new chain.
+    """
+    stats = {"requests": 0, "examples": 0, "chains": 0, "chained_requests": 0, "retry_dropped": 0, "cut": 0,
+             "windows": 0, "code_args_not_found": 0, "loop_spans_not_found": 0, "refused": {},
+             "tokens_by_role": [0] * N_ROLES}
+    pad = tok.pad_token_id if tok.pad_token_id is not None else 0
+    out, packer = [], (Packer(seq, pad) if pack else None)
+
+    def emit(done):
+        for name, x, r in done:
+            out.append({"id": name, "ids": x, "role": r.tolist()})
+            for q in range(N_ROLES):
+                stats["tokens_by_role"][q] += int((r == q).sum())
+
+    def close(chain):
+        if not chain:
+            return
+        name, last = chain[-1][0], chain[-1][1]
+        u = np.zeros(len(last), np.int8)
+        for _, text, roles in chain:
+            u[: len(roles)] = np.where(PRIORITY[roles] > PRIORITY[u[: len(roles)]], roles, u[: len(roles)])
+        try:
+            ids, troles = token_roles(tok, last, u)
+        except ValueError:
+            stats["refused"]["no_roundtrip"] = stats["refused"].get("no_roundtrip", 0) + len(chain)
+            return
+        stats["chains"] += 1
+        stats["chained_requests"] += len(chain)
+        if packer is not None and len(ids) <= seq:
+            emit(packer.add(name, ids, troles))
+        else:
+            emit([(f"{name}/w{w}", x, r) for w, (x, r) in enumerate(windows(ids, troles, seq, stride, pad))])
+
+    sessions: dict = {}
+    for rid, req, resp, spans in items:
+        sessions.setdefault(str(Path(rid).parent), []).append((rid, req, resp, spans))
+    for sess in sorted(sessions):
+        reqs = sessions[sess]
+        keep = [x for i, x in enumerate(reqs)
+                if not (i + 1 < len(reqs) and _same_request(x[1]["body"], reqs[i + 1][1]["body"]))]
+        stats["retry_dropped"] += len(reqs) - len(keep)
+        stats["requests"] += len(reqs)
+        chain, prev = [], None
+        for rid, req, resp, spans in keep:
+            got = render_captured(tok, req["body"], resp, spans, server_kwargs, code_args, stats)
+            if isinstance(got, str):
+                stats["refused"][got] = stats["refused"].get(got, 0) + 1
+                continue
+            text, roles = got
+            stats["examples"] += 1
+            stats["cut"] += int(not resp.get("complete", False) or parse_response(resp["body"])[1] not in FINISHED)
+            if prev is not None and text.startswith(prev):
+                chain.append((rid, text, roles))
+            else:
+                close(chain)
+                chain = [(rid, text, roles)]
+            prev = text
+        close(chain)
+    emit(packer.flush() if packer is not None else [])
+    stats["windows"] = len(out)
+    return out, stats
+
+
 def main() -> None:
     """CLI entry point."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -838,6 +929,8 @@ def main() -> None:
                     "(an SFT corpus's per-document cap); 0 = whole")
     ap.add_argument("--verify-server", help="--capture: llama-server URL; refuse examples whose /apply-template "
                     "prompt differs from the builder's render (answers cached in <out>.verify.jsonl)")
+    ap.add_argument("--trajectory", action="store_true", help="--capture: one example per prefix chain of a session "
+                    "(retries dropped, see build_trajectory) instead of one per request")
     ap.add_argument("--allow-live-capture", action="store_true", help="--capture: build from a capture dir that "
                     "a replay generate still holds or did not finish (a partial dataset)")
     a = ap.parse_args()
@@ -858,7 +951,13 @@ def main() -> None:
         items = read_capture(Path(a.capture), Path(a.loop_spans) if a.loop_spans else None, a.loop_lead_chars,
                              a.loop_drop_code_detector)
         verify = (TemplateVerifier(a.verify_server, Path(a.out + ".verify.jsonl")) if a.verify_server else None)
-        out, stats = build_capture(tok, items, a.seq, stride, json.loads(a.template_kwargs), code_args, verify, a.pack)
+        if a.trajectory:
+            if verify is not None:
+                raise SystemExit("--trajectory does not take --verify-server (chains are checked by render prefix)")
+            out, stats = build_trajectory(tok, items, a.seq, stride, json.loads(a.template_kwargs), code_args, a.pack)
+        else:
+            out, stats = build_capture(tok, items, a.seq, stride, json.loads(a.template_kwargs), code_args, verify,
+                                       a.pack)
     else:
         rows = [json.loads(ln) for ln in Path(a.inp).open() if ln.strip()]
         for m in (m for r in rows for m in r.get("messages") or []):
