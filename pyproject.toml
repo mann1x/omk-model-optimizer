@@ -198,6 +198,8 @@ managed = true
 target-version = "py310"
 line-length = 100        # Line length limit for code
 fix = true
+# recipes/*/history/ = verbatim copies of the scripts a release ran with: never linted, never auto-fixed (bm-921)
+extend-exclude = ["omk_qad/recipes/*/history/"]
 
 [tool.ruff.format]
 # Like Black, respect magic trailing commas.
