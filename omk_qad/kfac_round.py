@@ -35,7 +35,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -506,68 +505,6 @@ def flush_payloads(out_path: str, close: bool = False) -> None:
             del r
 
 
-CACHE_VERSION = 1  # bump when the rounding of a tensor changes (method, encoder, factor use): old entries stop matching
-
-
-def _file_id(path: str, full_hash: bool = False) -> str:
-    """Identity of an input file: sha256 of its bytes (small files) or path + size + mtime (the 88 GB factor dirs)."""
-    p = Path(path)
-    if full_hash:
-        h = hashlib.sha256()
-        with open(p, "rb") as f:
-            for blk in iter(lambda: f.read(1 << 24), b""):
-                h.update(blk)
-        return h.hexdigest()
-    st = p.stat()
-    return f"{p.resolve()}:{st.st_size}:{int(st.st_mtime)}"
-
-
-def cache_scope(a, fdir: Path) -> tuple[str, dict]:
-    """Hash of everything a tensor's rounding depends on except (layer, stem, type): factors, W0, imatrix, method knobs.
-
-    Each layer's factors are collected once at W0 and every tensor is rounded against its own factors only (no layer
-    sees another layer's quantized output), so the payload of (layer, stem, type) is the same in every ladder tier that
-    carries that tensor at that type: a tier re-uses what an earlier tier already rounded (owner 2026-12-05 10:21).
-    """
-    ident = {"v": CACHE_VERSION, "factors_meta": _file_id(str(fdir / "meta.json"), True),
-             "factors_dir": str(fdir.resolve()),
-             "base": _file_id(a.base), "imatrix": _file_id(a.imatrix, True), "method": a.method, "damp": a.damp,
-             "ste": a.ste, "lr": a.lr, "llama_cpp": str(a.llama_cpp)}
-    return hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16], ident
-
-
-def cache_get(cdir: Path | None, j: int, stem: str, qt: str, fdir: Path):
-    """(payload, out_j, acc) of a cached (layer, stem, type), or None. The layer's factor file must be unchanged."""
-    if cdir is None:
-        return None
-    meta = cdir / f"L{j:02d}.{stem}.{qt}.json"
-    if not meta.exists():
-        return None
-    m = json.loads(meta.read_text())
-    if m.get("factor_file") != _file_id(str(fdir / f"layer_{j:02d}.pt")):
-        return None
-    payload = np.load(cdir / f"L{j:02d}.{stem}.{qt}.npy")
-    if hashlib.sha256(payload.tobytes()).hexdigest() != m["payload_sha256"]:
-        raise SystemExit(f"KFACR_FAIL cache entry L{j:02d}.{stem}.{qt} is corrupt (payload sha256 mismatch)")
-    return payload, m["out_j"], m["acc"]
-
-
-def cache_put(cdir: Path | None, j: int, stem: str, qt: str, fdir: Path, payload: np.ndarray, out_j: dict,
-              acc: dict) -> None:
-    """Store a rounded (layer, stem, type): payload .npy first, then the .json that makes it visible (atomic)."""
-    if cdir is None:
-        return
-    key = f"L{j:02d}.{stem}.{qt}"  # explicit names: Path.with_suffix would eat ".{qt}" as an extension
-    tmp = cdir / f"{key}.tmp.npy"
-    np.save(tmp, payload)
-    os.replace(tmp, cdir / f"{key}.npy")
-    m = {"factor_file": _file_id(str(fdir / f"layer_{j:02d}.pt")),
-         "payload_sha256": hashlib.sha256(payload.tobytes()).hexdigest(), "out_j": out_j, "acc": acc}
-    tj = cdir / f"{key}.tmp.json"
-    tj.write_text(json.dumps(m))
-    os.replace(tj, cdir / f"{key}.json")
-
-
 def parse_layers(spec: str, avail: list[int]) -> list[int]:
     """``all`` or ``0,3,15-17`` → the layers to process, restricted to those with a factor file."""
     if spec == "all":
@@ -605,10 +542,6 @@ def main(argv=None) -> None:
                     "re-encoding it block by block reproduces the payload -- the seed of a QAD that starts at this "
                     "rounding instead of W0 (bm-892)")
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--cache", default="", help="directory of rounded (layer, stem, type) payloads shared by the "
-                    "tiers of a ladder: a tensor already rounded at this type with the same factors / W0 / imatrix / "
-                    "method is re-used instead of re-rounded (scoped by a hash of those inputs; not with "
-                    "--save-latents / --experts)")
     ap.add_argument("--control", default="", help="run-control file (run | pause | drain, or SIGUSR2 / SIGUSR1 / "
                     "SIGTERM): checked between layers. With --out the work goes to OUT.partial plus a per-layer "
                     "progress file OUT.partial.json, so a drained or killed run relaunched with the same command "
@@ -641,17 +574,6 @@ def main(argv=None) -> None:
         if a.experts:
             raise SystemExit("KFACR_FAIL --experts is a smoke option; no --out with it")
     imat = load_imatrix(a.imatrix, layers, stems)
-    cdir = None
-    if a.cache:
-        if a.save_latents or a.experts:
-            raise SystemExit("KFACR_FAIL --cache cannot be combined with --save-latents or --experts")
-        scope, scope_ident = cache_scope(a, fdir)
-        cdir = Path(a.cache) / scope
-        cdir.mkdir(parents=True, exist_ok=True)
-        if not (cdir / "scope.json").exists():
-            (cdir / "scope.json").write_text(json.dumps(scope_ident, indent=1))
-        print(f"KFACR_CACHE {cdir} ({len(list(cdir.glob('L*.json')))} entries)", flush=True)
-    n_hit = 0
     hfw = None
     if any(st in ATTN_STEMS for st in stems):
         hfw = HfWeights(json.loads((fdir / "meta.json").read_text())["args"]["model"])
@@ -707,34 +629,13 @@ def main(argv=None) -> None:
                   flush=True)
             sys.exit(75)
         lstems = [st for st in stems if (j, st) in qtypes]  # a hybrid layer has one attention kind
-        hits = {st: cache_get(cdir, j, st, qtypes[(j, st)], fdir) for st in lstems}
-        fac = None
-        if any(h is None for h in hits.values()):  # the factors are loaded only when something is left to round
-            fac = factors_of(fdir / f"layer_{j:02d}.pt", device, [st for st in lstems if hits[st] is None])
-            if int(fac["meta"]["scored"]) != int(n_scored):
-                raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
+        fac = factors_of(fdir / f"layer_{j:02d}.pt", device, lstems)
+        if int(fac["meta"]["scored"]) != int(n_scored):
+            raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
         rep["per_layer"][j] = {"stems": {}}
         for stem in lstems:
             t0 = time.time()
             qt = qtypes[(j, stem)]
-            if hits[stem] is not None:
-                payload, out_j, acc = hits[stem]
-                if ref is not None and payload.size != ref_payload(ref, j, qt, stem).size:
-                    raise SystemExit(f"KFACR_FAIL cached L{j:02d}.{stem}.{qt} has {payload.size} bytes, --ref "
-                                     f"{ref_payload(ref, j, qt, stem).size}")
-                out_j = dict(out_j, cached=True)
-                rep["per_layer"][j]["stems"][stem] = out_j
-                if stem == STEM:
-                    rep["per_layer"][j].update(out_j)
-                for k in tot:
-                    for i in range(3):
-                        tot[k][i] += acc[k][i]
-                        tot_stem[stem][k][i] += acc[k][i]
-                if a.out:
-                    write_payload(work, j, payload, stem)
-                n_hit += 1
-                print(f"KFACR_LAYER {j} {stem} {qt} cached final {out_j['final']['kfac']:.5f}", flush=True)
-                continue
             a_key, g_key, routed = STEMS[stem]
             merged, part = SPLIT_OF.get(stem, (stem, None))
             w0_all = torch.from_numpy(merged_rows(base, j, merged))  # [E, R, C] float32 (dense: [R, C])
@@ -825,11 +726,8 @@ def main(argv=None) -> None:
                 for i in range(3):
                     tot[k][i] += acc[k][i]
                     tot_stem[stem][k][i] += acc[k][i]
-            payload = np.concatenate(payloads)
             if a.out:
-                write_payload(work, j, payload, stem)
-            if refp is None or match == n_exp:  # never cache a tensor whose encoder check failed
-                cache_put(cdir, j, stem, qt, fdir, payload, out_j, acc)
+                write_payload(work, j, np.concatenate(payloads), stem)
             if lat_out is not None:
                 Path(a.save_latents).mkdir(parents=True, exist_ok=True)
                 lp = Path(a.save_latents) / (f"layer_{j:02d}.pt" if stem == STEM else f"layer_{j:02d}.{stem}.pt")
@@ -864,8 +762,6 @@ def main(argv=None) -> None:
         flush_payloads(work, close=True)
         os.replace(work, a.out)  # complete: OUT appears only now
         prog_path.unlink(missing_ok=True)
-    if cdir is not None:
-        print(f"KFACR_CACHE_HITS {n_hit} tensors re-used from {cdir}", flush=True)
     print(f"KFACR_DONE {len(layers)} layers {time.time() - t_all:.0f}s kfac rtn {r:.5f} final {f:.5f} "
           f"({f / max(r, 1e-30):.3f}x) out {a.out}", flush=True)
 

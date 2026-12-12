@@ -138,8 +138,7 @@ def stamp_imatrix_kv(writer, imatrix: dict | None, gguf) -> dict | None:
     datasets, chunks, entries = list(imatrix.get("datasets") or []), imatrix.get("chunk_count"), None
     if p.suffix == ".gguf" and p.is_file():
         r = gguf.GGUFReader(str(p))
-        names = {t.name.rsplit(".", 1)[0] for t in r.tensors
-                 if t.name.rsplit(".", 1)[-1] in ("in_sum2", "counts", "in_sum")}
+        names = {t.name.rsplit(".", 1)[0] for t in r.tensors if t.name.rsplit(".", 1)[-1] in ("in_sum2", "counts", "in_sum")}
         entries = len(names)
         f = r.fields.get("imatrix.datasets")
         if f is not None and not datasets:
@@ -355,11 +354,10 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     file_type_read = None if ft is None else int(ft.parts[ft.data[0]][0])
     if imatrix_kv is not None:  # bm-903: the quantize.imatrix KVs must read back as written
         for k, v in imatrix_kv.items():
-            if (k == "dataset" and not v) or (k == "chunks_count" and not v):
+            if k == "dataset" and not v or k == "chunks_count" and not v:
                 continue
             f = reader.fields.get(f"quantize.imatrix.{k}")
-            got = None if f is None else (bytes(f.parts[f.data[0]]).decode() if isinstance(v, str)
-                                          else int(f.parts[f.data[0]][0]))
+            got = None if f is None else (bytes(f.parts[f.data[0]]).decode() if isinstance(v, str) else int(f.parts[f.data[0]][0]))
             if got != v:
                 raise SystemExit(f"EXPORT VERIFY FAILED: quantize.imatrix.{k} {got!r} != {v!r}")
     bad, wrong_type, checked = [], [], 0
