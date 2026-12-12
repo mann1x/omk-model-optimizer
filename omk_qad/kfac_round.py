@@ -36,7 +36,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -62,7 +64,8 @@ STEMS = {
     "ffn_down": ("dense_down_A", "dense_down_G", False),
 }
 STEM_SETS = {"gate_up": ["ffn_gate_up_exps"], "routed": ["ffn_gate_up_exps", "ffn_down_exps"], "all": list(STEMS),
-             "down_dense": ["ffn_down_exps", "ffn_gate", "ffn_up", "ffn_down"]}  # on top of a gate_up-rounded --ref
+             "down_dense": ["ffn_down_exps", "ffn_gate", "ffn_up", "ffn_down"],  # on top of a gate_up-rounded --ref
+             "dense": ["ffn_gate", "ffn_up", "ffn_down"]}  # a dense / hybrid model (Qwen3.5-3.8 qwen35): no experts
 METHODS = ("rtn", "gptq")
 # Encoded by libggml (ggml_quantize_chunk, the code llama-quantize runs); need --llama-cpp: IQ1_S / IQ1_M only.
 # Every other llama.cpp type a published ladder puts on an MLP tensor has a project CUDA kernel, byte-identical to
@@ -395,6 +398,10 @@ def main(argv=None) -> None:
                     "re-encoding it block by block reproduces the payload -- the seed of a QAD that starts at this "
                     "rounding instead of W0 (bm-892)")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--control", default="", help="run-control file (run | pause | drain, or SIGUSR2 / SIGUSR1 / "
+                    "SIGTERM): checked between layers. With --out the work goes to OUT.partial plus a per-layer "
+                    "progress file OUT.partial.json, so a drained or killed run relaunched with the same command "
+                    "resumes at the first unfinished layer; OUT appears only when every layer is done")
     a = ap.parse_args(argv)
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -431,16 +438,49 @@ def main(argv=None) -> None:
     print(f"KFACR_START {a.qtype} {a.method}{f'+ste{a.ste}' if a.ste else ''} stems {stems} layers {layers} "
           f"factors {fdir} "
           f"ref {a.ref} out {a.out}", flush=True)
-    if a.out:
-        t0 = time.time()
-        shutil.copyfile(a.ref, a.out)
-        print(f"copied {a.ref} -> {a.out} in {time.time() - t0:.0f}s", flush=True)
     t_all = time.time()
     tot = {"rtn": [0.0, 0.0, 0.0], a.method: [0.0, 0.0, 0.0], "final": [0.0, 0.0, 0.0]}
     tot_stem = {st: {k: [0.0, 0.0, 0.0] for k in tot} for st in stems}
+    work = a.out + ".partial" if a.out else None  # resumable: per-layer progress beside it, renamed to OUT at the end
+    prog_path = Path(work + ".json") if work else None
+    ident = {k: str(getattr(a, k)) for k in ("factors", "base", "imatrix", "qtype", "ref", "stems", "method", "damp",
+                                              "ste", "lr", "layers")}
+    done: set[int] = set()
+    if work and Path(work).exists() and prog_path.exists():
+        prog = json.loads(prog_path.read_text())
+        if prog.get("identity") != ident:
+            raise SystemExit(f"KFACR_FAIL {work} belongs to another run: {prog.get('identity')} != {ident}")
+        done = {int(j) for j in prog["done"]}
+        rep["per_layer"] = {int(k): v for k, v in prog["per_layer"].items()}
+        tot, tot_stem = prog["tot"], prog["tot_stem"]
+        print(f"KFACR_RESUME {len(done)}/{len(layers)} layers already in {work}", flush=True)
+    elif work:
+        t0 = time.time()
+        shutil.copyfile(a.ref, work)
+        print(f"copied {a.ref} -> {work} in {time.time() - t0:.0f}s", flush=True)
+    ctl = None
+    if a.control:
+        from .runctl import Control as RunControl
+
+        ctl = RunControl(a.control, name=f"kfac_round {Path(a.out or a.qtype).name}",
+                         log=lambda m: print(m, flush=True))
+
+    def save_progress() -> None:
+        if not work:
+            return
+        flush_payloads(work)  # the layer's tensors reach the disk before the progress file claims them
+        tmp = prog_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"identity": ident, "done": sorted(done), "per_layer": rep["per_layer"],
+                                   "tot": tot, "tot_stem": tot_stem}))
+        os.replace(tmp, prog_path)
+
     for j in layers:
-        if a.out:
-            flush_payloads(a.out)  # the previous layer's tensors reach the disk (0.5 s; a re-open was 17 s)
+        if j in done:
+            continue
+        if ctl is not None and ctl.boundary() == "drain":
+            print(f"KFACR_DRAINED {len(done)}/{len(layers)} layers in {work}; relaunch the same command to resume",
+                  flush=True)
+            sys.exit(75)
         fac = factors_of(fdir / f"layer_{j:02d}.pt", device, stems)
         if int(fac["meta"]["scored"]) != int(n_scored):
             raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
@@ -515,7 +555,7 @@ def main(argv=None) -> None:
                     tot[k][i] += acc[k][i]
                     tot_stem[stem][k][i] += acc[k][i]
             if a.out:
-                write_payload(a.out, j, np.concatenate(payloads), stem)
+                write_payload(work, j, np.concatenate(payloads), stem)
             if lat_out is not None:
                 Path(a.save_latents).mkdir(parents=True, exist_ok=True)
                 lp = Path(a.save_latents) / f"layer_{j:02d}.pt"
@@ -535,6 +575,8 @@ def main(argv=None) -> None:
             del w0_all
         del fac
         torch.cuda.empty_cache()
+        done.add(j)
+        save_progress()
     rep["total"] = {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in tot.items()}
     rep["total_by_stem"] = {st: {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in ts.items()}
                             for st, ts in tot_stem.items()}
@@ -545,7 +587,9 @@ def main(argv=None) -> None:
         Path(a.report).write_text(json.dumps(rep, indent=1))
     r, f = rep["total"]["rtn"]["kfac"], rep["total"]["final"]["kfac"]
     if a.out:
-        flush_payloads(a.out, close=True)
+        flush_payloads(work, close=True)
+        os.replace(work, a.out)  # complete: OUT appears only now
+        prog_path.unlink(missing_ok=True)
     print(f"KFACR_DONE {len(layers)} layers {time.time() - t_all:.0f}s kfac rtn {r:.5f} final {f:.5f} "
           f"({f / max(r, 1e-30):.3f}x) out {a.out}", flush=True)
 

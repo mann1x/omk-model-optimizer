@@ -77,20 +77,24 @@ class Collector:
             self._bases[width] = HadamardBasis(width, block=self.block)
         return self._bases[width]
 
+    CHUNK = 8192
+
     def _add(self, name: str, x: torch.Tensor, expert: int, n_expert: int) -> None:
         x = x.detach().reshape(-1, x.shape[-1])
-        xd = x.double()
         if name not in self.sums:
             self.sums[name] = torch.zeros(n_expert, x.shape[-1], dtype=torch.float64, device=x.device)
             self.counts[name] = torch.zeros(n_expert, dtype=torch.int64, device=x.device)
             if name in self.folded:
                 self.fsums[name] = torch.zeros(n_expert, x.shape[-1], dtype=torch.float64, device=x.device)
-        self.sums[name][expert] += xd.square().sum(0)
         self.counts[name][expert] += x.shape[0]
-        if name in self.folded:
-            perm = self.folded[name][0]
-            xf = x.float()[:, perm.to(x.device)] if perm is not None else x.float()
-            self.fsums[name][expert] += self.basis(x.shape[-1]).fold(xf).double().square().sum(0)
+        # row chunks: a 4 x 16k cache batch of a 17k-wide input is 8.5 GiB as float64 (v6 cache OOM 2026-11-28)
+        perm = self.folded[name][0] if name in self.folded else None
+        for i in range(0, x.shape[0], self.CHUNK):
+            xc = x[i : i + self.CHUNK]
+            self.sums[name][expert] += xc.double().square().sum(0)
+            if name in self.folded:
+                xf = xc.float()[:, perm.to(x.device)] if perm is not None else xc.float()
+                self.fsums[name][expert] += self.basis(x.shape[-1]).fold(xf).double().square().sum(0)
 
     def _linear_hook(self, name: str):
         def hook(module, args):

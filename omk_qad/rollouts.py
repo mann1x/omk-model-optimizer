@@ -544,7 +544,11 @@ def build(tok, rows, seq: int, stride: int, code_args=CODE_ARGS, history: str = 
                 except NotPrefixError:  # noqa: PERF203 (refuse one segment, keep the others)
                     stats["refused_not_prefix"] += 1
         for k, (text, roles) in enumerate(items):
-            ids, troles = token_roles(tok, text, roles)
+            try:
+                ids, troles = token_roles(tok, text, roles)
+            except ValueError:  # a text this tokenizer does not round-trip (an id <-> char map would be wrong): refuse it
+                stats["refused_roundtrip"] = stats.get("refused_roundtrip", 0) + 1
+                continue
             add(f"{row.get('id', stats['rows'])}/s{k}", ids, troles)
     emit(packer.flush() if packer is not None else [])
     stats["windows"] = len(out)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""K-FAC curvature of a Gemma-4 MoE text model, collected in passes over cached windows (bm-895).
+"""K-FAC curvature of a decoder text model (Gemma-4 MoE, or a dense / hybrid one with ``--dense``: Qwen3.5-3.8
+qwen3_5), collected in passes over cached windows (bm-895; dense-only path 2026-11-27 for OmniMerge v6).
 
 Around the BF16 weights W0 a distillation student equals its teacher, so the loss gradient is ~0 and, for any
 quantization Δ = Q(W) − W0, ``L ≈ ½ Δᵀ H Δ``. Per linear layer H is approximated by Kronecker factors
@@ -70,11 +71,15 @@ class LayerAcc:
         'void' positions whose linearisation predicts an impossible loss change (bm-895, 2026-11-15). A and n are
         untouched (< 1 % of the rows).
         """
-        e, h, i = experts.num_experts, experts.hidden_dim, experts.intermediate_dim
         z = lambda *s: torch.zeros(*s, dtype=torch.float32, device=device)  # noqa: E731
-        self.f = {"gu_A": z(e, h, h), "gu_G": z(e, 2 * i, 2 * i), "dn_A": z(e, i, i),
-                  "dn_G": z(e, h, h) if down_g == "full" else z(e, h)}
-        self.n = torch.zeros(e, dtype=torch.float64)
+        if experts is not None:
+            e, h, i = experts.num_experts, experts.hidden_dim, experts.intermediate_dim
+            self.f = {"gu_A": z(e, h, h), "gu_G": z(e, 2 * i, 2 * i), "dn_A": z(e, i, i),
+                      "dn_G": z(e, h, h) if down_g == "full" else z(e, h)}
+            self.n = torch.zeros(e, dtype=torch.float64)
+        else:  # dense-only layer (no MoE block): the dense MLP factors alone
+            self.f = {}
+            self.n = torch.zeros(0, dtype=torch.float64)
         self.down_g = down_g
         self.dense = None
         if dense and mlp is not None:
@@ -88,6 +93,8 @@ class LayerAcc:
         self.rows_dropped = 0  # (position, expert) rows left out of G by the gradient-norm cut
         self.dense_rows_dropped = 0
         self._buf = {}  # grow > 0: dn_G rows per expert (fire before gu_G) and the dense trio, until the cut is known
+        self.record = None  # --probe-grow: a list collecting the dense gate‖up gradient row norms (grow = inf)
+        self.probe_only = False  # --probe-grow: record the row norms only, no factor matrices (3 x I² fp32 per layer)
 
     def add_a(self, key: str, e: int, x: torch.Tensor) -> None:
         """Add x xᵀ of expert ``e``'s input rows to A factor ``key``."""
@@ -148,7 +155,13 @@ class LayerAcc:
             d[key] = gf
             if len(d) < 3:
                 return
-            keep_row = torch.cat([d["gate_G"], d["up_G"]], dim=-1).norm(dim=-1) <= self.grow
+            rn = torch.cat([d["gate_G"], d["up_G"]], dim=-1).norm(dim=-1)
+            if self.record is not None:
+                self.record.append(rn.cpu())
+            if self.probe_only:
+                self._buf.pop("dense")
+                return
+            keep_row = rn <= self.grow
             self.dense_rows_dropped += int((~keep_row).sum())
             for k, v in d.items():
                 self.dense[k].addmm_(v[keep_row].T, v[keep_row])
@@ -236,7 +249,9 @@ def instrument(model, drop_resid: float = 0.0) -> list:
                 keep = acc.keep
                 if keep is not None:
                     x = x[keep]
-                if _name == "gate_proj":  # gate and up share their input: one A
+                if acc.probe_only:
+                    pass
+                elif _name == "gate_proj":  # gate and up share their input: one A
                     acc.dense["mlp_in_A"].addmm_(x.T, x)
                     acc.dense["n"] += x.shape[0]
                 elif _name == "down_proj":
@@ -249,6 +264,16 @@ def instrument(model, drop_resid: float = 0.0) -> list:
         for name in ("gate_proj", "up_proj", "down_proj"):
             getattr(mlp, name).register_forward_hook(lin_hook(name))
     return layers
+
+
+def moe_of(layer):
+    """The layer's routed experts module, or None for a dense layer."""
+    return layer.experts if getattr(layer, "enable_moe_block", False) else None
+
+
+def new_acc(layer, device, a) -> LayerAcc:
+    """Accumulator of one layer for the CLI args ``a``."""
+    return LayerAcc(moe_of(layer), getattr(layer, "mlp", None), device, a.down_g, a.dense, a.drop_grow)
 
 
 def attach(layers, accs: dict) -> None:
@@ -264,7 +289,7 @@ def attach(layers, accs: dict) -> None:
 def head_logits(model, h: torch.Tensor) -> torch.Tensor:
     """Gemma4ForCausalLM's logits for hidden states ``h`` (lm_head + final logit softcapping), float32."""
     logits = model.lm_head(h).float()
-    cap = model.config.final_logit_softcapping
+    cap = getattr(model.config, "final_logit_softcapping", None)  # Qwen3.5+ has none
     if cap is not None:
         logits = torch.tanh(logits / cap) * cap
     return logits
@@ -364,9 +389,7 @@ def self_check(model, layers, rows, args, device, ref: torch.Tensor) -> None:
     """Instrumented == original logits on one window; every gradient hook fires; factors finite, diagonals >= 0."""
     x, role = _window(rows, 0, min(args.seq, 1024), device)
     probe = sorted({0, len(layers) // 2, len(layers) - 1})
-    mk = lambda: {li: LayerAcc(layers[li].experts, layers[li].mlp, device, args.down_g, args.dense,  # noqa: E731
-                               args.drop_grow)
-                  for li in probe}
+    mk = lambda: {li: new_acc(layers[li], device, args) for li in probe}  # noqa: E731
     attach(layers, mk())
     with torch.no_grad():  # accumulators on, no gradient hooks (no graph)
         got = head_logits(model, model.model(input_ids=x, use_cache=False).last_hidden_state[0, -64:])
@@ -386,13 +409,50 @@ def self_check(model, layers, rows, args, device, ref: torch.Tensor) -> None:
             d = t.diagonal(dim1=-2, dim2=-1) if t.dim() == 3 else t
             if not torch.isfinite(t).all() or (d < -1e-6).any():
                 raise SystemExit(f"KFAC_FAIL check: layer {li} {k} non-finite or negative diagonal")
-        if acc.n.sum() == 0 or acc.f["gu_G"].abs().sum() == 0 or acc.f["dn_G"].abs().sum() == 0:
+        if acc.f and (acc.n.sum() == 0 or acc.f["gu_G"].abs().sum() == 0 or acc.f["dn_G"].abs().sum() == 0):
             raise SystemExit(f"KFAC_FAIL check: layer {li}: no tokens or a zero G")
+        if not acc.f and acc.dense is None:
+            raise SystemExit(f"KFAC_FAIL check: layer {li}: neither a MoE block nor a dense MLP (--dense) to collect")
         if acc.dense is not None and acc.dense["gate_G"].abs().sum() == 0:
             raise SystemExit(f"KFAC_FAIL check: layer {li}: dense MLP G is zero")
     attach(layers, {})
     print(f"KFAC_CHECK OK logits max|diff| {err:.2e} vs the untouched model, {n} scored positions, layers {probe}: "
           f"every gradient hook fired, factors finite", flush=True)
+
+
+def probe_grow(model, layers, rows, a, device, out: Path) -> None:
+    """Quantiles of the dense gate‖up output-gradient row norm on ``a.probe_grow`` windows (no factors written)."""
+    n = len(layers)
+    probe = ([int(x) for x in a.probe_layers.split(",")] if a.probe_layers
+             else sorted({round(i * (n - 1) / 6) for i in range(7)}))
+    accs = {}
+    for j in probe:
+        acc = LayerAcc(None, layers[j].mlp, device, a.down_g, False, float("inf"))
+        acc.dense, acc.probe_only, acc.record = {"n": 0}, True, []  # no factors: the 7 dense trios OOMed the 27B
+        accs[j] = acc
+    attach(layers, accs)
+    gen = torch.Generator(device=device).manual_seed(a.seed)
+    for w in range(a.probe_grow):
+        x, role = _window(rows, w, a.seq, device)
+        if fisher_backward(model, x, role, gen, rademacher=a.rademacher) == 0:
+            for acc in accs.values():
+                acc.pending = 0
+    attach(layers, {})
+    qs = [0.5, 0.9, 0.99, 0.995, 0.999, 1.0]
+    res, allv = {}, []
+    for j, acc in accs.items():
+        v = torch.cat(acc.record).float()
+        allv.append(v)
+        res[j] = {f"q{q}": float(torch.quantile(v[torch.randperm(len(v))[:1_000_000]], q)) if q < 1 else float(v.max())
+                  for q in qs}
+        print(f"KFAC_GROW layer {j} rows {len(v)} " + " ".join(f"{k} {x:.4g}" for k, x in res[j].items()), flush=True)
+    v = torch.cat(allv)
+    v = v[torch.randperm(len(v))[:4_000_000]]
+    pooled = {f"q{q}": float(torch.quantile(v, q)) for q in qs[:-1]}
+    (out / "grow_probe.json").write_text(json.dumps({"windows": a.probe_grow, "seq": a.seq, "layers": res,
+                                                     "pooled": pooled}, indent=1))
+    print("KFAC_GROW pooled " + " ".join(f"{k} {x:.4g}" for k, x in pooled.items()) + f" -> {out / 'grow_probe.json'}",
+          flush=True)
 
 
 def main(argv=None) -> None:
@@ -418,6 +478,10 @@ def main(argv=None) -> None:
     ap.add_argument("--rademacher", action="store_true",
                     help="random-sign the per-position losses before the backward (per-loss Fisher; removes the "
                          "attention-sink inflation of G without excluding positions)")
+    ap.add_argument("--probe-grow", type=int, default=0, help="probe only: N windows over --probe-layers, print the "
+                    "quantiles of the dense gate‖up output-gradient row norm (KFAC_GROW) and write them to "
+                    "OUT/grow_probe.json -- the scale --drop-grow is set from on a model with no calibrated cut")
+    ap.add_argument("--probe-layers", default="", help="--probe-grow: comma list (default: 7 layers spread evenly)")
     ap.add_argument("--anchor-as-teacher", action="store_true", default=True)
     ap.add_argument("--check-only", action="store_true")
     a = ap.parse_args(argv)
@@ -441,8 +505,9 @@ def main(argv=None) -> None:
         if old.get("args") != want:
             raise SystemExit(f"KFAC_REFUSED {out} holds factors of other settings: {old.get('args')} != {want}")
     rows = CacheRows(a.cache, meta["n_seq"], meta["shard"], "shuffle", a.seed, anchor_teacher=a.anchor_as_teacher)
-    if a.windows > len(rows.rows):
-        raise SystemExit(f"KFAC_FAIL --windows {a.windows} > {len(rows.rows)} cached rows")
+    need = a.probe_grow or a.windows  # a probe reads its own N windows
+    if need > len(rows.rows):
+        raise SystemExit(f"KFAC_FAIL {'--probe-grow' if a.probe_grow else '--windows'} {need} > {len(rows.rows)} cached rows")
 
     device = torch.device(a.device)
     model, _ = load_text_causal_lm(a.model, str(device), torch.bfloat16)
@@ -459,22 +524,34 @@ def main(argv=None) -> None:
     n_layers = len(layers)
     sel = list(range(n_layers)) if a.layers == "all" else sorted(
         {j for part in a.layers.split(",") for j in (range(int(part.split("-")[0]), int(part.split("-")[-1]) + 1))})
-    if any(not getattr(layers[j], "enable_moe_block", False) for j in sel):
-        raise SystemExit("KFAC_FAIL a selected layer has no MoE block")
+    for j in sel:  # each selected layer needs something to collect: a MoE block, or its dense MLP with --dense
+        if moe_of(layers[j]) is None and not (a.dense and getattr(layers[j], "mlp", None) is not None):
+            raise SystemExit(f"KFAC_FAIL layer {j} has no MoE block (dense model: pass --dense)")
     self_check(model, layers, rows, a, device, ref)
     if a.check_only:
         return
-    torch.cuda.reset_peak_memory_stats(device)  # the pass's "mem" must not report the self-check's peak
+    if a.probe_grow:
+        probe_grow(model, layers, rows, a, device, out)
+        return
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)  # the pass's "mem" must not report the self-check's peak
     if not mpath.exists():
         mpath.write_text(json.dumps({"args": want, "cache_identity": meta.get("identity"),
                                      "rows": rows.rows[: a.windows],
                                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
     todo = [j for j in sel if not (out / f"layer_{j:02d}.pt").exists()]
+    from .runctl import Control as RunControl
+
+    ctl = RunControl(out / "control", name=f"kfac {out.name}", log=lambda m: print(m, flush=True))
     groups = [todo[i : i + a.layers_per_pass] for i in range(0, len(todo), a.layers_per_pass)]
     print(f"KFAC_START {len(todo)} layers to collect ({len(sel) - len(todo)} already written) in {len(groups)} passes "
           f"x {a.windows} windows x {a.seq} tokens", flush=True)
     for gi, group in enumerate(groups):
-        accs = {j: LayerAcc(layers[j].experts, layers[j].mlp, device, a.down_g, a.dense, a.drop_grow) for j in group}
+        if ctl.boundary() == "drain":  # pause / drain act between passes; a killed pass is redone on relaunch
+            print(f"KFAC_DRAINED before pass {gi + 1}/{len(groups)} ({len(todo) - sum(len(g) for g in groups[gi:])}"
+                  f"/{len(todo)} layers written this run); relaunch the same command to continue", flush=True)
+            return
+        accs = {j: new_acc(layers[j], device, a) for j in group}
         attach(layers, accs)
         gen = torch.Generator(device=device).manual_seed(a.seed)  # same labels in every pass
         t0, scored = time.time(), 0
@@ -494,7 +571,7 @@ def main(argv=None) -> None:
                 dt = time.time() - t0
                 print(f"KFAC pass {gi + 1}/{len(groups)} layers {group} window {w + 1}/{a.windows} "
                       f"{dt / (w + 1):.2f}s/window scored {scored} "
-                      f"mem {torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB", flush=True)
+                      f"mem {(torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0) / 2**30:.1f}GiB", flush=True)
         attach(layers, {})
         for j, acc in accs.items():
             info = _save_layer(acc, out / f"layer_{j:02d}.pt",
@@ -502,8 +579,9 @@ def main(argv=None) -> None:
                                 "drop_resid": a.drop_resid, "rademacher": a.rademacher,
                                 "drop_grow": a.drop_grow})
             print(f"KFAC_LAYER {j} {info}", flush=True)
-        del accs
-        torch.cuda.empty_cache()
+        del accs, acc  # the loop variable kept the last layer's accumulator (3.6 GiB on the 27B) alive into the next
+        if device.type == "cuda":  # pass: pass 2 of 3-layer groups held 4 layers and OOMed (bs2, 2026-11-28)
+            torch.cuda.empty_cache()
     print(f"KFAC_DONE {out}", flush=True)
 
 
