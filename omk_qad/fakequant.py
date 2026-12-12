@@ -24,15 +24,43 @@ keep a payload for N steps (re-encoded at most every N steps); a write outside t
 
 from __future__ import annotations
 
+import importlib
 import itertools
 import math
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
+
+MODELOPT_PRELOAD = ("modelopt.torch.utils.cpp_extension", "modelopt.torch.quantization.ggml")
+
+
+def preload_modelopt() -> None:
+    """Import ModelOpt now, from the caller's (shallow) frame, before any forward runs (bm-903, 2026-11-30).
+
+    Importing ``modelopt.torch`` pulls in pulp, which keeps its optional-solver ModuleNotFoundErrors (cplex, copt) with
+    their tracebacks on classes for the life of the process; through ``f_back`` those tracebacks pin EVERY caller frame
+    of the first import. The encoders import ModelOpt lazily (kquant / iq2 / iq3 / iq4 / q8 ``_ext``, ggml registry),
+    so without this the first import runs inside the first forward. A fresh run does that forward in its no-grad init
+    eval (little to pin); a resume skips the init eval, so it was the first train_step, whose served head and
+    activations stayed resident (+3.5 GiB at seq 16384, OOM one step later). Call it where a fresh run would first
+    import (after the student is built, before the loop) and NOT from a frame holding big locals (``load_state`` holds
+    the CPU checkpoint): that frame is pinned for good. Not at module import: ModelOpt imports the pip ``gguf``, which
+    ``gguf_export`` refuses when llama.cpp's gguf-py has to come first.
+    """
+    # Never fatal: where ModelOpt cannot import (absent, or a broken dep such as omegaconf's antlr4 runtime mismatch,
+    # which raises a plain Exception) the run goes on and the encoders that need ModelOpt raise as before.
+    try:
+        for m in MODELOPT_PRELOAD:
+            importlib.import_module(m)
+    except Exception as e:  # see above; said loudly, not swallowed
+        print(f"OMK_PRELOAD_SKIPPED modelopt preload failed ({type(e).__name__}: {str(e)[:200]}); a lazy ModelOpt "
+              "import inside a forward may pin that step's memory (bm-903)", file=sys.stderr, flush=True)
+
 
 MODELOPT_TYPES = {"IQ1_S", "IQ1_M"}  # neither is llama-quantize's search (bm-900 probe, 2026-11-19); ports pending
 # omk_qad's own CUDA encoders, byte-identical to llama-quantize (no CPU fallback on a CUDA device). IQ2_XXS / IQ2_S

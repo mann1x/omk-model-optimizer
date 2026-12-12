@@ -33,6 +33,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,7 @@ def now() -> str:
 
 
 def _tmp(path: Path) -> Path:
-    return path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    return path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")  # threads share the pid
 
 
 def atomic_write(path: str | Path, data: str | bytes) -> None:
