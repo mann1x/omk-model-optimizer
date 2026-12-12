@@ -3223,7 +3223,9 @@ def phase_export(a) -> None:
 
     install_layout_signs(layout, say)  # the prism.hadamard sign_values written are the installed table's
     if a.load:  # the imatrix training encoded with is part of the run: export must use the same one
-        trained_with = torch.load(a.load, map_location="cpu", weights_only=False).get("imatrix", "none") or "none"
+        ck_meta = torch.load(a.load, map_location="cpu", weights_only=False, mmap=True)  # mapped: never 62 GB in RAM
+        trained_with = ck_meta.get("imatrix", "none") or "none"
+        del ck_meta
         if a.imatrix in ("", "auto"):
             a.imatrix = trained_with
         elif a.imatrix != trained_with:
