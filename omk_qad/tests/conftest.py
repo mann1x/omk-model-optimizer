@@ -57,8 +57,6 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_seed_latents.py": ("kfac", "qad"),
     "test_ternary.py": ("ternary",),
     "test_layout_floors.py": ("layout",),
-    "test_layout_ref.py": ("layout",),
-    "test_imatrix_fused.py": ("imatrix", "qad"),
     "test_losses.py": ("losses",),
     "test_qad_cpu.py": ("qad",),
     "test_run_safety_cpu.py": ("qad", "runctl"),
@@ -66,6 +64,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_e2e_cpu.py": ("qad", "gguf"),
     "test_gguf_eog_cpu.py": ("gguf", "qad"),
     "test_gguf_teacher_cpu.py": ("gguf",),
+    "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type
     "test_recovery_cpu.py": ("recovery",),
     "test_replay_cpu.py": ("recovery", "runctl"),
     "test_rollouts_cpu.py": ("recovery", "rollouts"),
