@@ -183,6 +183,66 @@ FP_RULES = {
 FP_TOP = {"output_norm.weight": ("model.norm.weight", "+1")}
 
 
+# What the training forward computes from the stored parameter (transformers qwen3_5: RMSNorm ``1.0 + w.float()``,
+# GatedDeltaNet ``-A_log.float().exp()``), and whether that value rises with the parameter.
+FP_FORWARD = {"+1": lambda w: 1.0 + w.float(), "-exp": lambda w: -(w.float().exp()), "id": lambda w: w.float()}
+FP_RISING = {"+1": True, "-exp": False, "id": True}
+
+
+def fp_exact_seed(fn: str, w: torch.Tensor, target: torch.Tensor, device, max_ulps: int = 64):
+    """bm-905: nudge float32 ``w`` by ulps until ``FP_FORWARD[fn](w)`` on ``device`` equals ``target`` bit for bit.
+
+    ``log(-ssm_a)`` then ``-exp`` (and ``g - 1`` then ``1 + w``) can land one ulp off the file's value, so a model
+    seeded the plain way trains against values the engine never serves (13 of 2,304 ssm_a in Bonsai 2.5). The
+    forward's own kernels decide (CUDA ``exp`` is not CPU ``exp``), so ``device`` must be the training device.
+    Returns (w on CPU, nudged elements, max ulps moved, elements still off). A value with no exact preimage
+    oscillates and stays off: the caller refuses.
+    """
+    f, rising = FP_FORWARD[fn], FP_RISING[fn]
+    t = target.detach().to(device, torch.float32)
+    w = w.detach().to(device, torch.float32).clone()
+    w0 = w.clone()
+    inf = torch.full_like(w, float("inf"))
+    for _ in range(max_ulps):
+        y = f(w)
+        off = y != t
+        if not bool(off.any()):
+            break
+        up = (y < t) == rising
+        w = torch.where(off, torch.nextafter(w, torch.where(up, inf, -inf)), w)
+    still = int((f(w) != t).sum())
+    moved = (w.view(torch.int32).long() - w0.view(torch.int32).long()).abs()
+    return w.cpu(), int((moved > 0).sum()), int(moved.max()) if moved.numel() else 0, still
+
+
+class ExactExpParameter(torch.nn.Parameter):
+    """A FROZEN ``A_log`` whose ``exp()`` is the seed file's exact ``-ssm_a`` (bm-905).
+
+    transformers' GatedDeltaNet computes the decay as ``-self.A_log.float().exp()``; ``.float()`` of a float32
+    parameter is the parameter itself, so this override is what the forward uses. ``log`` then CUDA ``exp`` misses
+    the file's float32 in 657 of Bonsai 2.5's 2,304 ``ssm_a`` values and no ``A_log`` reaches 481 of them, so the
+    exact value is carried instead of recomputed. The stored data stays the plain ``log(-ssm_a)`` (the export sees
+    an untouched parameter and writes the file's bytes). Frozen only: the override has no gradient.
+    """
+
+    def exp(self):  # noqa: D102
+        e = self.__dict__["_omk_exp_exact"]
+        return e if e.device == self.device else e.to(self.device)
+
+
+def make_exp_exact(p: torch.nn.Parameter, ssm_a: torch.Tensor) -> None:
+    """Make frozen float32 ``A_log`` ``p`` return ``-ssm_a`` (file values in ``p``'s layout) from ``exp()``.
+
+    In place (:class:`ExactExpParameter`): modules, DDP and optimizers keep the same object.
+    """
+    if p.requires_grad:
+        raise SystemExit("SEED_EXACT_FAIL an exact decay needs a frozen A_log (it carries no gradient)")
+    if p.dtype != torch.float32 or ssm_a.shape != p.shape:
+        raise SystemExit(f"SEED_EXACT_FAIL A_log {p.dtype} {list(p.shape)} vs ssm_a {list(ssm_a.shape)}")
+    p.__class__ = ExactExpParameter
+    p.__dict__["_omk_exp_exact"] = (-ssm_a.detach().float()).to(p.device)
+
+
 def fp_seed_plan(layout: dict, index: dict, skip_classes=("mtp", "embedding")) -> list[dict]:
     """Every non-ternary tensor of a PrismML file the student seeds from it: GGUF name -> student param + transform.
 

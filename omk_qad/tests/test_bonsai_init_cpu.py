@@ -584,7 +584,7 @@ def test_fp_seed_inverts_the_converter_so_the_export_writes_the_file_back(tmp_pa
 
     f, lay, vals, perm6, student = _fp_case(tmp_path)
     log = []
-    seed_fp_from_ternary_gguf(str(f), student, {}, lay, log.append)
+    seed_fp_from_ternary_gguf(str(f), student, {}, lay, log.append, exact=False)
     assert log[-1].startswith("SEED_FP_GGUF") and "5 non-ternary tensors" in log[-1]
     back = _convert(student, perm6)
     for n in ("blk.0.attn_norm.weight", "output_norm.weight", "blk.0.ssm_dt.bias", "blk.0.ssm_alpha.weight"):
@@ -619,7 +619,7 @@ def test_export_writes_unchanged_seeded_floats_bit_exact(tmp_path):
     w.write_tensors_to_file()
     w.close()
     f = tmp_path / "rt.gguf"
-    seed_fp_from_ternary_gguf(str(f), student, {}, lay, lambda m: None)
+    seed_fp_from_ternary_gguf(str(f), student, {}, lay, lambda m: None, exact=False)
     conv = _convert(student, perm6)
     lossy = not torch.equal(conv["blk.0.ssm_a"], vals["blk.0.ssm_a"])
     log = []
@@ -649,7 +649,7 @@ def test_fp_seed_into_a_quantized_latent_and_refusals(tmp_path):
     p = dict(student.named_parameters())["model.layers.0.linear_attn.in_proj_a.weight"]
     lat = {"model.layers.0.linear_attn.in_proj_a.weight": Latent("model.layers.0.linear_attn.in_proj_a.weight", p, [],
                                                                  Control(), None, torch.float32)}
-    seed_fp_from_ternary_gguf(str(f), student, lat, lay, lambda m: None)
+    seed_fp_from_ternary_gguf(str(f), student, lat, lay, lambda m: None, exact=False)
     w = lat["model.layers.0.linear_attn.in_proj_a.weight"].model_weight()
     assert torch.equal(w[perm6], vals["blk.0.ssm_alpha.weight"])
     index, _ = ternary.gguf_tensor_index(f)
@@ -675,3 +675,51 @@ def test_compare_fp_and_q8_0_decode(tmp_path):
     path.write_bytes(raw.tobytes())
     out = gguf_q8_0(path, {"shape": [32], "offset": 0})
     assert torch.equal(out, torch.from_numpy(q.astype(np.float32) * 0.5))
+
+
+def test_exact_seed_the_training_forward_sees_the_file_bit_for_bit(tmp_path):
+    """bm-905 (owner 2026-12-12: no byte off): exact=True seeds give the training forward the file's float32.
+
+    ``1.0 + w.float()`` for the norms and ``-A_log.float().exp()`` for ssm_a, including values whose log/exp round
+    trip loses bits; the export still writes the file's bytes, and a resume re-verifies.
+    """
+    from omk_qad.delta_seed import ExactExpParameter
+    from omk_qad.train import exact_fp_sources, seed_fp_from_ternary_gguf, verify_fp_exact
+
+    f, lay, vals, perm6, student = _fp_case(tmp_path)
+    cand = -torch.exp(torch.randn(4096, generator=torch.Generator().manual_seed(5)) * 2)
+    vals["blk.0.ssm_a"] = cand[-torch.exp(torch.log(-cand)) != cand][:6]
+    w = _gguf().GGUFWriter(tmp_path / "rt.gguf", "qwen35")
+    for n, v in vals.items():
+        if n.endswith("ssm_alpha.weight"):
+            w.add_tensor(n, v.bfloat16().view(torch.uint16).numpy(), raw_dtype=_gguf().GGMLQuantizationType.BF16)
+        else:
+            w.add_tensor(n, v.numpy())
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    f = tmp_path / "rt.gguf"
+    p = dict(student.named_parameters())
+    with pytest.raises(SystemExit, match="SEED_EXACT_FAIL"):  # a TRAINABLE A_log cannot carry an exact decay
+        seed_fp_from_ternary_gguf(str(f), student, {}, lay, lambda m: None)
+    student.requires_grad_(False)
+    log = []
+    seed_fp_from_ternary_gguf(str(f), student, {}, lay, log.append)
+    assert any(m.startswith("SEED_EXACT 5 fp params") for m in log), log
+    a_log = p["model.layers.0.linear_attn.A_log"]
+    assert isinstance(a_log, ExactExpParameter)
+    g = -a_log.float().exp()  # transformers qwen3_5 GatedDeltaNet, verbatim
+    assert torch.equal(g[perm6], vals["blk.0.ssm_a"])  # bit for bit, though log/exp alone is lossy here
+    assert not torch.equal(-torch.exp(a_log.data[perm6]), vals["blk.0.ssm_a"])
+    assert torch.equal(1.0 + p["model.norm.weight"].float(), vals["output_norm.weight"])
+    assert torch.equal(1.0 + p["model.layers.0.input_layernorm.weight"].float(), vals["blk.0.attn_norm.weight"])
+    log = []
+    exact_fp_sources(str(f), student, {}, lay, log.append)
+    assert "EXPORT_FP_EXACT 5 float tensors unchanged" in log[-1]
+    verify_fp_exact(str(f), student, {}, lay, log.append)
+    assert log[-1].startswith("SEED_EXACT_VERIFIED")
+    with torch.no_grad():
+        p["model.norm.weight"].add_(1e-3)  # a checkpoint whose frozen norm is off the file
+    with pytest.raises(SystemExit, match="SEED_EXACT_FAIL"):
+        verify_fp_exact(str(f), student, {}, lay, log.append)

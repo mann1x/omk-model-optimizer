@@ -1974,7 +1974,7 @@ def seed_mtp_from_gguf(src: str, student, latents, layout: dict, say) -> str:
     norms (RMSNorm stored +1) into the fp params. PrismML's head is NOT Hadamard-rotated (absent from
     prism.hadamard.weight_names): a rotated one is refused.
     """
-    from .delta_seed import fp_to_hf, gguf_float
+    from .delta_seed import fp_exact_seed, fp_to_hf, gguf_float
     from .ternary import gguf_kv, gguf_tensor_index
 
     index, _ = gguf_tensor_index(Path(src))
@@ -2008,6 +2008,11 @@ def seed_mtp_from_gguf(src: str, student, latents, layout: dict, say) -> str:
             raise SystemExit(f"MTP_SEED_FAIL {g}: student has no parameter {e['param']}")
         cur = lat.model_weight() if lat is not None else p.data
         new = fp_to_hf(y, e, cur.cpu())
+        if e["fn"] == "+1" and lat is None:  # bm-905: step 0 sees the file's norm exactly (1.0 + w on this device)
+            dev = p.device if p.device.type == "cuda" else torch.device("cpu")
+            new, _, _, still = fp_exact_seed("+1", new, fp_to_hf(y, {**e, "fn": "id"}, cur.cpu()), dev)
+            if still:
+                raise SystemExit(f"SEED_EXACT_FAIL {g}: {still} norm values have no float32 w with 1 + w == file")
         shift[kind] = round(float((new - cur.float().cpu()).abs().max()), 5)
         if lat is not None:
             lat.set_model_weight(new)
@@ -2020,15 +2025,27 @@ def seed_mtp_from_gguf(src: str, student, latents, layout: dict, say) -> str:
     say(f"SEED_MTP_GGUF {what}")
     return what
 
-def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> str:
+def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say, exact: bool = True) -> str:
     """Seed every non-ternary tensor a PrismML file has (norms, ssm_a / dt / conv1d / norm, small_proj) from it.
 
     bm-905: the plain Bonsai seed put v6's (= stock Qwen3.8's) fp params next to Bonsai's trits, but PrismML retrained
     them. The converter's transforms are inverted exactly (omk_qad.delta_seed.fp_seed_plan / fp_to_hf: RMSNorm +1,
     ssm_a = -exp(A_log), layout rows / colperm), so a step-0 export writes Bonsai's F32 values back; a quantized
     small_proj (Q8_0 here, BF16 in the file) starts from the file's values. The embedding and MTP keep the model's.
+
+    ``exact`` (training; owner 2026-12-12 "no byte off"): each fp param is nudged by ulps until the training
+    forward's own value of it (``1 + w``, ``-exp(A_log)``, on the training GPU) equals the file's float32 bit for
+    bit, then verified; any value still off refuses the run (SEED_EXACT_FAIL). The export path passes False: the
+    checkpoint it loads next overwrites these values.
     """
-    from .delta_seed import fp_seed_plan, fp_to_hf, gguf_float
+    from .delta_seed import (
+        FP_FORWARD,
+        fp_exact_seed,
+        fp_seed_plan,
+        fp_to_hf,
+        gguf_float,
+        make_exp_exact,
+    )
     from .ternary import gguf_tensor_index
 
     index, _ = gguf_tensor_index(Path(src))
@@ -2037,13 +2054,26 @@ def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> 
     by_lat = {lat.param.data_ptr(): n for n, lat in latents.items()}
     shift = collections.defaultdict(float)
     n_lat = n_fp = 0
+    dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    exact_rows, nudge = [], collections.defaultdict(lambda: [0, 0])
     for e in plan:
         p = params.get(e["param"])
         lat = latents.get(e["param"])
         if p is None and lat is None:
             raise SystemExit(f"FP_SEED_FAIL {e['gguf']}: student has no parameter {e['param']}")
         cur = lat.model_weight() if lat is not None else p.data
-        new = fp_to_hf(gguf_float(src, index[e["gguf"]]), e, cur.cpu())
+        fileval = gguf_float(src, index[e["gguf"]])
+        new = fp_to_hf(fileval, e, cur.cpu())
+        if exact and lat is None and e["fn"] != "-exp":  # -exp: the exact value is carried (make_exp_exact below)
+            target = fp_to_hf(fileval, {**e, "fn": "id"}, cur.cpu())
+            new, nudged, ulps, still = fp_exact_seed(e["fn"], new, target, dev)
+            if still:
+                raise SystemExit(f"SEED_EXACT_FAIL {e['gguf']}: {still} values have no float32 {e['param']} whose "
+                                 f"training-forward value ({e['fn']}) equals the file's")
+            exact_rows.append((e, target))
+            k2 = ".".join(e["gguf"].split(".")[2:]) if e["gguf"].startswith("blk.") else e["gguf"]
+            nudge[k2][0] += nudged
+            nudge[k2][1] = max(nudge[k2][1], ulps)
         kind = ".".join(e["gguf"].split(".")[2:]) if e["gguf"].startswith("blk.") else e["gguf"]
         shift[kind] = max(shift[kind], float((new - cur.float().cpu()).abs().max()))
         if lat is not None:
@@ -2054,6 +2084,22 @@ def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> 
                 raise SystemExit(f"FP_SEED_FAIL {e['param']}: a latent parameter reached the fp path")
             p.data.copy_(new.to(p.device, p.dtype))
             n_fp += 1
+            if exact and e["fn"] == "-exp":
+                target = fp_to_hf(fileval, {**e, "fn": "id"}, cur.cpu())
+                if p.requires_grad:
+                    raise SystemExit(f"SEED_EXACT_FAIL {e['param']} trains: an exact decay needs it frozen")
+                make_exp_exact(p, target)
+                exact_rows.append((e, target))
+                nudge["ssm_a(exact exp carried)"][0] += target.numel()
+    if exact:
+        with torch.no_grad():
+            bad = [e["gguf"] for e, t in exact_rows
+                   if not torch.equal(FP_FORWARD[e["fn"]](params[e["param"]]).cpu(), t.float().cpu())]
+        if bad:  # e.g. a parameter stored below float32: the copy rounded the exact value away
+            raise SystemExit(f"SEED_EXACT_FAIL {len(bad)} params do not reproduce the file after the copy: {bad[:6]}")
+        say(f"SEED_EXACT {len(exact_rows)} fp params: the training forward's value == the file's float32 bit for bit "
+            f"on {dev} ({torch.cuda.get_device_name(dev) if dev.type == 'cuda' else 'cpu'}); nudged elements / max "
+            f"ulps per kind: {json.dumps(dict(sorted(nudge.items())))}")
     what = (f"{src}: {len(plan)} non-ternary tensors ({n_fp} fp params, {n_lat} quantized latents) <- the file "
             f"(max |file - model| per kind: {json.dumps({k: round(v, 5) for k, v in sorted(shift.items())})}); "
             "embedding + MTP keep the model's")
@@ -2061,7 +2107,36 @@ def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> 
     return what
 
 
-def exact_fp_sources(src: str, student, latents, layout: dict, say) -> dict:
+def verify_fp_exact(src: str, student, latents, layout: dict, say) -> None:
+    """Refuse unless every frozen fp param seeded from ``src`` gives the training forward the file's exact float32.
+
+    bm-905: ``1 + w`` / ``-exp(A_log)`` on the training GPU must equal the file bit for bit, e.g. after a resume
+    restored them from a checkpoint; a checkpoint made before the exact seed refuses (SEED_EXACT_FAIL).
+    """
+    from .delta_seed import FP_FORWARD, fp_seed_plan, fp_to_hf, gguf_float
+    from .ternary import gguf_tensor_index
+
+    index, _ = gguf_tensor_index(Path(src))
+    params = dict(student.named_parameters())
+    dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    bad, n = [], 0
+    for e in fp_seed_plan(layout, index):
+        p = params.get(e["param"])
+        if p is None or e["param"] in latents or p.requires_grad:
+            continue
+        t = fp_to_hf(gguf_float(src, index[e["gguf"]]), {**e, "fn": "id"}, p.data.cpu())
+        n += 1
+        with torch.no_grad():
+            if not torch.equal(FP_FORWARD[e["fn"]](p).cpu(), t.float().cpu()):
+                bad.append(e["gguf"])
+    if bad:
+        raise SystemExit(f"SEED_EXACT_FAIL {len(bad)}/{n} frozen fp params give the forward values off the file's "
+                         f"(a checkpoint from before the exact seed?): {bad[:6]}")
+    say(f"SEED_EXACT_VERIFIED {n} frozen fp params == {src} bit for bit in the training forward on {dev}")
+
+
+def exact_fp_sources(src: str, student, latents, layout: dict, say, frozen: set | None = None,
+                     max_ulps: int = 64) -> dict:
     """The float tensors to write with the seed file's exact values: {GGUF name: {"path", "info"}} (bm-905).
 
     A float parameter seeded from a PrismML file (``seed_fp_from_ternary_gguf``) that is still bit-identical to its
@@ -2081,7 +2156,13 @@ def exact_fp_sources(src: str, student, latents, layout: dict, say) -> dict:
         p = params[e["param"]]
         cur = p.data.detach().cpu()
         seed = fp_to_hf(gguf_float(src, index[e["gguf"]]), e, cur).to(cur.dtype)
-        if torch.equal(seed, cur):
+        near = False
+        if frozen is not None and e["param"] in frozen and cur.dtype == torch.float32 and seed.shape == cur.shape:
+            # a frozen param seeded forward-exact (seed_fp_from_ternary_gguf exact=True) sits a few ulps from the
+            # plain inverse; it never trained, so the file's bytes are its value in the engine
+            d = (cur.view(torch.int32).long() - seed.view(torch.int32).long()).abs()
+            near = bool((torch.sign(cur) == torch.sign(seed)).all()) and int(d.max()) <= max_ulps
+        if torch.equal(seed, cur) or near:
             out[e["gguf"]] = {"path": src, "info": index[e["gguf"]]}
         else:
             changed.append(e["gguf"])
@@ -2902,6 +2983,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
         if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: checkpoints before this fix lack the FROZEN fp params
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # load overwrites the saved ones
         ck = load_state(resume, latents, student, opt, ctl, device=a.device, mmap=ctx is not None)
+        if a.init_from_gguf and a.init_fp_from_gguf:
+            verify_fp_exact(a.init_from_gguf, student, latents, layout, say)
         check_resume_args(ck.get("args", {}), a, allow, resume)
         start, results = int(ck["step"]) + 1, ck.get("results", [])
         # a checkpoint before the cursor came from one process: rows = step x bs x accum of THAT run (its saved args;
@@ -3328,7 +3411,7 @@ def phase_export(a) -> None:
     student, latents, fp_params, _, _ = build_student(a, layout)
     if a.load:
         if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: a --train-classes checkpoint (before the save fix) lacks
-            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)  # its FROZEN fp params
+            seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say, exact=False)  # its FROZEN fp
         load_state(a.load, latents, student, None, weights_only=True, mmap=True)  # 62 GB never held whole
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
         seed_latents(a.init_latents, latents, say, layout)
@@ -3351,7 +3434,13 @@ def phase_export(a) -> None:
     imatrix_folded = load_imatrix(fpath) if fpath is not None and fpath.exists() else None
     if imatrix_folded is not None:
         check_folded_basis(imatrix_folded, fpath)
-    exact_fp = (exact_fp_sources(a.init_from_gguf, student, latents, layout, say)
+    frozen = None
+    if a.init_from_gguf and a.init_fp_from_gguf and getattr(a, "train_classes", ""):
+        named = {n: (p.numel(), "latent" if n in latents else "fp") for n, p in student.named_parameters()}
+        tr, _ = freeze_plan(layout, named, a.train_classes.split(","), getattr(a, "train_norms", "no") == "yes",
+                            a.mtp == "train")
+        frozen = {n for n, t in tr.items() if not t}
+    exact_fp = (exact_fp_sources(a.init_from_gguf, student, latents, layout, say, frozen=frozen)
                 if a.init_from_gguf and a.init_fp_from_gguf else None)
     report = export_gguf(student, layout, Path(a.gguf), llama_cpp=Path(a.llama_cpp), device=a.export_device or a.device,
                          imatrix=imatrix, latents=latents, imatrix_folded=imatrix_folded,
