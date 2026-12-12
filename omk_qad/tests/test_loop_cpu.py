@@ -316,3 +316,79 @@ def test_trainer_with_teacher_cache(tmp_path):
         train.main([*_cache_args(model_dir, tmp_path, tmp_path / "self", out), "--steps", "6"])
     with pytest.raises(SystemExit, match="exactly one"):
         train.main([*base, "--data", str(tmp_path / "eval.jsonl"), "--steps", "6"])
+
+
+def test_probe_matches_the_trainers_validation_and_resumes(tmp_path):
+    """bm-920: omk_qad.loop.probe's ``scored`` bucket == the trainer's own validation of the same adapter and rows.
+
+    Without an adapter the probe's T=1 is the plain model's CE; position buckets partition ``all``; a rerun skips
+    the windows already written. Then the gate readouts on the run's val.jsonl and the probe summary.
+    """
+    import shutil
+    import subprocess
+    import sys
+
+    from huggingface_hub import hf_hub_download
+
+    from omk_qad.loop import gate, probe, train
+    from omk_qad.tiny import REFERENCE, TOKENIZER_FILES
+
+    model_dir = tmp_path / "tiny"
+    lm = _tiny_lm()
+    lm.save_pretrained(model_dir)
+    for fname in TOKENIZER_FILES:
+        shutil.copy(hf_hub_download(REFERENCE["dense"], fname), model_dir / fname)
+    _corpus(tmp_path / "train.jsonl", 6, 64, 1)
+    _corpus(tmp_path / "eval.jsonl", 2, 64, 2)
+    out = tmp_path / "run"
+    train.main(["--model", str(model_dir), "--data", str(tmp_path / "train.jsonl"), "--eval",
+                str(tmp_path / "eval.jsonl"), "--out", str(out), "--device", "cpu", "--seq-len", "64",
+                "--grad-accum", "1", "--max-train-passes", "3", "--core-start", "4", "--core-end", "8",
+                "--coda-lora-layers", "2", "--mixer-rank", "8", "--lora-rank", "4", "--coda-lora-rank", "4",
+                "--kl-window", "8", "--kl-topk", "16", "--ckpt-every", "2", "--keep", "1", "--val-every", "2",
+                "--val-n", "2", "--freeze-lora-steps", "1", "--delta-rms-match", "--lr", "1e-3", "--gate-lr", "2e-3",
+                "--steps", "4"])
+    v = [json.loads(x) for x in (out / "val.jsonl").read_text().splitlines()][-1]
+
+    pa = ["--model", str(model_dir), "--data", str(tmp_path / "eval.jsonl"), "--device", "cpu", "--seq-len", "64"]
+    probe.main([*pa, "--adapter", str(out / "final.safetensors"), "--passes", "2,3", "--chunk", "16",
+                "--out", str(tmp_path / "p.jsonl"), "--summary", str(tmp_path / "p.json")])
+    s = json.loads((tmp_path / "p.json").read_text())["buckets"]
+    sc = s["scored"]
+    assert sc["nll_t1"] == pytest.approx(v["nll_base_t1.all"], abs=2e-5)
+    assert sc["nll_t2"] == pytest.approx(v["nll_t2.all"], abs=2e-5)
+    assert sc["nll_t3"] == pytest.approx(v["nll_t3.all"], abs=2e-5)
+    assert s["all"]["tokens"] == 2 * 63 and s["scored"]["tokens"] == 2 * (64 - 64 // 3)
+    assert s["p0_4k"]["tokens"] == s["all"]["tokens"] and "role0" in s and "role1_p0_4k" in s
+
+    # no adapter: T=1 of the plain model == its own CE
+    probe.main([*pa, "--out", str(tmp_path / "b.jsonl"), "--summary", str(tmp_path / "b.json")])
+    rows = [json.loads(x) for x in (tmp_path / "eval.jsonl").read_text().splitlines()]
+    with torch.no_grad():
+        ce = [torch.nn.functional.cross_entropy(lm(torch.tensor([r["ids"]])).logits[0, :-1].float(),
+                                                torch.tensor(r["ids"][1:]), reduction="sum") for r in rows]
+    base = json.loads((tmp_path / "b.json").read_text())["buckets"]["all"]
+    assert base["nll_t1"] == pytest.approx(float(sum(ce)) / (2 * 63), abs=2e-4) and "nll_t2" not in base
+    n_lines = len((tmp_path / "b.jsonl").read_text().splitlines())
+    probe.main([*pa, "--out", str(tmp_path / "b.jsonl"), "--summary", str(tmp_path / "b.json")])  # resumes: no-op
+    assert len((tmp_path / "b.jsonl").read_text().splitlines()) == n_lines == 2
+    with pytest.raises(SystemExit, match="needs --adapter"):
+        probe.main([*pa, "--passes", "2", "--out", str(tmp_path / "c.jsonl"), "--summary", str(tmp_path / "c.json")])
+
+    # gates: verdict from the same numbers, exit code = verdict
+    ok, msg = gate.gate_a(out / "val.jsonl")
+    want = v["nll_t2.all"] < v["nll_base_t1.all"] and v["max_abs_tanh_gs"] >= 0.08
+    assert ok == want and msg.startswith(f"LOOP_GATE_A {'PASS' if want else 'FAIL'}")
+    ok, msg = gate.gate_final(tmp_path / "p.json", ["all", "scored"])
+    want = all(s[b]["nll_t3"] < s[b]["nll_t2"] < s[b]["nll_t1"] for b in ("all", "scored"))
+    assert ok == want and "LOOP_GATE_FINAL" in msg
+    syn = tmp_path / "syn.json"
+    syn.write_text(json.dumps({"buckets": {"all": {"nll_t1": 1.0, "nll_t2": 0.9, "nll_t3": 0.8, "tokens": 9},
+                                           "p8k": {"nll_t1": 1.0, "nll_t2": 0.9, "nll_t3": 0.95, "tokens": 9}}}))
+    assert gate.gate_final(syn, ["all"])[0] and not gate.gate_final(syn, ["all", "p8k"])[0]
+    assert not gate.gate_final(syn, ["all"], margin=0.2)[0]
+    with pytest.raises(SystemExit, match="lacks T=1/2/3"):
+        gate.gate_final(tmp_path / "b.json", ["all"])
+    rc = subprocess.run([sys.executable, "-m", "omk_qad.loop.gate", "final", str(syn), "--buckets", "all,p8k"],
+                        capture_output=True, text=True, check=False)
+    assert rc.returncode == 1 and rc.stdout.startswith("LOOP_GATE_FINAL FAIL")

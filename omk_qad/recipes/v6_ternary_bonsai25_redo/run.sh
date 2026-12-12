@@ -7,6 +7,8 @@
 #   run.sh snapshot [label]            pin this step's checkpoint (+ an export request) and keep training
 #   run.sh status
 #   run.sh export CKPT OUT.gguf TYPE   GGUF of a checkpoint, TYPE = PTQ1_0 | PQ2_0
+#   run.sh export-dense CKPT DIR DTYPE  the student as a plain HF checkpoint (served weights; DTYPE source|fp16|fp32)
+#                                      = the base of the loop adapter (recipes/v6_ternary_loop_adapter, bm-920)
 #   run.sh score OUT.gguf              klk / top1 of a GGUF on the cache's held-out eval set (omk_qad.gguf_score)
 #
 # Everything host-specific is in the template below; the rest is the omk_qad command line of the recipe.
@@ -58,7 +60,10 @@ case "${1:-}" in
   export)   env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -m omk_qad.train --phase export "${RECIPE[@]}" --device cpu \
               --export-device "$EXPORT_DEVICE" --load "$2" --gguf "$3" --ternary-type "$4" --file-type "$4" \
               --out "$3.export" ;;
+  export-dense) env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -m omk_qad.train --phase export "${RECIPE[@]}" \
+              --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --out-hf "$3" --out-hf-dtype "$4" \
+              --out "$3.export" ;;
   score)    env "${SCORE_ENV[@]}" "$PY" -m omk_qad.gguf_score --gguf "$2" --eval "$CACHE/eval.pt" --bin "$LLAMA_TOPK" \
               --n-vocab 248320 --expect-scored 211855 --device cuda:0 --out "$2.score.json" ;;
-  *)        sed -n 4,12p "$0"; exit 2 ;;
+  *)        sed -n 4,13p "$0"; exit 2 ;;
 esac

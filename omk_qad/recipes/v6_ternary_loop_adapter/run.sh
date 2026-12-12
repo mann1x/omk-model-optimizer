@@ -6,6 +6,10 @@
 #   run.sh train-a                     phase A: 150 steps, zero-init, LoRA frozen       (resume = the same command)
 #   run.sh train-b                     phase B: 210 steps from A's final, LoRA on       (only after gate A, README)
 #   run.sh drain|pause|continue|status A|B      run control of phase A or B (python -m omk_qad.runctl)
+#   run.sh probe-base NAME             held-out NLL of BASE at T=1 by position / role bucket  (omk_qad.loop.probe)
+#   run.sh probe ADAPTER NAME          the same with a loop adapter at T=1/2/3                (resume = same command)
+#   run.sh gate-a                      phase-A gate on phase A's last validation              (omk_qad.loop.gate a)
+#   run.sh gate-final NAME             NLL(T3) < NLL(T2) < NLL(T1) per bucket of probe NAME   (omk_qad.loop.gate final)
 #
 set -euo pipefail
 
@@ -16,6 +20,8 @@ BASE=/mnt/sdc/ml/models/Qwen3.8-27B-Omnimerge-v6-ternary-b25redo-dense   # dense
 TEACHER_CACHE=/mnt/sdc/omk-model-optimizer/runs/v6_qad_onpolicy/cache    # v6 BF16 top-64 on corpus_v1 train (6537 rows)
 EVAL=/mnt/sdc/omk-model-optimizer/runs/v6_onpolicy/corpus_v1/eval.roles.jsonl
 RUNS=/mnt/sdc/ml/bm920_loop/runs
+PROBES=/mnt/sdc/ml/bm920_loop/probes                              # probe NAME -> $PROBES/NAME.jsonl + .summary.json
+GATE_BUCKETS=all,p0_4k,p4_8k,p8k                                  # + the tool-span role bucket once named (README)
 WANDB_PROJECT=omk-loop-v6                                         # W&B key: WANDB_API_KEY in the environment
 TRAIN_ENV=(CUDA_VISIBLE_DEVICES=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 CPU_PREFIX=(taskset -c 0-15)
@@ -41,5 +47,13 @@ case "${1:-}" in
   pause)    "${CTL[@]}" pause "$RUNS/v6tern_loop_${2,,}" ;;
   continue) "${CTL[@]}" run "$RUNS/v6tern_loop_${2,,}" ;;
   status)   "${CTL[@]}" status "$RUNS/v6tern_loop_${2,,}" ;;
-  *)        sed -n 6,9p "$0"; exit 2 ;;
+  probe-base) env "${TRAIN_ENV[@]}" "${CPU_PREFIX[@]}" "$PY" -u -m omk_qad.loop.probe --model "$BASE" --data "$EVAL" \
+              --every 1 --seq-len 16384 --device cuda:0 --out "$PROBES/$2.jsonl" --summary "$PROBES/$2.summary.json" \
+              >> "$PROBES/$2.log" 2>&1 < /dev/null ;;
+  probe)    env "${TRAIN_ENV[@]}" "${CPU_PREFIX[@]}" "$PY" -u -m omk_qad.loop.probe --model "$BASE" --data "$EVAL" \
+              --adapter "$2" --passes 2,3 --every 1 --seq-len 16384 --device cuda:0 --out "$PROBES/$3.jsonl" \
+              --summary "$PROBES/$3.summary.json" >> "$PROBES/$3.log" 2>&1 < /dev/null ;;
+  gate-a)   "$PY" -m omk_qad.loop.gate a "$RUNS/v6tern_loop_a/val.jsonl" --min-tanh 0.08 ;;
+  gate-final) "$PY" -m omk_qad.loop.gate final "$PROBES/$2.summary.json" --buckets "$GATE_BUCKETS" ;;
+  *)        sed -n 6,13p "$0"; exit 2 ;;
 esac

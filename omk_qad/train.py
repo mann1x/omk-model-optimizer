@@ -2177,6 +2177,7 @@ RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "save_e
                 "background_save", "ternary_type", "export_device",
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
                 "llama_cpp", "teacher_gguf_bin", "teacher_ngl", "teacher_ubatch", "cache_bs", "gguf", "out_hf",
+                "out_hf_dtype",
                 "loss_chunk", "eval_set",  # an eval set only measures: a run may gain one on resume
                 "source_window", "sft_eval",  # telemetry / measurement only
                 "dp_check_every", "dp_timeout_min"}  # data parallel: how often ranks are compared, collective timeout
@@ -3262,6 +3263,7 @@ def phase_export(a) -> None:
     """GGUF of the trained (or, without --load, the untrained = PTQ floor) student at the layout's plan.
 
     ``--mode bf16``: the source HF checkpoint with the trained tensors of ``--load`` written in (``--out-hf``).
+    ``--mode qad --out-hf DIR``: the student as a plain HF checkpoint, every weight as it is served (export_dense).
     """
     if a.mode == "bf16":
         from .recovery import export_bf16
@@ -3307,6 +3309,11 @@ def phase_export(a) -> None:
                                delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
         if a.init_fp_from_gguf:
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say)
+    if a.out_hf:  # bm-920: the student as a plain HF checkpoint (served weights), instead of a GGUF
+        from .recovery import export_dense
+
+        export_dense(student, latents, layout, Path(a.model), Path(a.out_hf), a.load or "", a.out_hf_dtype, say)
+        return
     from .imatrix import load as load_imatrix
     from .imatrix import load_any
 
@@ -3350,7 +3357,10 @@ def main(argv=None) -> None:
     ap.add_argument("--router-gate", default="",
                     help="top_ratio,entropy_ratio,top_abs (e.g. 1.5,0.85,0.25): checkpoint and stop the run when a "
                          "layer's routing concentrates vs the init eval; empty = off")
-    ap.add_argument("--out-hf", default="", help="bf16 export: output HF checkpoint dir (must be new/empty)")
+    ap.add_argument("--out-hf", default="", help="export: output HF checkpoint dir (must be new/empty). --mode bf16: "
+                    "the trained tensors written into the source; --mode qad: the student's served weights (dense)")
+    ap.add_argument("--out-hf-dtype", choices=["source", "bf16", "fp16", "fp32"], default="source",
+                    help="--mode qad --out-hf: dtype of the 2-D weights (1-D params are always fp32)")
     ap.add_argument("--anchor", action="store_true", help="cache: add --model's top-K as the ANCHOR targets of the "
                     "anchor-role positions of an existing role cache (bf16 recovery: the original student)")
     ap.add_argument("--anchor-weight", type=float, default=1.0, help="train: weight of the anchor-role loss")

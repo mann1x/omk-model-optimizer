@@ -13,23 +13,39 @@ The released OmnimergeLoop-v6 adapter (bm-918 `b210`) was trained on v6 BF16 and
 ## Use
 
 ```bash
-./run.sh train-a        # phase A, 150 steps; resume = the same command
-./run.sh status A
-./run.sh train-b        # phase B, 210 steps from A's final -- only after gate A passes
+# 0. base: the redo final as a plain HF checkpoint (recipes/v6_ternary_bonsai25_redo), then the parity gate
+../v6_ternary_bonsai25_redo/run.sh export-dense $REDO/stage1/final.pt $BASE source
+#    parity: T=1 logits of $BASE vs the exported PTQ1_0 GGUF (omk_qad.gguf_score) -- KL < 1e-3, top-1 >= 0.99
+# 1. baseline: the base alone, and the base + the released bm-918 b210 adapter
+./run.sh probe-base base_t1
+./run.sh probe /mnt/sdc/ml/bm918_loop/runs/v6loop_b/ckpt_210.safetensors b210_on_ternary   # bm-918 b210
+# 2. train
+./run.sh train-a            # resume = the same command; ./run.sh drain A
+./run.sh gate-a             # exit 0 = PASS -> phase B
+./run.sh train-b
+# 3. final gate
+./run.sh probe $RUNS/v6tern_loop_b/final.safetensors final_b
+./run.sh gate-final final_b
 ```
 
-**Gate A** (read the last line of `RUNS/v6tern_loop_a/val.jsonl`): `nll_t2.all < nll_base_t1.all` and
-`max_abs_tanh_gs >= 0.08`. **Final gates:** NLL(T3) < NLL(T2) < NLL(T1) in every position bucket (0-4k / 4-8k / 8k+)
-and on tool spans; KL to v6 BF16 at T=3 below the ternary's T=1. Then conversion to the GGUF loop adapter
-(opencoti `convert-looped-adapter.py`), a pandorum test tag, the owner's hand test, publish.
+**Gate A** (`run.sh gate-a`, `omk_qad.loop.gate a`): on phase A's last validation `nll_t2.all < nll_base_t1.all` and
+`max_abs_tanh_gs >= 0.08`. **Final gate** (`run.sh gate-final`, `omk_qad.loop.gate final`): NLL(T3) < NLL(T2) < NLL(T1)
+in every bucket of `GATE_BUCKETS` on the 154 corpus_v1 eval windows (16k); add the tool-span role bucket
+(`role<r>`, the corpus card names the role codes) before using it. Then the KL to v6 BF16 at T=3 below the ternary's
+T=1, conversion to the GGUF loop adapter (opencoti `convert-looped-adapter.py`), a pandorum test tag, the owner's hand
+test, publish (omnimergekit's canonical publishers, owner 2026-12-12).
 
-## Not yet runnable (omk_qad features to add before launch)
+## omk_qad features (built 2026-12-12)
 
-- **dense base**: `BASE` is produced from the redo's `final.pt` (served weights: trits x scale with the PrismML rotation
-  undone, frozen fp params, F32 gates) into an HF BF16 dir of the Qwen3.8-27B layout -- omk_qad's `--out-hf` export
-  exists only for `--mode bf16` today. Parity gate vs the PTQ1_0 GGUF (`omk_qad.gguf_score`): KL < 1e-3, top-1 >= 0.99.
-- **NLL baseline / gates**: the position-bucketed NLL of bm-918 ran through `omnimergekit/recipes/omnimergeloop_v6/
-  bm918_nll_probe.py` on upstream's model code; it moves into `omk_qad.loop` (same buckets, same windows).
-- **gate A readout** as an omk_qad command instead of reading `val.jsonl` by hand.
+- **dense base**: `omk_qad.train --phase export --mode qad --out-hf DIR` writes the student as a plain HF checkpoint:
+  every latent as `Latent.served()` (ternary: trits x scale unfolded to the model basis), every other parameter
+  (the frozen Bonsai norms / gates included) as the student holds it, 1-D params fp32, the rest `--out-hf-dtype`.
+  Report `omk_dense_export.json` (`export_only_unquantized` lists any GGUF tensor the copy does not quantize).
+- **probe**: `omk_qad.loop.probe`, the torch port of `bm918_nll_probe.py` on omk_qad.loop's model: buckets `all`,
+  `scored`, `p0_4k` / `p4_8k` / `p8k`, `role<r>`, `role<r>_<pos>`; its `scored` bucket equals the trainer's own
+  validation of the same adapter and rows (CPU test).
+- **gates**: `omk_qad.loop.gate a | final`, exit 0 = PASS.
+
+**Not built:** the KL-to-v6 gate at T=3 on the cache's eval.pt (a loop-model scorer against the teacher top-64).
 
 `history/bm918_train_ab.sh` = the bm-918 run as it ran (released adapter).

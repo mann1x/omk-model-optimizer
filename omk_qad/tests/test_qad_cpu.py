@@ -1539,3 +1539,67 @@ def test_export_and_save_options_are_not_part_of_a_runs_identity():
     for k in ("export_device", "ternary_type", "background_save", "save_minutes", "save_every", "snapshot_every",
               "snapshot_keep", "eval_every"):
         assert k in RUNTIME_ARGS, k
+
+
+def test_dense_export_of_a_ternary_student_serves_what_training_served(setup):
+    """bm-920: ``--phase export --mode qad --out-hf`` = the student as a plain HF checkpoint.
+
+    Every latent is written as Latent.served() (ternary: unfolded to the model basis), every other student
+    parameter as the student holds it; a plain transformers load of the dir gives the student's logits.
+    """
+    import shutil
+
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM
+
+    from omk_qad import train as T
+    from omk_qad.recovery import checkpoint_keys, key_for
+
+    model, lay = setup["dense_tied"]
+    tl = _ternary_layout(lay, WORK / "layout_tied_ternary_dense.pt")
+    run, out = WORK / "run_tied_ternary_dense", WORK / "tied_ternary_dense_hf"
+    for d in (run, out):
+        if d.exists():
+            shutil.rmtree(d)  # this test's own scratch
+    _run("omk_qad.train", *TRAIN, "--model", str(model), "--layout", str(tl), "--cache", str(setup["cache_tied"]),
+         "--out", str(run), "--steps", "2", "--eval-every", "2", "--save-every", "2", "--lr", "6e-5", "--loss", "kl")
+    final = run / "stage1" / "final.pt"
+    _run("omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cpu",
+         "--load", str(final), "--out-hf", str(out), "--out-hf-dtype", "fp32", "--latent-dtype", "fp16",
+         "--latent-min", "65536")
+    rep = json.loads((out / "omk_dense_export.json").read_text())
+    # token_embd is direct-mapped onto the tied latent: every quantized GGUF target is one the dense copy serves
+    assert rep["ternary_latents"] > 0 and rep["step"] == 2 and rep["export_only_unquantized"] == []
+    with pytest.raises(AssertionError, match="never overwritten"):
+        _run("omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cpu",
+             "--load", str(final), "--out-hf", str(out), "--latent-dtype", "fp16", "--latent-min", "65536")
+
+    a = _args(model, latent_dtype="fp16", loss="kl", imatrix=str(setup["cache_tied"] / "imatrix.pt"))
+    student, lats, _, _, _ = T.build_student(a, torch.load(tl, weights_only=False))
+    T.load_state(str(final), lats, student, None, weights_only=True)
+    keys = checkpoint_keys(out)
+    dense = {}
+    for shard in sorted(set(keys.values())):
+        dense.update(load_file(out / shard))
+    n_tern = 0
+    for n, lat in lats.items():
+        got = dense[key_for(n, keys)]
+        assert torch.equal(got, lat.served(torch.float32).cpu()), n
+        n_tern += lat.basis is not None
+    assert n_tern == rep["ternary_latents"]
+
+    # a plain fp32 model of the source with the served weights put in by hand == the dense dir loaded by transformers
+    from omk_qad.ptq import load_text_causal_lm
+
+    ref, _ = load_text_causal_lm(str(model), "cpu", torch.float32)
+    own = dict(student.named_parameters())
+    with torch.no_grad():
+        for n, p in ref.named_parameters():
+            p.copy_(lats[n].served(torch.float32) if n in lats else own[n].data.float())
+        ids = torch.tensor([[1, 5, 9, 17, 33, 65, 3, 7, 11, 2]])
+        want = ref(input_ids=ids).logits.float()
+        plain = AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32)
+        got = plain(input_ids=ids).logits.float()
+        base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.float32)(input_ids=ids).logits.float()
+    assert torch.allclose(got, want, atol=1e-5), (got - want).abs().max()
+    assert (base - want).abs().max() > 1e-2  # the trained ternary differs from the source: the test can fail

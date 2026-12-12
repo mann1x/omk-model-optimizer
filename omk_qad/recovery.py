@@ -220,14 +220,20 @@ def build_student_bf16(a, load_fn, say):
 
 # ===================================================================================================== export
 def checkpoint_keys(model_dir: Path) -> dict[str, str]:
-    """{checkpoint tensor key: shard file} of a safetensors checkpoint (sharded or single)."""
+    """{checkpoint tensor key: shard file} of a safetensors checkpoint (the index, else every *.safetensors file)."""
     idx = model_dir / "model.safetensors.index.json"
     if idx.exists():
         return dict(json.loads(idx.read_text())["weight_map"])
     from safetensors import safe_open
 
-    with safe_open(model_dir / "model.safetensors", "pt") as f:
-        return dict.fromkeys(f.keys(), "model.safetensors")
+    out = {}  # no index: every *.safetensors file (a tiny model keeps its MTP head in model-mtp.safetensors)
+    for path in sorted(model_dir.glob("*.safetensors")):
+        with safe_open(path, "pt") as f:
+            for k in f.keys():  # noqa: SIM118 (safe_open handle, not a dict)
+                if k in out:
+                    raise SystemExit(f"{model_dir}: {k} in both {out[k]} and {path.name}")
+                out[k] = path.name
+    return out
 
 
 def key_for(name: str, keys: dict[str, str]) -> str:
@@ -257,12 +263,32 @@ def export_bf16(src: Path, ckpt: str, out: Path, say) -> dict:
 
 
 def _export_bf16(src, ck, ckpt, keys, mapped, trained, out: Path, say, t0) -> dict:
-    """The bf16 export, built in ``<out>.partial/`` and renamed to ``out`` once verified (a kill leaves no out)."""
+    """The bf16 export: the trained tensors of ``ckpt`` into a copy of ``src`` (1-D fp params kept fp32)."""
+    # The 1-D fp params (router and norm scales) are trained in fp32 and written in fp32: a scale near 32 has a bf16
+    # spacing of 0.25, so a cast to the source dtype rounds a whole run of training back to the vendor value (2 of 30
+    # router.scale tensors differed after 300 steps, 2026-11-20). The latents are bf16 or fp16 by construction and keep
+    # the source dtype.
+    fp32 = {key_for(n, keys) for n in ck["fp"]}
+    rep = write_hf_with(src, out, {k: (lambda t=t: t) for k, t in mapped.items()},
+                        lambda k, t: torch.float32 if k in fp32 else t.dtype, say)
+    rep = {"source": str(src), "checkpoint": ckpt, "step": ck["step"], **rep, "seconds": round(time.time() - t0, 1),
+           "fp32_keys": sorted(fp32)}
+    return _finish_hf(out, rep, "omk_bf16_export.json", say,
+                      f"EXPORT_BF16 {out}: {rep['replaced']} trained tensors written, {rep['unchanged_verified']} "
+                      f"others verified identical ({rep['seconds']}s)")
+
+
+def write_hf_with(src: Path, out: Path, mapped: dict, dtype_of, say) -> dict:
+    """``src``'s HF checkpoint copied into ``<out>.partial/`` with ``mapped`` {key: () -> tensor} written in.
+
+    Every non-safetensors file (configs, tokenizer, chat template, processor) is copied as is; a replaced tensor is
+    cast to ``dtype_of(key, source tensor)`` and must keep the source shape; every other tensor is verified bit for
+    bit. ``_finish_hf`` renames the dir into place once the report is written (a kill leaves no ``out``).
+    """
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    from .runctl import atomic_json
-
+    keys = checkpoint_keys(src)
     part = out.with_name(out.name + ".partial")
     if part.exists():  # a killed export: incomplete by construction (the report is written last, then renamed)
         say(f"export: removing {part}, left by an export that never finished")
@@ -271,11 +297,6 @@ def _export_bf16(src, ck, ckpt, keys, mapped, trained, out: Path, say, t0) -> di
     for f in src.iterdir():  # configs, tokenizer, chat template, processor files: copied as they are
         if f.is_file() and not f.name.endswith(".safetensors"):
             shutil.copy2(f, part / f.name)
-    # The 1-D fp params (router and norm scales) are trained in fp32 and written in fp32: a scale near 32 has a bf16
-    # spacing of 0.25, so a cast to the source dtype rounds a whole run of training back to the vendor value (2 of 30
-    # router.scale tensors differed after 300 steps, 2026-11-20). The latents are bf16 or fp16 by construction and keep
-    # the source dtype.
-    fp32 = {key_for(n, keys) for n in ck["fp"]}
     replaced, shards = [], sorted(set(keys.values()))
     for shard in shards:
         with safe_open(src / shard, "pt") as f:
@@ -284,7 +305,7 @@ def _export_bf16(src, ck, ckpt, keys, mapped, trained, out: Path, say, t0) -> di
             for k in f.keys():  # noqa: SIM118 (safe_open handle, not a dict)
                 t = f.get_tensor(k)
                 if k in mapped:
-                    new = mapped[k].to(torch.float32 if k in fp32 else t.dtype)
+                    new = mapped[k]().to(dtype_of(k, t))
                     if new.shape != t.shape:
                         raise SystemExit(f"export: {k} shape {tuple(new.shape)} != source {tuple(t.shape)}")
                     tensors[k] = new.contiguous()
@@ -296,15 +317,20 @@ def _export_bf16(src, ck, ckpt, keys, mapped, trained, out: Path, say, t0) -> di
     if len(replaced) != len(mapped):
         raise SystemExit(f"export: wrote {len(replaced)} of {len(mapped)} trained tensors")
     unchanged = verify_export(src, part, set(replaced))
-    rep = {"source": str(src), "checkpoint": ckpt, "step": ck["step"], "replaced": len(replaced),
-           "unchanged_verified": unchanged, "shards": shards, "seconds": round(time.time() - t0, 1),
-           "replaced_keys": sorted(replaced), "fp32_keys": sorted(fp32)}
-    atomic_json(part / "omk_bf16_export.json", rep)
+    return {"replaced": len(replaced), "unchanged_verified": unchanged, "shards": shards,
+            "replaced_keys": sorted(replaced)}
+
+
+def _finish_hf(out: Path, rep: dict, report_name: str, say, line: str) -> dict:
+    """Write the report into ``<out>.partial/`` and rename it to ``out`` (empty or absent: checked by the caller)."""
+    from .runctl import atomic_json
+
+    part = out.with_name(out.name + ".partial")
+    atomic_json(part / report_name, rep)
     if out.exists():
-        out.rmdir()  # empty (checked above)
+        out.rmdir()
     os.replace(part, out)
-    say(f"EXPORT_BF16 {out}: {len(replaced)} trained tensors written, {unchanged} others verified identical "
-        f"({rep['seconds']}s)")
+    say(line)
     return rep
 
 
@@ -324,3 +350,68 @@ def verify_export(src: Path, out: Path, replaced: set[str]) -> int:
                     raise SystemExit(f"export verify: untouched tensor {k} changed")
                 n += 1
     return n
+
+
+def export_dense(student, latents: dict, layout: dict, src: Path, out: Path, ckpt: str, dtype: str, say) -> dict:
+    """A QAD student as a plain HF checkpoint: every weight as the student serves it (bm-920).
+
+    Each latent is written as ``Latent.served()``: its quantized segments encoded and decoded exactly as training
+    served them, a ternary one unfolded to the model basis (trits x scale with the PrismML rotation undone), a frozen
+    one included. Every other parameter of the student (trained or frozen fp params, e.g. the Bonsai norms / gates a
+    ``--init-fp-from-gguf`` run seeded) is written as the student holds it. The 1-D ones stay fp32 (see _export_bf16);
+    the rest in ``dtype`` (``source`` = the source tensor's dtype, or fp16 / fp32). Tensors the student does not hold
+    (a vision tower) are copied bit for bit. A layout target that is quantized only at GGUF export (``--export-only``)
+    is NOT quantized here: it is listed in the report as ``export_only_unquantized`` (the GGUF and this copy differ
+    there; names are GGUF tensor names).
+    """
+    t0 = time.time()
+    keys = checkpoint_keys(src)
+    by_name = dict(student.named_parameters())
+    unmapped = [n for n in by_name if not any(k in keys for k in (n, n.replace("model.", "model.language_model.", 1)))]
+    if unmapped:
+        raise SystemExit(f"export: {len(unmapped)} student parameters have no key in {src}, e.g. {unmapped[:4]}")
+    lat_of = {n: lat for n, lat in latents.items() if n in by_name}
+    mapped = {}
+    for n, p in by_name.items():
+        if n in lat_of:
+            mapped[key_for(n, keys)] = lambda lat=lat_of[n]: lat.served(torch.float32).cpu()
+        else:
+            mapped[key_for(n, keys)] = lambda p=p: p.data.float().cpu()
+    want = {"source": None, "fp16": torch.float16, "fp32": torch.float32, "bf16": torch.bfloat16}[dtype]
+    fp1d = {key_for(n, keys) for n, p in by_name.items() if p.ndim == 1}
+
+    def dtype_of(k, t):
+        return torch.float32 if k in fp1d else (want or t.dtype)
+
+    trained_q = {n for n, lat in latents.items() if lat.segments}
+    served_g = {seg.gguf for lat in latents.values() for seg in lat.segments}  # GGUF tensors a latent segment serves
+    plain = {"F32", "F16", "BF16"}
+    export_only = sorted(g for g, t in (layout.get("targets") or {}).items()
+                         if str(t.get("type", "")).upper() not in plain and g not in served_g)
+    lock_name = out.with_name(out.name + ".lock")
+    from .runctl import RunLock
+
+    lock = RunLock(lock_name, f"export {out}")
+    try:
+        if out.exists() and any(out.iterdir()):
+            raise SystemExit(f"export: {out} is not empty (an export is never overwritten)")
+        rep = write_hf_with(src, out, mapped, dtype_of, say)
+        step = 0
+        if ckpt:
+            ck = torch.load(ckpt, map_location="cpu", weights_only=False, mmap=True)
+            step = int(ck.get("step", 0))
+            del ck
+        rep = {"source": str(src), "checkpoint": ckpt, "step": step, "dtype": dtype, **rep,
+               "latents_served": len(lat_of), "quantized_latents": len(trained_q & set(lat_of)),
+               "ternary_latents": sum(1 for lat in lat_of.values() if lat.basis is not None),
+               "export_only_unquantized": export_only, "fp32_keys": sorted(fp1d),
+               "seconds": round(time.time() - t0, 1)}
+        if export_only:
+            say(f"EXPORT_DENSE warning: {len(export_only)} export-only targets written UNQUANTIZED, e.g. "
+                f"{export_only[:4]}")
+        return _finish_hf(out, rep, "omk_dense_export.json", say,
+                          f"EXPORT_DENSE {out}: {rep['replaced']} tensors as served ({rep['latents_served']} latents, "
+                          f"{rep['ternary_latents']} ternary), {rep['unchanged_verified']} others verified identical "
+                          f"({rep['seconds']}s)")
+    finally:
+        lock.release()
