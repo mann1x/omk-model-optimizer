@@ -90,6 +90,15 @@ to an uninterrupted run (CPU test). Stage 1 lives in `O/stage1`. Each stage 2 is
 initialised weights-only from `O/stage1/final.pt` (`--init-from`), so several stage-2 recipes can start from
 one stage 1. A finished stage or branch is immutable (a relaunch is refused).
 
+**Run control and recipes.** `python -m omk_qad.runctl {status|drain|pause|run|snapshot} <run>` drives a live run
+(`drain` = checkpoint at the next step and exit, `--wait` until the process is gone; refused when no process holds
+`run.lock`). `--background-save` writes checkpoints from a rank-0 thread (the GPUs wait only for the host copy) and
+a numbered snapshot of a step just saved is a hardlink of `last.pt`. `--phase export --ternary-type PTQ1_0` exports a
+PQ2_0-trained student as PTQ1_0 (same trits and basis). A recipe is a directory under [`recipes/`](recipes/): a
+`run.sh` that holds only a template of host paths and the omk_qad command line per action (train / resume, drain,
+pause, snapshot, status, export), a README with the inputs and results, and `history/` with each segment's command
+as it ran -- e.g. [`recipes/v6_ternary_bonsai25_redo/`](recipes/v6_ternary_bonsai25_redo/).
+
 Rest presets (llama.cpp dry-run sizes, `layout --compare`, MTP head at Q4_K included), 2-bit class fixed at IQ2_XXS:
 
 | rest | IQ2_M | IQ2_S | IQ3_XXS | IQ3_S | IQ3_M | Q2_K | Q3_K_S | Q3_K_M | bolt (Q8_0) |

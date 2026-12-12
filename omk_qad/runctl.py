@@ -27,6 +27,16 @@ The rules (docs: backup_models/docs/plans/plan_omk_qad_run_safety.md):
                                      first run writes the manifest; later runs compare and refuse on a difference
   file_id(path)                      cheap content identity of a (possibly huge) file
   publish_verified(out, build)       build under a temp name, rename into place only when it verified
+  BackgroundWriter(say)              one thread writes checkpoint files in order while the caller keeps going
+
+CLI (the run control of an omk_qad run dir, what a recipe's run.sh calls):
+  python -m omk_qad.runctl status   RUN      state.json + whether a process holds the run
+  python -m omk_qad.runctl drain    RUN [--wait]   checkpoint at the next step boundary and exit (= stop); --wait
+                                             blocks until the process has exited
+  python -m omk_qad.runctl pause    RUN      checkpoint and park, the model stays loaded; ``run`` continues it
+  python -m omk_qad.runctl run      RUN
+  python -m omk_qad.runctl snapshot RUN [--label L]   pin this step's checkpoint + an export request
+RUN = a run's --out dir (its newest stage dir is used) or a stage dir. Resume = launch the same command again.
 """
 
 from __future__ import annotations
@@ -433,3 +443,59 @@ def check_identity(path: str | Path, current: dict, allow: dict[str, str | None]
         man["identity"] = cur
         atomic_json(path, man)
     return man
+
+
+def _stage_dir(run: Path) -> Path:
+    """``run`` if it holds a control file, else its stage dir with the newest state.json."""
+    if (run / "control").exists() or (run / "state.json").exists():
+        return run
+    stages = sorted((d for d in run.glob("stage*") if (d / "state.json").exists()),
+                    key=lambda d: (d / "state.json").stat().st_mtime)
+    if not stages:
+        raise SystemExit(f"{run}: no omk_qad run here (no control / state.json, no stage*/state.json)")
+    return stages[-1]
+
+
+def _held(lock: Path) -> bool:
+    """A live process holds ``lock`` (flock): the run is going."""
+    if not lock.exists():
+        return False
+    with open(lock) as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    return False
+
+
+def main(argv: list[str] | None = None) -> None:
+    """``python -m omk_qad.runctl {status|drain|pause|run|snapshot} RUN`` (see the module docstring)."""
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m omk_qad.runctl", description="run control of an omk_qad run dir")
+    ap.add_argument("action", choices=("status", "drain", "pause", "run", "snapshot"))
+    ap.add_argument("run", type=Path, help="the run's --out dir or one of its stage dirs")
+    ap.add_argument("--label", default="", help="snapshot: label of the pinned snapshot")
+    ap.add_argument("--wait", action="store_true", help="drain: block until the process has exited")
+    ap.add_argument("--poll", type=float, default=10.0)
+    a = ap.parse_args(argv)
+    d = _stage_dir(a.run)
+    lock, ctl, state = d / "run.lock", d / "control", d / "state.json"
+    live = _held(lock)
+    if a.action != "status":
+        if not live:
+            raise SystemExit(f"RUNCTL_REFUSED {a.action}: no process holds {lock} (resume = launch the run again)")
+        atomic_write(ctl, (f"snapshot {a.label}".strip() if a.action == "snapshot" else a.action) + "\n")
+        print(f"RUNCTL {a.action} -> {ctl}")
+    if a.action == "drain" and a.wait:
+        while _held(lock):
+            time.sleep(a.poll)
+        live = False
+    st = json.loads(state.read_text()) if state.exists() else {}
+    print(f"RUNCTL_STATUS {d}: process {'running' if live else 'none'}; state "
+          + json.dumps({k: st.get(k) for k in ("status", "step", "loss", "pid", "time") if k in st}))
+
+
+if __name__ == "__main__":
+    main()

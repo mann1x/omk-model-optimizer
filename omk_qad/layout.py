@@ -401,6 +401,33 @@ def retype(layout: dict, cls_types: dict[str, str]) -> dict:
     return out
 
 
+def retype_ternary(layout: dict, to: str) -> dict:
+    """A copy of ``layout`` with every ternary type (targets, fixed, overrides) at ``to`` (PQ2_0 <-> PTQ1_0).
+
+    The two ternary formats store the same trits and the same prism.hadamard basis (one block, one sign table):
+    a student trained at one exports at the other. Every other field is kept.
+    """
+    import copy
+
+    if to not in TERNARY_TYPES:
+        raise SystemExit(f"--ternary-type {to!r}: one of {TERNARY_TYPES}")
+    out = copy.deepcopy(layout)
+
+    def tern(v):
+        return to if isinstance(v, str) and v.upper() in TERNARY_TYPES else v
+
+    n = 0
+    for t in out["targets"].values():
+        if t["type"].upper() in TERNARY_TYPES:
+            t["type"], n = to, n + 1
+    if not n:
+        raise SystemExit(f"--ternary-type {to}: the layout has no ternary targets")
+    for key in ("fixed", "overrides", "retyped"):
+        if isinstance(out.get(key), dict):
+            out[key] = {k: tern(v) for k, v in out[key].items()}
+    return out
+
+
 def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None = None,
                 overrides: dict[str, str] | None = None, regex: dict[str, str] | None = None,
                 mtp_type: str = DEFAULT_MTP_TYPE, allow_low: bool = False, ref: dict[str, str] | None = None) -> dict:

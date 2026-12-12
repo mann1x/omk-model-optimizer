@@ -2174,7 +2174,7 @@ STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 # Settings that do not change what a run computes: they may differ between the segments of one run.
 RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "save_every", "save_minutes", "snapshot_every",
-                "background_save",
+                "background_save", "ternary_type",
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
                 "llama_cpp", "teacher_gguf_bin", "teacher_ngl", "teacher_ubatch", "cache_bs", "gguf", "out_hf",
                 "loss_chunk", "eval_set",  # an eval set only measures: a run may gain one on resume
@@ -3276,6 +3276,11 @@ def phase_export(a) -> None:
         raise SystemExit("--imatrix-combine is a train option: export uses the imatrix the run trained with "
                          "(--imatrix auto), or pass the combined imatrix.pt itself as --imatrix")
     layout = torch.load(a.layout, weights_only=False)
+    if getattr(a, "ternary_type", ""):  # a PQ2_0-trained student exported as PTQ1_0 (same trits, same basis)
+        from .layout import retype_ternary
+
+        layout = retype_ternary(layout, a.ternary_type)
+        say(f"TERNARY_TYPE every ternary target of {a.layout} exported as {a.ternary_type}")
     from .ternary import install_layout_signs
 
     install_layout_signs(layout, say)  # the prism.hadamard sign_values written are the installed table's
@@ -3383,6 +3388,8 @@ def main(argv=None) -> None:
     ap.add_argument("--file-type", default="",
                     help="export: general.file_type label (e.g. IQ2_XXS); default the layout's ftype")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--ternary-type", default="", choices=("", "PQ2_0", "PTQ1_0"),
+                    help="export: every ternary target of the layout at this type (PQ2_0 <-> PTQ1_0, same trits)")
     ap.add_argument("--export-device", default="",
                     help="--phase export: device of the row encoder; the student stays on --device. --device cpu "
                          "--export-device cuda:0 = partial GPU offload: weights in RAM as bf16 + mmap'd checkpoint, "

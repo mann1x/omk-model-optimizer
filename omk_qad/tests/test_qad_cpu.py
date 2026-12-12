@@ -1034,6 +1034,21 @@ def test_ternary_train_export_ships_the_trained_trits(setup):
         if t.tensor_type == 142:
             assert np.array_equal(np.asarray(t.data), np.asarray(full[t.name].data)), t.name
 
+    # --ternary-type PTQ1_0 on the PQ2_0 layout: the same file as an export at a PTQ1_0 layout (bm-905 recipe)
+    rt = WORK / "tied_ptq1_0.retyped.gguf"
+    _run("omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cpu",
+         "--ternary-type", "PTQ1_0", "--load", str(final), "--gguf", str(rt), "--latent-dtype", "fp16",
+         "--latent-min", "65536")
+    rep = json.loads(rt.with_suffix(".export.json").read_text())
+    assert rep["verify_failures"] == [] and rep["type_mismatches"] == [] and rep["type_counts"]["PTQ1_0"] > 0
+    assert "PQ2_0" not in rep["type_counts"]
+    want = {t.name: t for t in gguf.GGUFReader(files["PTQ1_0"]).tensors}
+    got = list(gguf.GGUFReader(rt).tensors)
+    assert sorted(t.name for t in got) == sorted(want)
+    for t in got:
+        assert t.tensor_type == want[t.name].tensor_type, t.name
+        assert np.array_equal(np.asarray(t.data), np.asarray(want[t.name].data)), t.name
+
     reader = gguf.GGUFReader(files["PQ2_0"])
     kv = {k[len("prism.hadamard."):]: f.contents() for k, f in reader.fields.items() if k.startswith("prism.")}
     tern = sorted(t.name for t in reader.tensors if t.tensor_type == 142)

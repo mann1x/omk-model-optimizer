@@ -177,3 +177,41 @@ def test_multi_forwards_signals_to_every_child(tmp_path):
     assert time.time() - t0 < 30 and {n: r["rc"] for n, r in res.items()} == {"a": 0, "b": 0}
     assert all((tmp_path / f"{n}.st").read_text() == "drained" for n in ("a", "b"))
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_runctl_cli_controls_a_live_run_and_refuses_a_dead_one(tmp_path):
+    """bm-905 (owner 2026-12-12): a recipe's run.sh drains / pauses / snapshots through ``python -m omk_qad.runctl``.
+
+    A stage dir whose run.lock no process holds: every action but status is refused. A live holder: drain writes the
+    control file, ``--wait`` returns once the holder has exited; RUN = the --out dir resolves to its stage dir.
+    """
+    st = tmp_path / "stage1"
+    st.mkdir()
+    (st / "control").write_text("run\n")
+    atomic_json(st / "state.json", {"status": "running", "step": 7})
+    cli = [sys.executable, "-m", "omk_qad.runctl"]
+    p = subprocess.run([*cli, "drain", str(tmp_path)], capture_output=True, text=True, check=False)
+    assert p.returncode != 0 and "RUNCTL_REFUSED drain" in p.stderr
+    p = subprocess.run([*cli, "status", str(tmp_path)], capture_output=True, text=True, check=True)
+    assert "process none" in p.stdout and '"step": 7' in p.stdout
+    holder = subprocess.Popen([sys.executable, "-c", textwrap.dedent(f"""
+        import time
+        from pathlib import Path
+        from omk_qad.runctl import RunLock
+        lock = RunLock({str(st / "run.lock")!r}, "test")  # flock taken here, held until exit
+        ctl = Path({str(st / "control")!r})
+        while ctl.read_text().strip() != "drain":
+            time.sleep(0.2)
+        """)])
+    try:
+        t0 = time.time()
+        while not (st / "run.lock").exists() and time.time() - t0 < 20:
+            time.sleep(0.1)
+        time.sleep(1.0)
+        p = subprocess.run([*cli, "snapshot", str(st), "--label", "probe"], capture_output=True, text=True, check=True)
+        assert (st / "control").read_text().strip() == "snapshot probe"
+        p = subprocess.run([*cli, "drain", str(tmp_path), "--wait", "--poll", "0.2"], capture_output=True, text=True,
+                           check=True, timeout=60)
+        assert "RUNCTL drain" in p.stdout and "process none" in p.stdout and holder.poll() is not None
+    finally:
+        holder.kill()
