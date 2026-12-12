@@ -40,6 +40,7 @@ Reference recipe: NVIDIA Nemotron 3.5 Bolt 74B-A9B 24GB (experts IQ2_XXS + QAD, 
 | `kquant.py` + `kernels/kquant.{cu,cpp}` | CUDA encoders byte-identical to llama-quantize for the K-quants Q2_K … Q6_K and the legacy Q4_0 / Q4_1 / Q5_0 / Q5_1 (imatrix and no-imatrix paths; libggml is the CPU path and the oracle, no torch reference) + torch decoders (bm-901, 2026-11-19) |
 | `kfac_round.py` | H-aware rounding ([K-FAC](../docs/papers/1503.05671v7.pdf) curvature, [GPTQ](../docs/papers/2210.17323v2.pdf) error feedback) of every MLP tensor of a llama-quantize GGUF (`--stems all`: routed gate_up + down, dense gate/up/down; `--qtype auto` takes each tensor's type from the `--ref` file): RTN (= llama-quantize's codes, byte-checked), GPTQ at the encoder's 256-column block with the real encoders (project CUDA kernels for IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS, libggml for the K-quants, IQ1/IQ2_XS, IQ4_NL, Q8_0 and legacy types) and the Cholesky of A⁻¹, optional STE refinement on the full G Δ A gradient; writes the payloads into a byte copy of the PTQ GGUF (same layout, size and KV) so the GGUF-side score isolates the rounding; `--save-latents` writes the QAD seed. Guide: [`omk/docs/kfac-rounding.md`](../omk/docs/kfac-rounding.md). |
 | `gguf_teacher.py` | A GGUF teacher for `train --phase cache --teacher-gguf F`: llama.cpp returns log-probs of generated tokens only, so `llama_topk/llama_topk.cpp` (libllama, model held over a pipe) returns the top-K of every scored position of a given sequence; role-0 positions are skipped (flat filler). llama.cpp applies Gemma-4's final-logit soft cap in the graph. No imatrix on this path. Build line in the module doc. |
+| `gguf_score.py` | A GGUF scored on a QAD cache's held-out `eval.pt` the way the trainer scores the torch student: klk (a lower bound: teacher tokens outside the student's top-K get its K-th log-prob; `miss_mass` says how loose) / top-1 / per family, through `llama_topk` (the serving kernels); `--expect-scored` refuses a different scored count. Was the run-dir script `step0_gguf_student_eval.py` (bm-921). |
 
 Environment: the `omk-modelopt` conda env, built and verified by `bash omk_qad/conda_env/setup_conda_env.sh`
 (pinned requirements, this repo editable, CUDA 12.x toolkit rules, `OMK_ENV_OK` check). See
@@ -90,14 +91,14 @@ to an uninterrupted run (CPU test). Stage 1 lives in `O/stage1`. Each stage 2 is
 initialised weights-only from `O/stage1/final.pt` (`--init-from`), so several stage-2 recipes can start from
 one stage 1. A finished stage or branch is immutable (a relaunch is refused).
 
-**Run control and recipes.** `python -m omk_qad.runctl {status|drain|pause|run|snapshot} <run>` drives a live run
+**Run control and recipes.** `python -m omk_qad.runctl {status|drain|pause|run|snapshot} <run>` drives a live run of any long tool (train stage dirs, `kfac`, `kfac_round` sidecars, `loop.train`, `grpo_train`, `replay`; `runctl.open_run` is the convention)
 (`drain` = checkpoint at the next step and exit, `--wait` until the process is gone; refused when no process holds
 `run.lock`). `--background-save` writes checkpoints from a rank-0 thread (the GPUs wait only for the host copy) and
 a numbered snapshot of a step just saved is a hardlink of `last.pt`. `--phase export --ternary-type PTQ1_0` exports a
 PQ2_0-trained student as PTQ1_0 (same trits and basis). A recipe is a directory under [`recipes/`](recipes/): a
 `run.sh` that holds only a template of host paths and the omk_qad command line per action (train / resume, drain,
 pause, snapshot, status, export), a README with the inputs and results, and `history/` with each segment's command
-as it ran -- e.g. [`recipes/v6_ternary_bonsai25_redo/`](recipes/v6_ternary_bonsai25_redo/).
+as it ran -- start from [`recipes/_template/`](recipes/_template/); e.g. [`recipes/v6_ternary_bonsai25_redo/`](recipes/v6_ternary_bonsai25_redo/).
 
 Rest presets (llama.cpp dry-run sizes, `layout --compare`, MTP head at Q4_K included), 2-bit class fixed at IQ2_XXS:
 

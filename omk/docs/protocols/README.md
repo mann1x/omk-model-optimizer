@@ -19,6 +19,11 @@ The method documentation lives one level up (`../qad.md`, `../kfac-rounding.md`,
 
 ## Rules common to every protocol
 
+- **Every run is launched from a recipe** (bm-921, owner 2026-12-12): `omk_qad/recipes/<name>/run.sh` = a template of
+  host paths + the omk_qad command per action, no logic; README with inputs, segments and results; `history/` with
+  each segment's command as it ran. Start from [`omk_qad/recipes/_template/`](../../../omk_qad/recipes/_template/).
+  Run it from a clean git checkout, never a copied tree; stop / pause / status through `python -m omk_qad.runctl`.
+
 1. **One model, one corpus.** A corpus, cache, factor set or imatrix is valid for the model it was built for. Reusing
    it for another model goes through the [corpus gate](corpus-gate.md) as a new corpus.
 2. **Diff before launch.** Every run writes a run card: corpus card, recipe, code revision, layout, seed, eval set.

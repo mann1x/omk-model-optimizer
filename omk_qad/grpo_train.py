@@ -120,7 +120,8 @@ def main(argv=None) -> int:
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--wandb-project", default="omk-grpo-26b-loop")
     ap.add_argument("--wandb-name", default="")
-    ap.add_argument("--resume", default="")
+    ap.add_argument("--resume", default="",
+                    help="a checkpoint-N dir, or 'auto' = the newest checkpoint-N of --output if there is one")
     ap.add_argument("--seed", type=int, default=20261201)
     a = ap.parse_args(argv)
     import torch
@@ -133,6 +134,10 @@ def main(argv=None) -> int:
 
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=True)
+    from .runctl import open_run
+
+    # run.lock + control + state.json in OUT: python -m omk_qad.runctl {status|drain|pause|run} OUT (bm-921)
+    _lock, ctl, state = open_run(out, "omk_qad.grpo_train", log=lambda m: print(m, flush=True))
     tok = AutoTokenizer.from_pretrained(a.model)
     adds_bos = tok(text=["x"])["input_ids"][0][0] == tok.bos_token_id
     rows = load_rows(a.prefixes, "train", a.max_prompt_tokens, strip_bos=adds_bos)
@@ -227,9 +232,28 @@ def main(argv=None) -> int:
                     control.should_training_stop = True
                     print("GRPO_FAIL base weights drifted from the snapshot", flush=True)
 
+    drained = []
+
+    class RunCtl(TrainerCallback):  # drain = save a checkpoint and stop at the step boundary; pause parks here
+        def on_step_end(self, args, state_, control, **kw):
+            state.update(step=state_.global_step)
+            if ctl.boundary() == "drain":
+                control.should_save = True
+                control.should_training_stop = True
+                drained.append(state_.global_step)
+
     trainer.add_callback(Telemetry())
-    trainer.train(resume_from_checkpoint=a.resume or None)
+    trainer.add_callback(RunCtl())
+    resume = a.resume or None
+    if resume == "auto":  # the same command resumes: from the newest checkpoint-N of OUT, if any
+        resume = True if any(out.glob("checkpoint-*")) else None
+    trainer.train(resume_from_checkpoint=resume)
+    if drained:
+        state.update(status="drained", step=drained[0])
+        print(f"GRPO_DRAINED at step {drained[0]}; relaunch the same command (--resume auto) to continue", flush=True)
+        return 0
     trainer.save_model(str(out / "final"))
+    state.update(status="done")
     print("GRPO_DONE", out / "final", flush=True)
     return 0
 

@@ -10,6 +10,7 @@ import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -215,3 +216,31 @@ def test_runctl_cli_controls_a_live_run_and_refuses_a_dead_one(tmp_path):
         assert "RUNCTL drain" in p.stdout and "process none" in p.stdout and holder.poll() is not None
     finally:
         holder.kill()
+
+
+def test_runctl_resolves_run_dirs_stage_dirs_and_sidecars(tmp_path):
+    """bm-921: one runctl CLI for every long omk_qad tool.
+
+    open_run's run dir (kfac, loop.train, grpo_train), a train --out dir (its newest stage), and OUT sidecars
+    (kfac_round, replay); open_run refuses a second process on the same run dir.
+    """
+    from omk_qad.runctl import open_run, run_files
+
+    lock, ctl, st = open_run(tmp_path / "kfac", "omk_qad.kfac")
+    assert json.loads((tmp_path / "kfac" / "state.json").read_text())["status"] == "running"
+    assert run_files(tmp_path / "kfac") == (tmp_path / "kfac" / "control", tmp_path / "kfac" / "run.lock",
+                                            tmp_path / "kfac" / "state.json")
+    p = subprocess.run([sys.executable, "-c", "from omk_qad.runctl import open_run; "
+                        f"open_run({str(tmp_path / 'kfac')!r}, 'second')"], capture_output=True, text=True, check=False)
+    assert p.returncode != 0 and "RUN_REFUSED" in p.stdout + p.stderr
+    lock.release()
+    for s in ("stage1", "stage2"):
+        (tmp_path / "train" / s).mkdir(parents=True)
+        atomic_json(tmp_path / "train" / s / "state.json", {"status": "done"})
+        time.sleep(0.05)
+    assert run_files(tmp_path / "train")[0] == tmp_path / "train" / "stage2" / "control"
+    out = tmp_path / "tier-IQ2_XXS.gguf"
+    (tmp_path / "tier-IQ2_XXS.gguf.control").write_text("run\n")
+    assert run_files(out) == (Path(f"{out}.control"), Path(f"{out}.lock"), Path(f"{out}.state.json"))
+    with pytest.raises(SystemExit, match="no omk_qad run here"):
+        run_files(tmp_path / "nothing")

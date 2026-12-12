@@ -727,9 +727,10 @@ def main(argv=None) -> None:
                                      "rows": rows.rows[: a.windows],
                                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
     todo = [j for j in sel if not (out / f"layer_{j:02d}.pt").exists()]
-    from .runctl import Control as RunControl
+    from .runctl import open_run
 
-    ctl = RunControl(out / "control", name=f"kfac {out.name}", log=lambda m: print(m, flush=True))
+    # run.lock + control + state.json in OUT: python -m omk_qad.runctl {status|drain|pause|run} OUT (bm-921)
+    _lock, ctl, state = open_run(out, "omk_qad.kfac", log=lambda m: print(m, flush=True))
     groups = [todo[i : i + a.layers_per_pass] for i in range(0, len(todo), a.layers_per_pass)]
     print(f"KFAC_START {len(todo)} layers to collect ({len(sel) - len(todo)} already written) in {len(groups)} passes "
           f"x {a.windows} windows x {a.seq} tokens", flush=True)
@@ -737,6 +738,7 @@ def main(argv=None) -> None:
         if ctl.boundary() == "drain":  # pause / drain act between passes; a killed pass is redone on relaunch
             print(f"KFAC_DRAINED before pass {gi + 1}/{len(groups)} ({len(todo) - sum(len(g) for g in groups[gi:])}"
                   f"/{len(todo)} layers written this run); relaunch the same command to continue", flush=True)
+            state.update(status="drained", passes_done=gi, passes=len(groups))
             return
         accs = {j: new_acc(layers[j], device, a) for j in group}
         attach(layers, accs)
@@ -767,9 +769,11 @@ def main(argv=None) -> None:
                                 "drop_resid": a.drop_resid, "rademacher": a.rademacher,
                                 "drop_grow": a.drop_grow, "groups": a.groups})
             print(f"KFAC_LAYER {j} {info}", flush=True)
+        state.update(passes_done=gi + 1, passes=len(groups))
         del accs, acc  # the loop variable kept the last layer's accumulator (3.6 GiB on the 27B) alive into the next
         if device.type == "cuda":  # pass: pass 2 of 3-layer groups held 4 layers and OOMed (bs2, 2026-11-28)
             torch.cuda.empty_cache()
+    state.update(status="done")
     print(f"KFAC_DONE {out}", flush=True)
 
 

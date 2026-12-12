@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+r"""Score a GGUF against a QAD cache's held-out teacher eval set, the way ``omk_qad.train`` scores the torch student.
+
+The trainer's eval gives per position, over the teacher's cached top-K + one rest bin: top-1 agreement (student
+argmax == teacher top-1) and KL(teacher || student). Here the student is a GGUF run by ``llama_topk`` (libllama, the
+serving kernels), which returns only the student's own top-``--topk`` log-probs. A teacher token missing from that
+set gets the student's K-th log-prob, an upper bound on its true log-prob, so ``klk`` is a LOWER bound of the
+trainer's quantity; ``miss_mass`` (teacher probability on such tokens) says how loose it is. Score the teacher's own
+BF16 GGUF too: that is the method floor (llama.cpp vs the torch teacher).
+
+Mask = the trainer's with ``--anchor-as-teacher``: positions predicting a token whose role is > 0 (roles 1..4).
+``--expect-scored`` (the trainer's scored count) turns a mismatch into a failure.
+
+Moved here verbatim in its arithmetic from the run-dir script ``step0_gguf_student_eval.py`` (bm-892; sha256
+dadb2c843d15b7ae) that scored every v6 / Gemma GGUF so far (bm-921, owner 2026-12-12: no run-dir code).
+
+  python -m omk_qad.gguf_score --gguf F.gguf --eval CACHE/eval.pt --bin llama_topk --n-vocab 248320 \
+      --expect-scored N --out F.score.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+
+import numpy as np
+import torch
+
+from .gguf_teacher import GGUFTeacher
+from .runctl import atomic_json
+
+
+def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 262144, device: str = "cuda:0",
+          log=print) -> dict:
+    """Return klk / top1 / miss_mass of ``gguf`` on ``eval_pt`` (overall and per family)."""
+    ev = torch.load(eval_pt, weights_only=False)
+    x_all, role_all, ti_all, tv_all = ev["x"], ev["role"], ev["idx"], ev["val"]
+    fams, fam_of = ev["families"], ev["family"].tolist()
+    n_rows, seq = x_all.shape
+    g = GGUFTeacher(gguf, seq + 8, topk, n_vocab, binary, ngl=999, device=device)
+    acc = [{"n": 0, "top1": 0.0, "klk": 0.0, "miss": 0.0} for _ in fams]
+    t0 = time.time()
+    try:
+        for r in range(n_rows):
+            x = x_all[r : r + 1].long()
+            role = role_all[r].long()
+            want = (role[1:] > 0)[None]  # roles 1..4 (anchor as teacher)
+            if not want.any():
+                continue
+            gi, gv, _ = g(x, want)
+            gi = np.asarray(gi[0])
+            gv = np.asarray(gv[0].float() if torch.is_tensor(gv) else gv[0], np.float32)
+            ti, tv = ti_all[r].numpy(), tv_all[r].float().numpy()
+            f = acc[fam_of[r]]
+            for p in np.nonzero(want[0].numpy())[0]:
+                s = dict(zip(gi[p].tolist(), gv[p].tolist(), strict=True))
+                floor = gv[p, -1]
+                lps = np.array([s.get(int(t), floor) for t in ti[p]], np.float64)
+                miss = np.array([int(t) not in s for t in ti[p]])
+                lpt = tv[p].astype(np.float64)
+                pt = np.exp(lpt)
+                pt_rest = max(0.0, 1.0 - pt.sum())
+                ps_rest = max(1e-12, 1.0 - np.exp(lps).sum())
+                kl = float((pt * (lpt - lps)).sum() + (pt_rest * math.log(pt_rest) if pt_rest > 0 else 0.0)
+                           - pt_rest * math.log(ps_rest))
+                f["n"] += 1
+                f["top1"] += float(gi[p, 0] == ti[p, 0])
+                f["klk"] += kl
+                f["miss"] += float((pt * miss).sum())
+            done = sum(v["n"] for v in acc)
+            log(f"row {r + 1}/{n_rows} {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s")
+    finally:
+        g.close()
+    n = sum(v["n"] for v in acc)
+    return {"gguf": gguf, "eval": eval_pt, "topk": topk, "scored": n,
+            "klk": sum(v["klk"] for v in acc) / n, "top1": sum(v["top1"] for v in acc) / n,
+            "miss_mass": sum(v["miss"] for v in acc) / n,
+            "families": {nm: {"n": v["n"], "klk": v["klk"] / v["n"], "top1": v["top1"] / v["n"],
+                              "miss_mass": v["miss"] / v["n"]}
+                         for nm, v in zip(fams, acc, strict=True) if v["n"]}}
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI: see the module docstring."""
+    ap = argparse.ArgumentParser(prog="python -m omk_qad.gguf_score", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--gguf", required=True)
+    ap.add_argument("--eval", required=True, help="the QAD cache's eval.pt")
+    ap.add_argument("--bin", required=True, help="llama_topk binary (omk_qad/llama_topk, built against llama.cpp)")
+    ap.add_argument("--topk", type=int, default=256)
+    ap.add_argument("--n-vocab", type=int, default=262144)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--expect-scored", type=int, default=0, help="the trainer's scored count (0 = do not check)")
+    ap.add_argument("--out", default="", help="result json (written atomically)")
+    a = ap.parse_args(argv)
+    res = score(a.gguf, a.eval, a.bin, a.topk, a.n_vocab, a.device, log=lambda m: print(m, flush=True))
+    print(json.dumps(res, indent=1))
+    if a.out:
+        atomic_json(a.out, res)
+    if a.expect_scored and res["scored"] != a.expect_scored:
+        raise SystemExit(f"GGUF_SCORE SCORED_MISMATCH {res['scored']} != {a.expect_scored}")
+    print("GGUF_SCORE OK", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -28,6 +28,7 @@ The rules (docs: backup_models/docs/plans/plan_omk_qad_run_safety.md):
   file_id(path)                      cheap content identity of a (possibly huge) file
   publish_verified(out, build)       build under a temp name, rename into place only when it verified
   BackgroundWriter(say)              one thread writes checkpoint files in order while the caller keeps going
+  open_run(dir, name)                RunLock + Control + State of a run dir (the convention runctl's CLI drives)
 
 CLI (the run control of an omk_qad run dir, what a recipe's run.sh calls):
   python -m omk_qad.runctl status   RUN      state.json + whether a process holds the run
@@ -36,7 +37,9 @@ CLI (the run control of an omk_qad run dir, what a recipe's run.sh calls):
   python -m omk_qad.runctl pause    RUN      checkpoint and park, the model stays loaded; ``run`` continues it
   python -m omk_qad.runctl run      RUN
   python -m omk_qad.runctl snapshot RUN [--label L]   pin this step's checkpoint + an export request
-RUN = a run's --out dir (its newest stage dir is used) or a stage dir. Resume = launch the same command again.
+RUN = a run dir (control + run.lock + state.json: train stage dirs, omk_qad.kfac, kfac_round, loop.train,
+grpo_train -- ``open_run``), a train --out dir (its newest stage dir), or a sidecar prefix (omk_qad.replay).
+Resume = launch the same command again.
 """
 
 from __future__ import annotations
@@ -445,15 +448,36 @@ def check_identity(path: str | Path, current: dict, allow: dict[str, str | None]
     return man
 
 
-def _stage_dir(run: Path) -> Path:
-    """``run`` if it holds a control file, else its stage dir with the newest state.json."""
+def open_run(run: str | Path, name: str, log=print, **fixed) -> tuple[RunLock, Control, State]:
+    """The run-control convention of every long omk_qad tool: ``<run>/run.lock``, ``control``, ``state.json``.
+
+    One process per run dir (the lock, refused naming the holder), the control file ``python -m omk_qad.runctl``
+    writes, and the state it reports. The state starts as ``running``.
+    """
+    run = Path(run)
+    run.mkdir(parents=True, exist_ok=True)
+    lock = RunLock(run / "run.lock", f"{name} {run}")
+    ctl = Control(run / "control", name=name, log=log)
+    state = State(run / "state.json", tool=name, out=str(run))
+    state.update(status="running")
+    return lock, ctl, state
+
+
+def run_files(run: Path) -> tuple[Path, Path, Path]:
+    """(control, lock, state) of RUN: a run dir, a train --out dir (its newest stage dir), or a sidecar prefix.
+
+    Sidecar = ``RUN.control`` / ``RUN.lock`` / ``RUN.state.json`` next to an output (omk_qad.replay's capture dir).
+    """
     if (run / "control").exists() or (run / "state.json").exists():
-        return run
+        return run / "control", run / "run.lock", run / "state.json"
     stages = sorted((d for d in run.glob("stage*") if (d / "state.json").exists()),
                     key=lambda d: (d / "state.json").stat().st_mtime)
-    if not stages:
-        raise SystemExit(f"{run}: no omk_qad run here (no control / state.json, no stage*/state.json)")
-    return stages[-1]
+    if stages:
+        return stages[-1] / "control", stages[-1] / "run.lock", stages[-1] / "state.json"
+    side = Path(f"{run}.control")
+    if side.exists():
+        return side, Path(f"{run}.lock"), Path(f"{run}.state.json")
+    raise SystemExit(f"{run}: no omk_qad run here (no control / state.json, no stage*/, no {side.name})")
 
 
 def _held(lock: Path) -> bool:
@@ -480,8 +504,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--wait", action="store_true", help="drain: block until the process has exited")
     ap.add_argument("--poll", type=float, default=10.0)
     a = ap.parse_args(argv)
-    d = _stage_dir(a.run)
-    lock, ctl, state = d / "run.lock", d / "control", d / "state.json"
+    ctl, lock, state = run_files(a.run)
     live = _held(lock)
     if a.action != "status":
         if not live:
@@ -493,7 +516,8 @@ def main(argv: list[str] | None = None) -> None:
             time.sleep(a.poll)
         live = False
     st = json.loads(state.read_text()) if state.exists() else {}
-    print(f"RUNCTL_STATUS {d}: process {'running' if live else 'none'}; state "
+    where = ctl.parent if ctl.name == "control" else a.run
+    print(f"RUNCTL_STATUS {where}: process {'running' if live else 'none'}; state "
           + json.dumps({k: st.get(k) for k in ("status", "step", "loss", "pid", "time") if k in st}))
 
 

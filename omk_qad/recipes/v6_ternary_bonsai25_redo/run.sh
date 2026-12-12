@@ -7,6 +7,7 @@
 #   run.sh snapshot [label]            pin this step's checkpoint (+ an export request) and keep training
 #   run.sh status
 #   run.sh export CKPT OUT.gguf TYPE   GGUF of a checkpoint, TYPE = PTQ1_0 | PQ2_0
+#   run.sh score OUT.gguf              klk / top1 of a GGUF on the cache's held-out eval set (omk_qad.gguf_score)
 #
 # Everything host-specific is in the template below; the rest is the omk_qad command line of the recipe.
 set -euo pipefail
@@ -16,6 +17,7 @@ OMK=/mnt/sdc/omk-model-optimizer/code/omk-main                    # git checkout
 PY=/srv/ml/envs/envs/omk-modelopt/bin/python
 MODEL=/mnt/sdc/ml/models/Qwen3.8-27B-Omnimerge-v6                 # HF ManniX-ITA/Qwen3.8-27B-Omnimerge-v6
 LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386                            # llama.cpp c6c0ec6d5, built (libggml codec)
+LLAMA_TOPK=/mnt/sdc/omk-model-optimizer/opencoti_c14r10_cuda/llama_topk  # omk_qad/llama_topk on opencoti c14r10 (PQ2_0/PTQ1_0)
 CACHE=/mnt/sdc/omk-model-optimizer/runs/v6_qad_onpolicy/cache     # QAD teacher cache (v6 BF16), 6537 rows
 LAYOUT=/mnt/sdc/omk-model-optimizer/runs/v6_ternary/layout_pq2_bonsai25_embd_gatef32.pt
 IMATRIX=/mnt/sdc/omk-model-optimizer/runs/v6_ternary/bonsai_imatrix/imatrix_combined.gguf
@@ -30,6 +32,7 @@ TRAIN_ENV=(CUDA_VISIBLE_DEVICES=0,1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_HOME=/usr/
 EXPORT_ENV=(CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=20 OMK_GGML_THREADS=20)  # CPU export beside the training
 EXPORT_DEVICE=cpu                                                 # cpu, or cuda:0 (encoder on a GPU, student in RAM)
 EXPORT_PREFIX=(nice -n 10 taskset -c 8-31)                        # keep the export off the trainer's cores
+SCORE_ENV=(CUDA_VISIBLE_DEVICES=0)                                # score: a GPU the training does not hold
 # ------------------------------------------------------------------------------- end of template --
 
 RECIPE=(--mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --llama-cpp "$LLAMA_CPP" --imatrix "$IMATRIX"
@@ -55,5 +58,7 @@ case "${1:-}" in
   export)   env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -m omk_qad.train --phase export "${RECIPE[@]}" --device cpu \
               --export-device "$EXPORT_DEVICE" --load "$2" --gguf "$3" --ternary-type "$4" --file-type "$4" \
               --out "$3.export" ;;
-  *)        sed -n 4,11p "$0"; exit 2 ;;
+  score)    env "${SCORE_ENV[@]}" "$PY" -m omk_qad.gguf_score --gguf "$2" --eval "$CACHE/eval.pt" --bin "$LLAMA_TOPK" \
+              --n-vocab 248320 --expect-scored 211855 --device cuda:0 --out "$2.score.json" ;;
+  *)        sed -n 4,12p "$0"; exit 2 ;;
 esac

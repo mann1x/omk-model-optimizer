@@ -670,6 +670,10 @@ def main(argv=None) -> None:
     prog_path = Path(work + ".json") if work else None
     ident = {k: str(getattr(a, k)) for k in ("factors", "base", "imatrix", "qtype", "ref", "stems", "method", "damp",
                                               "ste", "lr", "layers")}
+    if a.out:  # one process per OUT, taken before OUT.partial is read or written (bm-921)
+        from .runctl import RunLock
+
+        _lock = RunLock(f"{a.out}.lock", f"kfac_round {a.out}")
     done: set[int] = set()
     if work and Path(work).exists() and prog_path.exists():
         prog = json.loads(prog_path.read_text())
@@ -683,12 +687,19 @@ def main(argv=None) -> None:
         t0 = time.time()
         shutil.copyfile(a.ref, work)
         print(f"copied {a.ref} -> {work} in {time.time() - t0:.0f}s", flush=True)
-    ctl = None
-    if a.control:
+    ctl = state = None
+    if a.out:  # sidecars of OUT (bm-921): OUT.lock, OUT.control, OUT.state.json -- python -m omk_qad.runctl ... OUT
+        from .runctl import Control as RunControl
+        from .runctl import State
+
+        ctl = RunControl(a.control or f"{a.out}.control", name=f"kfac_round {Path(a.out).name}",
+                         log=lambda m: print(m, flush=True))
+        state = State(f"{a.out}.state.json", tool="omk_qad.kfac_round", out=a.out, qtype=a.qtype)
+        state.update(status="running", layers_done=len(done), layers=len(layers))
+    elif a.control:
         from .runctl import Control as RunControl
 
-        ctl = RunControl(a.control, name=f"kfac_round {Path(a.out or a.qtype).name}",
-                         log=lambda m: print(m, flush=True))
+        ctl = RunControl(a.control, name=f"kfac_round {a.qtype}", log=lambda m: print(m, flush=True))
 
     def save_progress() -> None:
         if not work:
@@ -705,6 +716,8 @@ def main(argv=None) -> None:
         if ctl is not None and ctl.boundary() == "drain":
             print(f"KFACR_DRAINED {len(done)}/{len(layers)} layers in {work}; relaunch the same command to resume",
                   flush=True)
+            if state is not None:
+                state.update(status="drained", layers_done=len(done))
             sys.exit(75)
         lstems = [st for st in stems if (j, st) in qtypes]  # a hybrid layer has one attention kind
         hits = {st: cache_get(cdir, j, st, qtypes[(j, st)], fdir) for st in lstems}
@@ -864,6 +877,7 @@ def main(argv=None) -> None:
         flush_payloads(work, close=True)
         os.replace(work, a.out)  # complete: OUT appears only now
         prog_path.unlink(missing_ok=True)
+        state.update(status="done", layers_done=len(layers))
     if cdir is not None:
         print(f"KFACR_CACHE_HITS {n_hit} tensors re-used from {cdir}", flush=True)
     print(f"KFACR_DONE {len(layers)} layers {time.time() - t_all:.0f}s kfac rtn {r:.5f} final {f:.5f} "
