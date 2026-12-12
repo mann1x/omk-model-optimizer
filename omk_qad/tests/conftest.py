@@ -84,6 +84,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_runctl_cpu.py": ("runctl",),
     "test_gguf_score_cpu.py": ("gguf",),  # bm-921: GGUF vs the cache eval set (was a run-dir script)
     "test_gguf_unmerge_cpu.py": ("gguf",),  # bm-921: qwen35 shared-input split (was runs/v6_kfac/scripts/v6_unmerge.py)
+    "test_gguf_swap_cpu.py": ("gguf",),  # bm-905: donor tensor swap (ssm_a of Bonsai 2.5 into the s1350 GGUF)
 }
 SUITE_DOC = {
     "loop": "loop adapter (recurrent depth) port of upstream MLX LoopedQwen38",
