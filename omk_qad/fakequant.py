@@ -273,6 +273,7 @@ class Control:
     opt: dict = field(default_factory=dict)  # per weight class: device sums of this step's updates (opt_metrics)
     track_move: bool = True  # compare every re-encoded payload with the one it replaces (move_metrics)
     move: dict = field(default_factory=dict)  # per weight class: device sums of served-weight movement (move_metrics)
+    dp: object = None  # omk_qad.dp.GradReducer of a data-parallel run: gradients go through it (None: one process)
 
 
 def weight_class(name: str) -> str:
@@ -599,8 +600,10 @@ class Latent:
 
     # ---------------------------------------------------------------- gradient delivery + update
     def add_use(self) -> None:
-        """One more pending gradient this step."""
+        """One more pending gradient this step (data parallel: the first use also fixes its collective order)."""
         self.uses += 1
+        if self.ctl.dp is not None and not self.frozen:  # a frozen latent never delivers: never reduced
+            self.ctl.dp.record(self)
 
     def on_grad(self, g: torch.Tensor) -> None:
         """Gradient of one use of the served weight; the update runs when the last pending use arrives."""
@@ -626,14 +629,24 @@ class Latent:
             self._deliver(self.gbuf)
             self.gbuf = None
         if self.ctl.apply and self.gacc is not None:
+            if self.ctl.dp is not None:  # data parallel: the reducer sums the ranks and applies sum / (accum * W)
+                g, self.gacc = self.gacc.float(), None
+                self.ctl.dp.submit(self, g)
+                return
             g = self.gacc.float().div_(self.ctl.accum)
             self.gacc = None
             self.update(g)
 
     def _deliver(self, g: torch.Tensor) -> None:
-        """A finished gradient of this micro-batch: update at once (accum 1), else add it to the sum."""
+        """A finished gradient of this micro-batch: update at once (accum 1), else add it to the sum.
+
+        Data parallel (``ctl.dp``): the update waits for the all-reduce over the ranks (``omk_qad.dp.GradReducer``).
+        """
         if self.ctl.accum <= 1:
-            self.update(g)
+            if self.ctl.dp is not None:
+                self.ctl.dp.submit(self, g)
+            else:
+                self.update(g)
         elif self.gacc is None:
             self.gacc = g.to(self.ctl.state_dtype)
         else:

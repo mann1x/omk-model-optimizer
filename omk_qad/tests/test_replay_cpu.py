@@ -44,7 +44,8 @@ def _resp(finish, tokens):
 
 def _args(tmp_path, prompts, **kw):
     a = {"prompts": str(prompts), "url": "", "model": "m", "out": str(tmp_path / "cap"), "max_tokens": 32768,
-         "parallel": 1, "timeout": 30, "limit": 0, "log_every": 10, "redo_capped": False, "allow_change": []}
+         "parallel": 1, "timeout": 30, "limit": 0, "log_every": 10, "redo_capped": False, "allow_change": [],
+         "sampler_override": None}  # the CLI default (9ed1ef443 added the option, not the test namespace)
     a.update(kw)
     return SimpleNamespace(**a)
 

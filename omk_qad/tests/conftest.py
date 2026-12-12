@@ -62,10 +62,12 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_bonsai_init_cpu.py": ("ternary", "qad"),  # bm-905 PrismML sign table + seeding from a ternary GGUF
     "test_layout_floors.py": ("layout",),
     "test_layout_ref.py": ("layout",),
+    "test_layer_dp.py": ("layout",),  # bm-917 budgeted per-layer type choice (dynamic programming), was unlisted
     "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type
     "test_imatrix_fused.py": ("imatrix", "qad"),
     "test_losses.py": ("losses",),
     "test_qad_cpu.py": ("qad",),
+    "test_dp_cpu.py": ("qad", "dp"),  # bm-905 data-parallel training: 2 gloo ranks vs --accum 2, lockstep, control
     "test_freeze_cpu.py": ("qad",),  # bm-905 --train-classes: frozen latents/fp params, export identity
     "test_loop_cpu.py": ("loop",),  # bm-918 loop adapter port (upstream names, identity, ckpt)
     "test_run_safety_cpu.py": ("qad", "runctl"),
@@ -90,6 +92,7 @@ SUITE_DOC = {
     "qad": "the QAD trainer end to end (subprocess runs on tiny models; the slow core)",
     "gguf": "GGUF export / EOG metadata / GGUF teacher", "recovery": "bf16 recovery mode, replay, rollouts",
     "rollouts": "rollout -> token roles", "runctl": "run lock, control modes, run-safety rules",
+    "dp": "data-parallel QAD (omk_qad.dp): 2 gloo processes == --accum 2, lockstep, pause/drain/kill, divergence",
     "fast": "(computed) every file that launches no subprocess",
 }
 
