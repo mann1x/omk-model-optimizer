@@ -197,7 +197,7 @@ managed = true
 [tool.ruff]
 target-version = "py310"
 line-length = 100        # Line length limit for code
-fix = true
+fix = false             # a plain `ruff check` only reports; pre-commit passes --fix itself (owner 2026-12-12, bug-1102)
 # recipes/*/history/ = verbatim copies of the scripts a release ran with: never linted, never auto-fixed (bm-921)
 extend-exclude = ["omk_qad/recipes/*/history/"]
 
