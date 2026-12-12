@@ -2061,6 +2061,35 @@ def seed_fp_from_ternary_gguf(src: str, student, latents, layout: dict, say) -> 
     return what
 
 
+def exact_fp_sources(src: str, student, latents, layout: dict, say) -> dict:
+    """The float tensors to write with the seed file's exact values: {GGUF name: {"path", "info"}} (bm-905).
+
+    A float parameter seeded from a PrismML file (``seed_fp_from_ternary_gguf``) that is still bit-identical to its
+    seeded value was not changed by training, so its GGUF tensor is the file's, bit for bit; rebuilding it through
+    the converter's transforms (``-exp(A_log)``, ``+1``) can lose the last bit. Changed (trained) parameters are
+    exported from their values as usual.
+    """
+    from .delta_seed import fp_seed_plan, fp_to_hf, gguf_float
+    from .ternary import gguf_tensor_index
+
+    index, _ = gguf_tensor_index(Path(src))
+    params = dict(student.named_parameters())
+    out, changed = {}, []
+    for e in fp_seed_plan(layout, index):
+        if e["param"] in latents:  # a quantized latent: encoded, not a float tensor
+            continue
+        p = params[e["param"]]
+        cur = p.data.detach().cpu()
+        seed = fp_to_hf(gguf_float(src, index[e["gguf"]]), e, cur).to(cur.dtype)
+        if torch.equal(seed, cur):
+            out[e["gguf"]] = {"path": src, "info": index[e["gguf"]]}
+        else:
+            changed.append(e["gguf"])
+    say(f"EXPORT_FP_EXACT {len(out)} float tensors unchanged since the seed -> written with {src}'s exact values; "
+        f"{len(changed)} changed by training -> from their values{': ' + ', '.join(changed[:8]) if changed else ''}")
+    return out
+
+
 def is_norm_param(name: str) -> bool:
     """An RMSNorm weight (input / post-attention / q / k / linear-attention / final norm)."""
     return name.endswith("norm.weight")
@@ -3322,15 +3351,17 @@ def phase_export(a) -> None:
     imatrix_folded = load_imatrix(fpath) if fpath is not None and fpath.exists() else None
     if imatrix_folded is not None:
         check_folded_basis(imatrix_folded, fpath)
+    exact_fp = (exact_fp_sources(a.init_from_gguf, student, latents, layout, say)
+                if a.init_from_gguf and a.init_fp_from_gguf else None)
     report = export_gguf(student, layout, Path(a.gguf), llama_cpp=Path(a.llama_cpp), device=a.export_device or a.device,
                          imatrix=imatrix, latents=latents, imatrix_folded=imatrix_folded,
-                         file_type=a.file_type or None)
+                         file_type=a.file_type or None, exact_fp=exact_fp)
     if imatrix_folded is not None and report.get("prism_hadamard"):  # provenance of the ternary encodings
         import shutil
 
         shutil.copyfile(fpath, Path(a.gguf).with_suffix(".imatrix.folded.pt"))
-    keys = ("type_counts", "verified", "verify_failures", "type_mismatches", "export_only", "with_imatrix",
-            "size_bytes", "seconds")
+    keys = ("type_counts", "verified", "verify_failures", "type_mismatches", "export_only", "seed_exact",
+            "with_imatrix", "size_bytes", "seconds")
     print(json.dumps({k: report[k] for k in keys}, indent=1))
 
 

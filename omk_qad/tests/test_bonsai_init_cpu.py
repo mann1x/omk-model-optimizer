@@ -592,6 +592,54 @@ def test_fp_seed_inverts_the_converter_so_the_export_writes_the_file_back(tmp_pa
     assert torch.allclose(back["blk.0.ssm_a"], vals["blk.0.ssm_a"], rtol=4e-7, atol=0)  # log/exp: <= ~2 ulp
 
 
+def test_export_writes_unchanged_seeded_floats_bit_exact(tmp_path):
+    """bm-905: an fp param still equal to its seed is exported as the file's exact values, never via -exp / +1.
+
+    The converter's ``-exp(A_log)`` loses the last bit of ssm_a (the step-1350 export: 13 of 2304 values 1 ulp off);
+    the export must write the file's bits. A trained (changed) param goes the normal way; a converter value that is
+    not the file's up to round-off (a wrong seed mapping) stops the export.
+    """
+    from omk_qad.qad_export import _exact_float
+    from omk_qad.train import exact_fp_sources, seed_fp_from_ternary_gguf
+
+    f, lay, vals, perm6, student = _fp_case(tmp_path)
+    cand = -torch.exp(torch.randn(4096, generator=torch.Generator().manual_seed(5)) * 2)
+    vals["blk.0.ssm_a"] = cand[-torch.exp(torch.log(-cand)) != cand][:6]  # values whose log/exp round trip loses bits
+    assert vals["blk.0.ssm_a"].numel() == 6
+    from omk_qad.delta_seed import gguf_float  # rewrite the file with them
+
+    w = _gguf().GGUFWriter(tmp_path / "rt.gguf", "qwen35")
+    for n, v in vals.items():
+        if n.endswith("ssm_alpha.weight"):
+            w.add_tensor(n, v.bfloat16().view(torch.uint16).numpy(), raw_dtype=_gguf().GGMLQuantizationType.BF16)
+        else:
+            w.add_tensor(n, v.numpy())
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    f = tmp_path / "rt.gguf"
+    seed_fp_from_ternary_gguf(str(f), student, {}, lay, lambda m: None)
+    conv = _convert(student, perm6)
+    lossy = not torch.equal(conv["blk.0.ssm_a"], vals["blk.0.ssm_a"])
+    log = []
+    src = exact_fp_sources(str(f), student, {}, lay, log.append)
+    assert "EXPORT_FP_EXACT 5 float tensors unchanged" in log[-1]
+    for n in ("blk.0.attn_norm.weight", "output_norm.weight", "blk.0.ssm_a", "blk.0.ssm_dt.bias"):
+        got = _exact_float(n, "F32", conv[n].numpy(), src[n])
+        assert np.array_equal(got.view(np.uint32), vals[n].numpy().view(np.uint32)), n  # bit for bit
+        assert np.array_equal(got, gguf_float(f, src[n]["info"]).numpy())
+    assert lossy, "the case must exercise a lossy -exp(log(.)) round trip"
+    p = dict(student.named_parameters())
+    with torch.no_grad():
+        p["model.norm.weight"].add_(1e-3)  # trained
+    log = []
+    src = exact_fp_sources(str(f), student, {}, lay, log.append)
+    assert "output_norm.weight" not in src and "1 changed by training" in log[-1]
+    with pytest.raises(SystemExit, match="EXPORT_FP_EXACT_FAIL"):
+        _exact_float("blk.0.ssm_a", "F32", (conv["blk.0.ssm_a"] * 1.01).numpy(), src["blk.0.ssm_a"])
+
+
 def test_fp_seed_into_a_quantized_latent_and_refusals(tmp_path):
     from omk_qad.delta_seed import fp_seed_plan
     from omk_qad.fakequant import Control, Latent

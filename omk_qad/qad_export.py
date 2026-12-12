@@ -77,6 +77,36 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
                                                                           "cpu").numpy()
 
 
+def _float_sha(data: np.ndarray, planned: str) -> str:
+    """sha256 of a float tensor's values as the verify reads them back (gguf-py dequantizes to float32)."""
+    if planned == "BF16" and data.dtype == np.uint16:  # raw bf16 bits
+        data = (data.astype(np.uint32) << 16).view(np.float32)
+    return hashlib.sha256(np.ascontiguousarray(np.asarray(data).astype(np.float32)).tobytes()).hexdigest()
+
+
+def _exact_float(name: str, planned: str, conv: np.ndarray, src: dict) -> np.ndarray:
+    """The seed file's values of ``name`` in the planned float type, exactly (refused when it cannot be exact).
+
+    ``conv`` (what the converter rebuilt from the bit-identical parameter) must agree with the file to float
+    round-off, else the seed mapping is wrong and the export stops.
+    """
+    from .delta_seed import gguf_float
+
+    ref = gguf_float(src["path"], src["info"]).numpy()  # float32, exact for F32 / F16 / BF16 sources
+    if list(ref.shape) != list(conv.shape):
+        raise SystemExit(f"EXPORT_FP_EXACT_FAIL {name}: file shape {list(ref.shape)} != converter {list(conv.shape)}")
+    c = np.asarray(conv, dtype=np.float32)
+    if not np.allclose(c, ref, rtol=1e-6, atol=0):
+        raise SystemExit(f"EXPORT_FP_EXACT_FAIL {name}: the converter's value is not the file's up to round-off "
+                         f"(max |diff| {float(np.abs(c - ref).max()):.3g}): the seed mapping is wrong")
+    if planned == "F32":
+        return ref
+    out = ref.astype(np.float16) if planned == "F16" else None
+    if out is None or not np.array_equal(out.astype(np.float32), ref):
+        raise SystemExit(f"EXPORT_FP_EXACT_FAIL {name}: the file's values are not exact in the planned {planned}")
+    return out
+
+
 def _prism_kv(writer, targets: dict, block: int, gdn_v_grouped: bool = False) -> dict:
     """``prism.hadamard.*`` metadata of the ternary targets, exactly as the runtime loader reads it (0588)."""
     from .ternary import seeded_signs
@@ -194,8 +224,14 @@ def converter_names(base_cls, model_dir: Path, gguf, no_mtp: bool) -> set[str]:
 
 def export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Path | None = None,
                 device: str | torch.device = "cpu", imatrix: dict | None = None, latents: dict | None = None,
-                imatrix_folded: dict | None = None, file_type: str | None = None) -> dict:
+                imatrix_folded: dict | None = None, file_type: str | None = None,
+                exact_fp: dict | None = None) -> dict:
     """Write ``model``'s current weights as a GGUF at ``layout``'s plan; returns the export report.
+
+    ``exact_fp`` ({GGUF name: {"path", "info"}}, omk_qad.train.exact_fp_sources): float tensors whose parameter is
+    bit-identical to the value it was seeded with from a GGUF are written with that file's exact values, never
+    rebuilt through the converter's transforms (``-exp(A_log)`` loses the last bit of ``ssm_a``; bm-905). Every float
+    tensor is verified after writing, like the quantized ones.
 
     ``imatrix`` (omk_qad.imatrix.load record: entries by HF name + metadata) weights the encoders exactly as in
     training, and is saved next to the GGUF in llama.cpp's format (``<stem>.imatrix.gguf``). Built and verified
@@ -204,13 +240,14 @@ def export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Path
     from .runctl import publish_verified
 
     return publish_verified(Path(out), lambda part: _export_gguf(model, layout, part, llama_cpp, device, imatrix,
-                                                                 latents, imatrix_folded, file_type),
+                                                                 latents, imatrix_folded, file_type, exact_fp),
                             sidecars=(".imatrix.gguf", ".imatrix.pt"))
 
 
 def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Path | None = None,
                  device: str | torch.device = "cpu", imatrix: dict | None = None, latents: dict | None = None,
-                 imatrix_folded: dict | None = None, file_type: str | None = None) -> dict:
+                 imatrix_folded: dict | None = None, file_type: str | None = None,
+                 exact_fp: dict | None = None) -> dict:
     t0 = time.time()
     llama_cpp = Path(llama_cpp or layout["llama_cpp"])
     gguf, get_model_architecture, get_model_class, text_type = _import_llama_cpp(llama_cpp)
@@ -312,8 +349,13 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
         if list(data.shape) != t["shape"]:
             raise SystemExit(f"{name}: converter shape {list(data.shape)} != layout {t['shape']}")
         if t["type"] in FLOAT_TYPES:
+            how = "float"
+            src = (exact_fp or {}).get(name)
+            if src is not None:
+                data, how = _exact_float(name, t["type"], data, src), "seed-exact"
             real_add(name, data, raw_shape=raw_shape, raw_dtype=raw_dtype, tensor_endianess=tensor_endianess)
-            report["tensors"][name] = {"type": t["type"], "how": "float"}
+            expected[name] = _float_sha(data, t["type"])
+            report["tensors"][name] = {"type": t["type"], "how": how}
             return
         rows_n, cols = int(np.prod(data.shape[:-1])), int(data.shape[-1])
         x = torch.from_numpy(np.ascontiguousarray(data, dtype=np.float32).reshape(rows_n, cols))
@@ -403,6 +445,7 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
         type_mismatches=wrong_type,
         type_counts=counts,
         export_only=[n for n, v in report["tensors"].items() if v["how"] == "export-only"],
+        seed_exact=sorted(n for n, v in report["tensors"].items() if v["how"] == "seed-exact"),
         size_bytes=out.stat().st_size,
         seconds=round(time.time() - t0, 1),
     )
