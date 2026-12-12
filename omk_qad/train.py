@@ -779,7 +779,10 @@ def anchor_pass(a, dtype, st: State, control: RunControl) -> None:
 def build_student(a, layout: dict):
     """Student model with latents installed; returns (model, latents, fp_params, ctl, head_name)."""
     cuda = a.device != "cpu"
-    student, _ = load_text_causal_lm(a.model, a.device, torch.bfloat16 if cuda else torch.float32)
+    # --export-device (bm-905 2026-12-12, partial GPU offload): the student waits in RAM as bf16 (the checkpoint's own
+    # precision; latents and fp params are re-typed below) instead of fp32, so a 27B export fits a 128 GB host
+    held = torch.bfloat16 if cuda or getattr(a, "export_device", "") else torch.float32
+    student, _ = load_text_causal_lm(a.model, a.device, held)
     if layout.get("mtp"):  # the layout carries the MTP head: rebuild it and load the checkpoint's mtp.* tensors
         from .mtp import attach, load_weights
 
@@ -1907,7 +1910,10 @@ def apply_freeze(a, layout: dict, student, latents: dict, fp_params: list, say) 
 
 def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False) -> dict:
     """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh."""
-    ck = torch.load(path, map_location="cpu", weights_only=False)
+    try:  # memory-mapped: a 62 GB checkpoint is read tensor by tensor into the latents, never held whole in RAM
+        ck = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    except RuntimeError:  # a legacy (non-zip) checkpoint cannot be mapped
+        ck = torch.load(path, map_location="cpu", weights_only=False)
     if set(ck["latents"]) != set(latents):
         raise SystemExit(f"{path}: latent set differs from this student's")
     changed = {n: ck["latents"][n].dtype for n, lat in latents.items() if ck["latents"][n].dtype != lat.param.dtype}
@@ -2904,7 +2910,7 @@ def phase_export(a) -> None:
     imatrix_folded = load_imatrix(fpath) if fpath is not None and fpath.exists() else None
     if imatrix_folded is not None:
         check_folded_basis(imatrix_folded, fpath)
-    report = export_gguf(student, layout, Path(a.gguf), llama_cpp=Path(a.llama_cpp), device=a.device,
+    report = export_gguf(student, layout, Path(a.gguf), llama_cpp=Path(a.llama_cpp), device=a.export_device or a.device,
                          imatrix=imatrix, latents=latents, imatrix_folded=imatrix_folded,
                          file_type=a.file_type or None)
     if imatrix_folded is not None and report.get("prism_hadamard"):  # provenance of the ternary encodings
@@ -2977,6 +2983,10 @@ def main(argv=None) -> None:
     ap.add_argument("--file-type", default="",
                     help="export: general.file_type label (e.g. IQ2_XXS); default the layout's ftype")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--export-device", default="",
+                    help="--phase export: device of the row encoder; the student stays on --device. --device cpu "
+                         "--export-device cuda:0 = partial GPU offload: weights in RAM as bf16 + mmap'd checkpoint, "
+                         "encodes in row chunks on a small GPU (bm-905: a 27B ternary export on a 24 GB card)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--data-order", choices=("shuffle", "cache"), default="shuffle",
                     help="order of the cached training rows: one seeded permutation (default), or the cache's own "

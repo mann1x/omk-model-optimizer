@@ -1022,6 +1022,17 @@ def test_ternary_train_export_ships_the_trained_trits(setup):
         rep = json.loads(files[fmt].with_suffix(".export.json").read_text())
         assert rep["verify_failures"] == [] and rep["type_mismatches"] == [] and rep["export_only"] == []
         assert rep["type_counts"][fmt] > 0
+    # --export-device (partial offload): student held as bf16 + mmap'd checkpoint; the trained trits ship unchanged
+    off = WORK / "tied_pq2_0.offload.gguf"
+    _run("omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cpu",
+         "--export-device", "cpu", "--load", str(final), "--gguf", str(off), "--latent-dtype", "fp16",
+         "--latent-min", "65536")
+    rep = json.loads(off.with_suffix(".export.json").read_text())
+    assert rep["verify_failures"] == [] and rep["type_mismatches"] == []
+    full = {t.name: t for t in gguf.GGUFReader(files["PQ2_0"]).tensors}
+    for t in gguf.GGUFReader(off).tensors:
+        if t.tensor_type == 142:
+            assert np.array_equal(np.asarray(t.data), np.asarray(full[t.name].data)), t.name
 
     reader = gguf.GGUFReader(files["PQ2_0"])
     kv = {k[len("prism.hadamard."):]: f.contents() for k, f in reader.fields.items() if k.startswith("prism.")}
