@@ -92,7 +92,11 @@ def encode_reference(qtype: str, x: torch.Tensor, importance: torch.Tensor | Non
     amax = xb.abs().amax(1)  # exact: a maximum has no rounding
     d = amax / torch.full_like(amax, 127.0)  # a tensor divisor: torch turns `/ scalar` into `* (1/scalar)`
     inv = torch.where(d != 0, torch.ones_like(d) / d, torch.zeros_like(d))
-    q = _roundf(xb * inv[:, None]).to(torch.int8)
+    r = _roundf(xb * inv[:, None])  # float64
+    # x86 float -> int (cvttss2si, libggml's `(int8_t)roundf(x0)`): non-finite / out of int32 range -> INT32_MIN, whose
+    # low byte is 0 (d float32-subnormal -> 1/d = inf; see kernels/q8.cu). torch's int8 cast of inf is unspecified.
+    ok = torch.isfinite(r) & (r >= -2147483648.0) & (r < 2147483648.0)
+    q = torch.where(ok, r, torch.zeros_like(r)).to(torch.int32).to(torch.uint8).view(torch.int8)
     out = torch.empty(xb.shape[0], NBYTES, dtype=torch.uint8, device=x.device)
     out[:, :2] = d.to(torch.float16).reshape(-1, 1).view(torch.uint8)
     out[:, 2:] = q.view(torch.uint8)

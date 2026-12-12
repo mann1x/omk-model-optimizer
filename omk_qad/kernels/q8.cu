@@ -31,8 +31,11 @@ __global__ void q8_0_encode(const float *__restrict__ x, int64_t nblocks, uint8_
   uint8_t *p = out + b * kBytes;
   *reinterpret_cast<uint16_t *>(p) = __half_as_ushort(__float2half_rn(d));  // GGML_FP32_TO_FP16, one u16 store
   for (int j = 0; j < kBlock; ++j) {
-    const float x0 = __fmul_rn(xb[j], id);
-    p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(roundf(x0)));
+    const float r = roundf(__fmul_rn(xb[j], id));
+    // x86 libggml float->int (cvttss2si): non-finite / out of int32 range -> INT32_MIN (low byte 0); CUDA saturates.
+    // Hits float32-subnormal d (1/d = inf), e.g. 7.8e-38 dead expert rows (bm-910, omk 4496802b3).
+    const int32_t v = (r >= -2147483648.f && r < 2147483648.f) ? static_cast<int32_t>(r) : INT32_MIN;
+    p[2 + j] = static_cast<uint8_t>(v);
   }
 }
 

@@ -46,6 +46,8 @@ _HERE = Path(__file__).resolve().parent
 
 # file -> suites. A file may serve several (test_q8_native tests the Q8_0 codec AND the K-FAC rounder's use of it).
 SUITES: dict[str, tuple[str, ...]] = {
+    "test_mtp_per_expert_cpu.py": ("qad", "mtp"),
+    "test_snapshot_cpu.py": ("qad", "runctl"),
     "test_iq2_native.py": ("kernels", "iq2"),
     "test_native_quants.py": ("kernels", "iq3", "iq4"),
     "test_q8_native.py": ("kernels", "q8", "kfac"),
@@ -55,21 +57,16 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_kfac_dense_cpu.py": ("kfac",),
     "test_kfac_attn_cpu.py": ("kfac",),
     "test_seed_latents.py": ("kfac", "qad"),
-    "test_mtp_per_expert_cpu.py": ("qad", "mtp"),
-    "test_snapshot_cpu.py": ("qad", "runctl"),
     "test_ternary.py": ("ternary",),
     "test_layout_floors.py": ("layout",),
-    "test_layout_ref.py": ("layout",),
-    "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type
-    "test_imatrix_fused.py": ("imatrix", "qad"),
     "test_losses.py": ("losses",),
     "test_qad_cpu.py": ("qad",),
     "test_run_safety_cpu.py": ("qad", "runctl"),
     "test_telemetry.py": ("qad",),
-    "test_import_pinning_cpu.py": ("qad",),  # lazy ModelOpt import must not pin train_step frames (bm-903)
     "test_e2e_cpu.py": ("qad", "gguf"),
     "test_gguf_eog_cpu.py": ("gguf", "qad"),
     "test_gguf_teacher_cpu.py": ("gguf",),
+    "test_export_kv_cpu.py": ("gguf",),  # bm-903 quantize.imatrix KVs + --file-type
     "test_recovery_cpu.py": ("recovery",),
     "test_replay_cpu.py": ("recovery", "runctl"),
     "test_rollouts_cpu.py": ("recovery", "rollouts"),

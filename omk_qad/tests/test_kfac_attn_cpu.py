@@ -6,7 +6,7 @@
 * an attention-only pass applies the same drop-grow cut the dense MLP measures, and saves no MLP factors;
 * hf_perm recovers a row permutation exactly and refuses a missing row; to_gguf_order keeps tr(Δ A Δᵀ G).
 """
-# ruff: noqa: D103
+# ruff: noqa: D103, N806
 
 import types
 
@@ -17,13 +17,7 @@ transformers = pytest.importorskip("transformers")
 pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
 
 from omk_qad import kfac  # noqa: E402
-from omk_qad.kfac_round import (  # noqa: E402
-    STEM_SETS,
-    factors_of,
-    hf_perm,
-    loss_terms,
-    to_gguf_order,
-)
+from omk_qad.kfac_round import STEM_SETS, factors_of, hf_perm, loss_terms, to_gguf_order  # noqa: E402
 from omk_qad.tests.test_kfac_dense_cpu import tiny  # noqa: E402
 
 PROJ = {0: ("linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")),
@@ -50,7 +44,7 @@ def _record(m, layers, li):
 
 
 @pytest.mark.parametrize("li", [0, 3])
-def test_attn_g_matches_autograd(li):
+def test_attn_G_matches_autograd(li):
     m = tiny(4)
     m.model.embed_tokens.register_forward_hook(lambda mod, i, o: o.requires_grad_(True))
     layers = kfac.instrument(m)
@@ -153,7 +147,7 @@ def test_to_gguf_order_keeps_the_quadratic():
     assert loss_terms(d_hf[:, cp], a2, g2)[0] == pytest.approx(loss_terms(d_hf, a_o, g_o)[0], rel=1e-5)
 
 
-def test_split_halves_take_the_matching_blocks_of_the_fused_g():
+def test_split_halves_take_the_matching_blocks_of_the_fused_G():
     torch.manual_seed(2)
     qkv, z = torch.randn(12, 8).to(torch.bfloat16).float(), torch.randn(6, 8).to(torch.bfloat16).float()
     hf = _Hf({"linear_attn.in_proj_qkv": qkv, "linear_attn.in_proj_z": z})
