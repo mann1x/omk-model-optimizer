@@ -2011,8 +2011,11 @@ def seed_mtp_from_gguf(src: str, student, latents, layout: dict, say) -> str:
         if e["fn"] == "+1" and lat is None:  # bm-905: step 0 sees the file's norm exactly (1.0 + w on this device)
             dev = p.device if p.device.type == "cuda" else torch.device("cpu")
             new, _, _, still = fp_exact_seed("+1", new, fp_to_hf(y, {**e, "fn": "id"}, cur.cpu()), dev)
-            if still:
-                raise SystemExit(f"SEED_EXACT_FAIL {g}: {still} norm values have no float32 w with 1 + w == file")
+            if still and not p.requires_grad:
+                raise SystemExit(f"SEED_EXACT_FAIL {g}: {still} frozen norm values: no float32 w with 1 + w == file")
+            if still:  # a TRAINED MTP norm (--mtp train): step 0 starts at the nearest value, training moves it anyway
+                say(f"SEED_MTP_NEAREST {g}: {still} values have no float32 w with 1 + w == file (trained param; "
+                    "starts at the nearest)")
         shift[kind] = round(float((new - cur.float().cpu()).abs().max()), 5)
         if lat is not None:
             lat.set_model_weight(new)
