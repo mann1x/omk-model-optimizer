@@ -82,6 +82,56 @@ def atomic_torch_save(obj: Any, path: str | Path) -> None:
     os.replace(tmp, path)
 
 
+class BackgroundWriter:
+    """One writer thread for checkpoint files: the GPUs keep training while 62 GB reach the disk (bm-905, 2026-12-12).
+
+    Jobs run strictly in submission order (a hardlink or a prune queued after a save sees the finished file).
+    :meth:`save` first waits for every earlier job, so at most one state dict is held in host RAM; :meth:`run` queues
+    a cheap job without waiting. A failed job is logged when it fails and re-raised by the next wait/save.
+    """
+
+    def __init__(self, say=print):
+        """``say``: the run's log line writer (the thread reports CKPT_WRITTEN / CKPT_WRITE_FAIL through it)."""
+        import concurrent.futures
+
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="omk-ckpt-writer")
+        self._pending: list = []
+        self.say = say
+
+    def _submit(self, fn, what: str):
+        def job():
+            t = time.time()
+            try:
+                out = fn()
+            except BaseException as e:
+                self.say(f"CKPT_WRITE_FAIL {what}: {type(e).__name__}: {e}")
+                raise
+            self.say(f"CKPT_WRITTEN {what} in {time.time() - t:.0f}s (background)")
+            return out
+
+        self._pending.append(self._pool.submit(job))
+
+    def save(self, fn, what: str) -> None:
+        """Queue a state write once every earlier job is done (one state dict in RAM at a time)."""
+        self.wait()
+        self._submit(fn, what)
+
+    def run(self, fn, what: str) -> None:
+        """Queue a cheap job (hardlink, prune) behind the pending writes, without waiting."""
+        self._submit(fn, what)
+
+    def wait(self) -> None:
+        """Block until every queued job is done; re-raise the first failure."""
+        pending, self._pending = self._pending, []
+        for f in pending:
+            f.result()
+
+    def close(self) -> None:
+        """:meth:`wait`, then stop the thread."""
+        self.wait()
+        self._pool.shutdown(wait=True)
+
+
 def file_id(path: str | Path, full_below: int = 64 << 20) -> dict:
     """Content identity: sha256 for files below ``full_below``, else size + sha256 of the first and last 4 MiB.
 

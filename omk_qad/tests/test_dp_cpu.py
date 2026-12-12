@@ -196,6 +196,33 @@ def test_dp_drain_and_snapshot_have_one_writer(setup):
     assert time.time() - t0 < 1800
 
 
+def test_dp_background_save_is_bitwise_and_links_the_scheduled_snapshot(setup, straight):
+    """bm-905 (owner 2026-12-12): --background-save writes checkpoints from rank 0's writer thread.
+
+    Drained at step 2 then resumed, both segments in the background mode: the final state equals the straight run's
+    bit for bit. The numbered snapshot of step 2 (= the pre-eval save of that step) is a hardlink of last.pt, never a
+    second write; every queued write is on disk before the drained run exits.
+    """
+    out = _fresh("run_dp_bgsave")
+    bg = (*LOCKSTEP, "--background-save", "--snapshot-every", "2", "--snapshot-keep", "4")
+    p = _train(setup, "moe", out, *bg, env={**DP_ENV, "OMK_QAD_DRAIN_AT": "step2"})
+    s1 = out / "stage1"
+    assert "PAUSED at step 2 (drain)" in p.stdout, p.stdout[-3000:]
+    assert "CKPT_HOST_COPY step 2 -> last.pt" in p.stdout and "CKPT_WRITTEN step 2 last.pt" in p.stdout
+    assert "ckpt_step0000002.pt (hardlink of last.pt)" in p.stdout and "CKPT_WRITTEN hardlink ckpt_step0000002.pt" \
+        in p.stdout
+    num, last = s1 / "ckpt_step0000002.pt", s1 / "last.pt"
+    assert os.path.samefile(num, last) and os.path.samefile(num.with_suffix(".json"), last.with_suffix(".json"))
+    assert torch.load(num, weights_only=False)["step"] == 2
+    p = _train(setup, "moe", out, *bg)
+    assert "RESUME from step 2" in p.stdout, p.stdout[-3000:]
+    a, b = _final(straight[0]), _final(out)
+    for key in ("latents", "adafactor", "fp", "adamw", "stats"):
+        _same(a[key], b[key], key)
+    assert torch.load(num, weights_only=False)["step"] == 2  # last.pt was replaced by rename: the link kept step 2
+    assert not last.exists() and "CKPT_WRITE_FAIL" not in p.stdout
+
+
 def test_a_dead_rank_fails_the_run_naming_it_and_a_relaunch_resumes(setup, straight):
     """Rank 1 SIGKILLed at step 2: the run fails naming rank 1, last.pt intact, the relaunch resumes bitwise.
 

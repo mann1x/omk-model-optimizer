@@ -1563,13 +1563,30 @@ def _set_rng_state(st: dict, device: str | None = None, saved_device: str | None
         torch.cuda.set_rng_state(dev_state, device)
 
 
-def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, results=None, extra=None) -> None:
-    """Atomic full checkpoint: latents, Adafactor + AdamW state, fp params, step, RNG, stats, eval history."""
+def _host_copy(obj):
+    """Every tensor of ``obj`` as a private host copy; containers rebuilt (a background write must own its state)."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _host_copy(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return type(obj)(_host_copy(v) for v in obj)
+    return copy.deepcopy(obj)
+
+
+def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, results=None, extra=None,
+               writer=None) -> None:
+    """Atomic full checkpoint: latents, Adafactor + AdamW state, fp params, step, RNG, stats, eval history.
+
+    ``writer`` (:class:`omk_qad.runctl.BackgroundWriter`): the state is copied to host RAM here (the GPUs wait only
+    for that copy) and written to disk by the writer's thread while training goes on.
+    """
     named = dict(student.named_parameters())
-    sd = {"step": step, "args": vars(a), "latents": {n: lat.param.data.cpu() for n, lat in latents.items()},
+    host = (lambda t: t) if writer is not None else (lambda t: t.cpu())  # background: ONE copy, by _host_copy
+    sd = {"step": step, "args": vars(a), "latents": {n: host(lat.param.data) for n, lat in latents.items()},
           "adafactor": adafactor_state(latents), "adamw": opt.state_dict() if opt else None,
           # trainable non-latents only (bf16 mode freezes everything outside its scope: never written here)
-          "fp": {n: p.detach().cpu() for n, p in named.items()
+          "fp": {n: host(p.detach()) for n, p in named.items()
                  if n not in latents and (p.requires_grad or getattr(a, "train_classes", ""))},
           # bm-905: a --train-classes run also writes its FROZEN fp params (2.7M here): they may come from a seed
           # (--init-fp-from-gguf) that the model dir does not hold, and a checkpoint must be self-contained
@@ -1581,12 +1598,20 @@ def save_state(path: Path, step: int, latents, student, opt, a, ctl=None, result
           if max(getattr(a, "refresh", 1), getattr(a, "ggml_refresh", 1)) > 1 else {},
           "saved_at": time.time(), **(extra or {})}
     path = Path(path)
-    atomic_torch_save(sd, path)  # per-process temp name: two writers can never rename each other's file
-    atomic_json(path.with_suffix(".json"),
-                {"step": step, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "stage": getattr(a, "stage", 1),
-                 "branch": getattr(a, "branch", ""),
-                 **{k: v for k, v in (extra or {}).items() if isinstance(v, str | int)}})
-    del sd
+    side = {"step": step, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "stage": getattr(a, "stage", 1),
+            "branch": getattr(a, "branch", ""), **{k: v for k, v in (extra or {}).items() if isinstance(v, str | int)}}
+
+    def write(sd=sd):
+        atomic_torch_save(sd, path)  # per-process temp name: two writers can never rename each other's file
+        atomic_json(path.with_suffix(".json"), side)  # the sidecar lands after the file it describes
+
+    if writer is None:
+        write()
+        return
+    t = time.time()
+    sd = _host_copy(sd)  # the training goes on mutating the live tensors: the write owns this copy
+    say(f"CKPT_HOST_COPY step {step} -> {path.name} in {time.time() - t:.1f}s; disk write in the background")
+    writer.save(lambda: write(sd), f"step {step} {path.name}")
 
 
 def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
@@ -2149,6 +2174,7 @@ STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 # Settings that do not change what a run computes: they may differ between the segments of one run.
 RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "save_every", "save_minutes", "snapshot_every",
+                "background_save",
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
                 "llama_cpp", "teacher_gguf_bin", "teacher_ngl", "teacher_ubatch", "cache_bs", "gguf", "out_hf",
                 "loss_chunk", "eval_set",  # an eval set only measures: a run may gain one on resume
@@ -2935,12 +2961,22 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     def rows_done(step):  # the data cursor after `step`: rows of the order consumed
         return rows0 + (step - start + 1) * a.bs * a.accum * world
 
+    from .runctl import BackgroundWriter
+
+    # bm-905 (owner 2026-12-12): rank 0 writes checkpoints in the background; the GPUs wait only for the host copy
+    writer = BackgroundWriter(say) if main and getattr(a, "background_save", False) else None
+
+    def flush():  # every pending checkpoint write is on disk (before a link, a prune, a pause, an exit)
+        if writer is not None:
+            writer.wait()
+
     def save(path, step, extra):  # every rank calls it: ranks compared, rank 0 writes, the others wait (gloo)
         dp_check(step, "save")
         if main:
             save_state(path, step, latents, student, opt, a, ctl, results,
                        {**extra, "rows_done": rows_done(step),
-                        **({"dp": {"world": world, "rows_done": rows_done(step)}} if ctx is not None else {})})
+                        **({"dp": {"world": world, "rows_done": rows_done(step)}} if ctx is not None else {})},
+                       writer=writer)
         barrier()
 
     def checkpoint(step, path=last_ck):
@@ -2961,6 +2997,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
         dst = sd / f"{name}.pt"
 
         def link() -> str:  # rank 0: "skip", "hardlink of <name>", or "saved" (a copy is needed: every rank saves)
+            flush()  # the file to link may still be in the background writer
             sd.mkdir(exist_ok=True)
             if dst.exists():
                 say(f"SNAPSHOT_SKIP step {step}: {dst} exists (never overwritten)")
@@ -3131,15 +3168,30 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
                                                             "router": results[-1].get("router"),
                                                             "init": results[0].get("router")})
                     checkpoint(step)
+                    flush()
                     st.update(status="gated", step=step)
                     say(peak())
                     tel.finish()
                     return
         if a.snapshot_every and step % a.snapshot_every == 0:
-            checkpoint(step, run / f"ckpt_step{step:07d}.pt")
+            numbered = run / f"ckpt_step{step:07d}.pt"
+            if saved_at == step:  # last.pt of this very step: hardlink it, never write the same 62 GB twice (bm-905)
+                if main:
+                    def link_numbered(src=last_ck, dst=numbered):
+                        for f, g in ((src, dst), (src.with_suffix(".json"), dst.with_suffix(".json"))):
+                            g.unlink(missing_ok=True)
+                            os.link(f, g)
+                    (writer.run if writer is not None else (lambda fn, what: fn()))(link_numbered,
+                                                                                    f"hardlink {numbered.name}")
+                    say(f"CHECKPOINT step {step} -> {numbered} (hardlink of {last_ck.name})")
+            else:
+                checkpoint(step, numbered)
             numbered_at = step
-            for old in prune_snapshots(run, a.snapshot_keep) if main else []:
-                say(f"SNAPSHOT pruned {old.name} (keep {a.snapshot_keep})")
+            if main:
+                def prune(keep=a.snapshot_keep):
+                    for old in prune_snapshots(run, keep):
+                        say(f"SNAPSHOT pruned {old.name} (keep {keep})")
+                (writer.run if writer is not None else (lambda fn, what: fn()))(prune, "snapshot prune")
         if main:
             hook = os.environ.get("OMK_QAD_SNAPSHOT_AT", "")  # tests only: "stepN[:label]" writes a request at step N
             if hook.partition(":")[0] == f"step{step}":
@@ -3159,6 +3211,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
         why = f"pause file {pause_file}" if paused_file else ("drain" if mode == "drain" else "")
         if mode == "pause" and not why and not guard.bad:  # in-process pause: checkpoint first, keep the model loaded
             checkpoint(step)
+            flush()
             t_save = time.time()
             st.update(status="paused", step=step)
             if (control.boundary() if ctx is None else sync.boundary()) == "drain":
@@ -3172,6 +3225,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             checkpoint(step)
             t_save = time.time()
         if why:
+            flush()  # a drained run's last.pt is complete before the process reports it
             if main:
                 pause_file.unlink(missing_ok=True)
             st.update(status="drained", step=step)
@@ -3188,6 +3242,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             atomic_json(run / "summary.json", {"args": vars(a), "origin": origin, "results": results})
     if step == a.steps and (step >= start or resumed_at_end):
         save(final, step, origin)
+        flush()  # final.pt on disk, and no queued last.pt write can land after the unlink below
         if main:
             for f in (last_ck, last_ck.with_suffix(".json")):  # a finished stage never resumes (final.pt is immutable)
                 f.unlink(missing_ok=True)
@@ -3195,6 +3250,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     dump = os.environ.get("OMK_QAD_DP_DUMP", "")  # tests only: a rank >= 1 writes its latents (lockstep check)
     if dump and not main:
         torch.save({n: lat.param.data.cpu() for n, lat in latents.items()}, f"{dump}.rank{rank}.pt")
+    if writer is not None:
+        writer.close()
     say(peak())
     st.update(status="done", step=step)
     say(f"QAD_DONE at step {step} in {time.time() - t0:.0f}s")
@@ -3420,6 +3477,8 @@ def main(argv=None) -> None:
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--save-every", type=int, default=100, help="rolling last.pt every N steps")
     ap.add_argument("--save-minutes", type=float, default=20.0, help="... and at least every M minutes")
+    ap.add_argument("--background-save", action="store_true",
+                    help="rank 0 copies the state to host RAM, a thread writes the checkpoint (GPUs keep training)")
     ap.add_argument("--snapshot-every", type=int, default=100,
                     help="also keep numbered ckpt_stepN.pt every N steps (0 = off); last.pt alone is overwritten")
     ap.add_argument("--snapshot-keep", type=int, default=4, help="newest numbered snapshots kept (0 = all)")
