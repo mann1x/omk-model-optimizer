@@ -10,6 +10,9 @@
 #   run.sh probe ADAPTER NAME          the same with a loop adapter at T=1/2/3                (resume = same command)
 #   run.sh gate-a                      phase-A gate on phase A's last validation              (omk_qad.loop.gate a)
 #   run.sh gate-final NAME             NLL(T3) < NLL(T2) < NLL(T1) per bucket of probe NAME   (omk_qad.loop.gate final)
+#   run.sh score-base NAME             klk / top-1 of BASE vs v6 BF16 on the cache's eval.pt  (omk_qad.loop.score)
+#   run.sh score ADAPTER NAME          the same with a loop adapter at T=1/2/3                (resume = same command)
+#   run.sh gate-kl NAME                klk at T=3 below T=1 of score NAME                     (omk_qad.loop.gate kl)
 #
 set -euo pipefail
 
@@ -22,6 +25,7 @@ EVAL=/mnt/sdc/omk-model-optimizer/runs/v6_onpolicy/corpus_v1/eval.roles.jsonl
 RUNS=/mnt/sdc/ml/bm920_loop/runs
 PROBES=/mnt/sdc/ml/bm920_loop/probes                              # probe NAME -> $PROBES/NAME.jsonl + .summary.json
 GATE_BUCKETS=all,p0_4k,p4_8k,p8k                                  # + the tool-span role bucket once named (README)
+SCORES=/mnt/sdc/ml/bm920_loop/scores                              # score NAME -> $SCORES/NAME.jsonl + .summary.json
 WANDB_PROJECT=omk-loop-v6                                         # W&B key: WANDB_API_KEY in the environment
 TRAIN_ENV=(CUDA_VISIBLE_DEVICES=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 CPU_PREFIX=(taskset -c 0-15)
@@ -55,5 +59,12 @@ case "${1:-}" in
               --summary "$PROBES/$3.summary.json" >> "$PROBES/$3.log" 2>&1 < /dev/null ;;
   gate-a)   "$PY" -m omk_qad.loop.gate a "$RUNS/v6tern_loop_a/val.jsonl" --min-tanh 0.08 ;;
   gate-final) "$PY" -m omk_qad.loop.gate final "$PROBES/$2.summary.json" --buckets "$GATE_BUCKETS" ;;
-  *)        sed -n 6,13p "$0"; exit 2 ;;
+  score-base) env "${TRAIN_ENV[@]}" "${CPU_PREFIX[@]}" "$PY" -u -m omk_qad.loop.score --model "$BASE" \
+              --eval "$TEACHER_CACHE/eval.pt" --device cuda:0 --out "$SCORES/$2.jsonl" \
+              --summary "$SCORES/$2.summary.json" >> "$SCORES/$2.log" 2>&1 < /dev/null ;;
+  score)    env "${TRAIN_ENV[@]}" "${CPU_PREFIX[@]}" "$PY" -u -m omk_qad.loop.score --model "$BASE" \
+              --eval "$TEACHER_CACHE/eval.pt" --adapter "$2" --passes 2,3 --device cuda:0 --out "$SCORES/$3.jsonl" \
+              --summary "$SCORES/$3.summary.json" >> "$SCORES/$3.log" 2>&1 < /dev/null ;;
+  gate-kl)  "$PY" -m omk_qad.loop.gate kl "$SCORES/$2.summary.json" --t 3 ;;
+  *)        sed -n 6,16p "$0"; exit 2 ;;
 esac

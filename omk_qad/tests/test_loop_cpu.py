@@ -392,3 +392,88 @@ def test_probe_matches_the_trainers_validation_and_resumes(tmp_path):
     rc = subprocess.run([sys.executable, "-m", "omk_qad.loop.gate", "final", str(syn), "--buckets", "all,p8k"],
                         capture_output=True, text=True, check=False)
     assert rc.returncode == 1 and rc.stdout.startswith("LOOP_GATE_FINAL FAIL")
+
+
+def _eval_pt(path: Path, lm, n: int, length: int, k: int, seed: int, self_teacher: bool) -> dict:
+    """A QAD cache eval.pt: x / role / teacher top-k (idx, val) / family. Teacher = ``lm`` or a random one."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(0, 512, (n, length), generator=g)
+    role = torch.zeros(n, length, dtype=torch.int8)
+    role[:, length // 4:] = 1
+    role[0, length // 2: length // 2 + 5] = 2  # anchor positions: not teacher-scored
+    with torch.no_grad():
+        lp = torch.log_softmax((lm(x).logits[:, :-1].float() if self_teacher
+                                else torch.randn(n, length - 1, 512, generator=g) * 3.0), -1)
+    val, idx = torch.topk(lp, k, dim=-1)
+    ev = {"x": x.to(torch.int32), "idx": idx.to(torch.int32), "val": val.to(torch.float16), "role": role,
+          "family": torch.tensor([i % 2 for i in range(n)]), "families": ["fa", "fb"]}
+    torch.save(ev, path)
+    return ev
+
+
+def test_loop_score_is_the_trainers_arithmetic_and_gates_kl(tmp_path):
+    """bm-920: omk_qad.loop.score == token_terms over teacher-scored positions, as omk_qad.train._score.
+
+    A teacher equal to the model scores klk 0 / top-1 1; a zero-init adapter changes nothing at T=2; a rerun resumes;
+    ``omk_qad.loop.gate kl`` reads the verdict off the summary.
+    """
+    from omk_qad.loop import gate, score
+    from omk_qad.train import teacher_scored, token_terms
+
+    model_dir = _tiny_model_dir(tmp_path)
+    lm = _tiny_lm()
+    ev = _eval_pt(tmp_path / "eval.pt", lm, 3, 48, 16, 5, self_teacher=False)
+    base = ["--model", str(model_dir), "--eval", str(tmp_path / "eval.pt"), "--device", "cpu", "--chunk", "7"]
+    score.main([*base, "--out", str(tmp_path / "s.jsonl"), "--summary", str(tmp_path / "s.json")])
+    s = json.loads((tmp_path / "s.json").read_text())
+    ref, per_fam = {"klk": 0.0, "top1": 0.0, "n": 0}, {}
+    with torch.no_grad():
+        for i in range(3):
+            x = ev["x"][i].long()
+            lg = lm(x[None]).logits[0, :-1].float()
+            j, k, ce, t1 = token_terms(lg, ev["idx"][i], ev["val"][i], x[1:])
+            m = teacher_scored(ev["role"][i, 1:])
+            f = per_fam.setdefault(ev["families"][i % 2], [0.0, 0])
+            ref["klk"] += k[m].sum().item()
+            ref["top1"] += t1[m].sum().item()
+            ref["n"] += int(m.sum())
+            f[0] += k[m].sum().item()
+            f[1] += int(m.sum())
+    t1s = s["t1"]
+    assert t1s["scored"] == ref["n"] == 3 * (48 - 48 // 4) - 5
+    assert t1s["klk"] == pytest.approx(ref["klk"] / ref["n"], rel=1e-5)
+    assert t1s["top1"] == pytest.approx(ref["top1"] / ref["n"], rel=1e-6)
+    for nm, (kk, nn) in per_fam.items():
+        assert t1s["families"][nm]["klk"] == pytest.approx(kk / nn, rel=1e-5)
+    assert sum(b["scored"] for b in t1s["buckets"].values()) == ref["n"]
+
+    score.main([*base, "--out", str(tmp_path / "s.jsonl"), "--summary", str(tmp_path / "s.json")])  # resumes: no-op
+    assert len((tmp_path / "s.jsonl").read_text().splitlines()) == 3
+
+    _eval_pt(tmp_path / "self.pt", lm, 2, 40, 16, 6, self_teacher=True)
+    score.main(["--model", str(model_dir), "--eval", str(tmp_path / "self.pt"), "--device", "cpu",
+                "--out", str(tmp_path / "self.jsonl"), "--summary", str(tmp_path / "self.json")])
+    me = json.loads((tmp_path / "self.json").read_text())["t1"]
+    assert me["klk"] < 1e-4 and me["top1"] == 1.0
+
+    m = _loop(delta_rms_match=True, mixer_rank=8, entry_rank=8, lora_rank=4, coda_lora_rank=4)  # zero init
+    m.save_adapters(tmp_path / "zero.safetensors")
+    score.main([*base, "--adapter", str(tmp_path / "zero.safetensors"), "--passes", "2,3",
+                "--out", str(tmp_path / "z.jsonl"), "--summary", str(tmp_path / "z.json")])
+    z = json.loads((tmp_path / "z.json").read_text())
+    assert z["t1"]["klk"] == pytest.approx(t1s["klk"], rel=1e-5)
+    assert z["t2"]["klk"] == pytest.approx(z["t1"]["klk"], abs=1e-6) and abs(z["kl_gain_t3"]) < 1e-6
+    ok, msg = gate.gate_kl(tmp_path / "z.json", 3)
+    assert not ok and msg.startswith("LOOP_GATE_KL FAIL")  # no gain is not a pass
+    _perturb(m)  # opened gates: T=2 / T=3 must move off T=1 (the passes are really run)
+    m.save_adapters(tmp_path / "moved.safetensors")
+    score.main([*base, "--adapter", str(tmp_path / "moved.safetensors"), "--passes", "2",
+                "--out", str(tmp_path / "mv.jsonl"), "--summary", str(tmp_path / "mv.json")])
+    mv = json.loads((tmp_path / "mv.json").read_text())
+    assert mv["t1"]["klk"] == pytest.approx(t1s["klk"], rel=1e-5) and abs(mv["kl_gain_t2"]) > 1e-4
+    syn = tmp_path / "syn.json"
+    syn.write_text(json.dumps({"t1": {"klk": 0.08, "scored": 9, "buckets": {"p0_4k": {"klk": 0.08}}},
+                               "t3": {"klk": 0.07, "buckets": {"p0_4k": {"klk": 0.075}}}}))
+    assert gate.gate_kl(syn, 3)[0] and not gate.gate_kl(syn, 3, margin=0.006)[0]
+    with pytest.raises(SystemExit, match="needs T=1 and T=3"):
+        gate.gate_kl(tmp_path / "s.json", 3)
