@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: N803, N806  (matrix notation: A, G, W, Σ, T)
+"""bm-925 step 1: MEASURED KL of KV-cache quantization schemes on the v6 held-out windows (GPU).
+
+The v6 BF16 text model runs the QAD cache's ``eval.pt`` windows (16,384 tokens, teacher top-64 log-probs of the same
+model). A wrapper around the SDPA attention function quantizes K and V of the full-attention layers exactly where the
+cache holds them (K after k_norm and RoPE, V after v_proj), then dequantizes them, so every query attends to the
+quantized cache. KL(teacher || model) over the top-64 + rest bin is measured on the scored positions, as omk_qad's
+eval does; the unquantized pass is the reference (its KL is the BF16-vs-cache numerical floor).
+
+Schemes, per full-attention layer and KV head (the step-0 maths, ``step0_spectra``):
+  * ``uniform``  orthonormal Walsh-Hadamard (KVarN's fixed rotation), the same bits on every coordinate;
+  * ``pca``      Σ eigenbasis, per-coordinate static standardisation, integer bits by Σ eigenvalue (greedy);
+  * ``ideal``    K-FAC basis y = Uᵀ G^½ x (eigenvectors of G^½ Σ G^½), standardised, integer bits per direction;
+  * ``bands2`` / ``bands3``  the K-FAC basis with 2 / 3 contiguous bit bands (the layout KVarN can carry).
+For K the 32 RoPE pairs (dims i, i+32 of [0, 64)) keep the identity basis in every calibrated scheme (they rotate
+with position), one width per pair. Every scheme uses the same quantizer: coordinates ordered by (bits, variance)
+descending, groups of 32 consecutive coordinates share one per-token absmax scale (8 scales per head per token in
+every scheme), uniform symmetric 2^b levels in [-a, a], b = 0 drops the coordinate.
+
+Runs: ``base``; V on all 16 full-attention layers; K on layers 3-19 only (on 23-63 the k_norm gain is ~0 and the
+pre-norm factors cannot place K in cache coordinates, step 0). Each at 2 / 3 / 4 bits per coordinate on average.
+
+  python -m omk_qad.recipes.kv_factor_cache.step1_kl --model V6_DIR --eval CACHE/eval.pt --slim STEP0/slim \
+      --out OUT [--rows 24] [--device cuda:0]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from omk_qad.losses import kl_topk_rest
+from omk_qad.ptq import load_text_causal_lm
+from omk_qad.recipes.kv_factor_cache.step0_spectra import (
+    HD,
+    HEADS,
+    LAYERS,
+    ROT,
+    _psd_sqrt,
+    _sym,
+    band_search,
+    greedy_bits,
+)
+
+K_LAYERS = (3, 7, 11, 15, 19)
+SCHEMES = ("uniform", "pca", "ideal", "bands2", "bands3")
+BUDGETS = (2, 3, 4)
+GROUP = 32
+
+
+def log(*a):
+    """Timestamped, flushed print."""
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+
+
+def hadamard(n: int) -> np.ndarray:
+    """Orthonormal Sylvester Hadamard matrix of order n (a power of two)."""
+    H = np.array([[1.0]])
+    while H.shape[0] < n:
+        H = np.block([[H, H], [H, -H]])
+    return H / math.sqrt(n)
+
+
+def _eig_desc(M: np.ndarray):
+    w, v = np.linalg.eigh(M)
+    o = np.argsort(-w)
+    return np.clip(w[o], 0, None), v[:, o]
+
+
+def build_scheme(Sig: np.ndarray, G: np.ndarray, rot_pairs: int, scheme: str, budget: float) -> dict:
+    """Forward transform T, inverse Tinv, per-coordinate bits and std of y = T x for one KV head (d = 256)."""
+    d = Sig.shape[0]
+    r = 2 * rot_pairs
+    if scheme == "uniform":
+        H = hadamard(d)
+        return {"T": H, "Tinv": H.T, "bits": np.full(d, int(budget)), "std": np.ones(d), "var": np.diag(H @ Sig @ H.T)}
+    T = np.zeros((d, d))
+    Tinv = np.zeros((d, d))
+    unit_mu, unit_var, unit_dims, unit_coords = [], [], [], []
+    for i in range(rot_pairs):  # RoPE pairs: identity basis, one unit of 2 coordinates
+        ix = [i, i + rot_pairs]
+        T[ix, ix] = 1.0
+        Tinv[ix, ix] = 1.0
+        v = np.trace(Sig[np.ix_(ix, ix)]) / 2
+        g = np.trace(G[np.ix_(ix, ix)]) / 2
+        unit_mu.append(g * v if scheme != "pca" else v)
+        unit_var.append(v)
+        unit_dims.append(2)
+        unit_coords.append(ix)
+    S2, G2 = Sig[r:, r:], G[r:, r:]
+    if scheme == "pca":
+        lam, V = _eig_desc(S2)
+        B, Binv, var, mu = V.T, V, lam, lam
+    else:
+        Gh = _psd_sqrt(G2)
+        gw, gv = np.linalg.eigh(G2)
+        floor = gw.max() * 1e-8
+        Ghi = (gv / np.sqrt(np.clip(gw, floor, None))) @ gv.T
+        mu, U = _eig_desc(Gh @ S2 @ Gh)
+        B, Binv = U.T @ Gh, Ghi @ U
+        var = mu  # var(y_i) = u_iᵀ G^½ Σ G^½ u_i = μ_i
+    T[r:, r:] = B
+    Tinv[r:, r:] = Binv
+    for j in range(d - r):
+        unit_mu.append(mu[j])
+        unit_var.append(var[j])
+        unit_dims.append(1)
+        unit_coords.append([r + j])
+    mu_a, dims = np.array(unit_mu), np.array(unit_dims, dtype=float)
+    if scheme in ("pca", "ideal"):
+        ub = greedy_bits(mu_a, dims, budget * d)
+    else:
+        nb = 2 if scheme == "bands2" else 3
+        _, lay = band_search(mu_a, dims, budget * d, nb)
+        order = np.argsort(-mu_a)
+        cd = np.concatenate([[0], np.cumsum(dims[order])])
+        ub = np.zeros(len(mu_a), dtype=int)
+        edges = lay["edges_dims"]
+        for k, w in enumerate(lay["bits"]):
+            sel = (cd[:-1] >= edges[k]) & (cd[:-1] < edges[k + 1])
+            ub[order[sel]] = w
+    bits = np.zeros(d, dtype=int)
+    std = np.ones(d)
+    for u, cs in enumerate(unit_coords):
+        for c in cs:
+            bits[c] = ub[u]
+            std[c] = math.sqrt(max(unit_var[u], 1e-30))
+    return {"T": T, "Tinv": Tinv, "bits": bits, "std": std, "var": np.array([unit_var[u] for u, cs in
+                                                                            enumerate(unit_coords) for _ in cs])}
+
+
+class HeadQuant:
+    """Torch-side quantize/dequantize of one KV head's vectors [..., 256] under a scheme."""
+
+    def __init__(self, sch: dict, device):
+        """Precompute the standardised, reordered transform and the per-coordinate levels."""
+        bits, std = sch["bits"], sch["std"]
+        # coordinates by bits desc, then by variance desc (keeps similar magnitudes in a scale group)
+        order = np.lexsort((-sch["var"], -bits))
+        f32 = torch.float32
+        Ts = (sch["T"] / std[:, None])[order]  # standardise, then reorder
+        Tinv = (sch["Tinv"] * std[None, :])[:, order]
+        self.T = torch.tensor(Ts, dtype=f32, device=device)
+        self.Tinv = torch.tensor(Tinv, dtype=f32, device=device)
+        b = torch.tensor(bits[order], dtype=f32, device=device)
+        self.levels = (2.0 ** b - 1).clamp_min(0)
+        self.keep = b > 0
+        self.n_bits = int(bits.sum())
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        """Quantize-dequantize ``x`` [..., 256] (returns the cache value the attention would read)."""
+        shp = x.shape
+        y = x.float().reshape(-1, shp[-1]) @ self.T.T
+        yg = y.view(y.shape[0], -1, GROUP)
+        a = yg.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+        L = self.levels.view(-1, GROUP)
+        q = torch.round((yg / a + 1) * 0.5 * L).clamp_(min=torch.zeros_like(L), max=L)
+        deq = (q / L.clamp_min(1) * 2 - 1) * a
+        deq = torch.where(self.keep.view(-1, GROUP), deq, torch.zeros_like(deq))
+        # 1 level (b=1 -> 2^1-1 = 1): q in {0,1} -> ±a, as intended
+        return (deq.view(y.shape) @ self.Tinv.T).view(shp).to(x.dtype)
+
+
+def make_quantizers(slim: Path, scheme: str, budget: float, which: str, device) -> dict:
+    """{(layer, 'k'|'v'): [HeadQuant x 4]} for the layers this run quantizes."""
+    out = {}
+    layers = LAYERS if which == "v" else K_LAYERS
+    for L in layers:
+        f = torch.load(slim / f"layer_{L:02d}.pt", map_location="cpu", weights_only=False)
+        A = _sym(f["attn_in_A"], f["attn_in_A_scale"])
+        if which == "v":
+            Gf, W = _sym(f["attn_v_G"], f["attn_v_G_scale"]), f["w_v_proj"].double().numpy()
+        else:
+            Gf, W = _sym(f["attn_k_G"], f["attn_k_G_scale"]), f["w_k_proj"].double().numpy()
+            gain = 1.0 + f["w_k_norm"].double().numpy()
+        qs = []
+        for h in range(HEADS):
+            sl = slice(h * HD, (h + 1) * HD)
+            S = W[sl] @ A @ W[sl].T
+            G = Gf[sl, sl]
+            if which == "k":  # cache coordinates: k_norm linearised (D = gain / rms), step 0
+                D = gain / math.sqrt(np.trace(S) / HD)
+                S = (S * D[:, None]) * D[None, :]
+                G = (G / D[:, None]) / D[None, :]
+            qs.append(HeadQuant(build_scheme(S, G, ROT // 2 if which == "k" else 0, scheme, budget), device))
+        out[(L, which)] = qs
+    return out
+
+
+class KVHook:
+    """Wraps the SDPA attention function: quantize K / V of the configured full-attention layers before attention."""
+
+    def __init__(self):
+        """No quantizers until ``qmap`` is set; ``calls`` counts quantized tensors (a liveness check)."""
+        self.qmap: dict = {}
+        self.calls = 0
+
+    def install(self):
+        """Replace the global SDPA attention function with the quantizing wrapper (process-wide)."""
+        from transformers.modeling_utils import AttentionInterface
+
+        orig = AttentionInterface._global_mapping["sdpa"]
+
+        def wrapped(module, query, key, value, *a, **kw):
+            li = getattr(module, "layer_idx", None)
+            if self.qmap:
+                if (li, "k") in self.qmap:
+                    key = torch.stack([q(key[:, h]) for h, q in enumerate(self.qmap[(li, "k")])], 1)
+                    self.calls += 1
+                if (li, "v") in self.qmap:
+                    value = torch.stack([q(value[:, h]) for h, q in enumerate(self.qmap[(li, "v")])], 1)
+                    self.calls += 1
+            return orig(module, query, key, value, *a, **kw)
+
+        AttentionInterface._global_mapping["sdpa"] = wrapped
+
+
+@torch.no_grad()
+def run_pass(model, ev: dict, rows: list[int], device, chunk: int = 2048) -> dict:
+    """Mean top-64+rest KL and top-1 agreement over the scored positions of ``rows``."""
+    lm_head = model.get_output_embeddings()
+    n, kl_sum, top1 = 0, 0.0, 0
+    for r in rows:
+        x = ev["x"][r : r + 1].long().to(device)
+        want = (ev["role"][r, 1:] > 0).to(device)
+        hs = model.model(input_ids=x, use_cache=False).last_hidden_state[0, :-1]
+        pos = torch.nonzero(want).squeeze(1)
+        for s in range(0, len(pos), chunk):
+            p = pos[s : s + chunk]
+            logits = lm_head(hs[p]).float()
+            ti = ev["idx"][r][p.cpu()].to(device)
+            tv = ev["val"][r][p.cpu()].to(device)
+            kl = kl_topk_rest(logits, ti, tv)
+            kl_sum += float(kl.sum())
+            top1 += int((logits.argmax(-1) == ti[:, 0].long()).sum())
+            n += len(p)
+    return {"n": n, "kl": kl_sum / n, "top1": top1 / n}
+
+
+def main(argv=None) -> None:
+    """CLI entry: base pass, then V-all-layers and K-layers-3-19 runs per scheme and budget (resumable)."""
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--eval", required=True)
+    ap.add_argument("--slim", required=True, help="step 0 slim factor dir (layer_NN.pt)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--rows", type=int, default=24, help="eval rows used, spread evenly over the families")
+    ap.add_argument("--device", default="cuda:0")
+    a = ap.parse_args(argv)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    res_p = out / "step1_results.json"
+    res = json.loads(res_p.read_text()) if res_p.exists() else {}
+    ev = torch.load(a.eval, weights_only=False)
+    fam = ev["family"].tolist()
+    per = max(1, a.rows // len(ev["families"]))
+    rows = [r for f in range(len(ev["families"])) for r in [i for i, x in enumerate(fam) if x == f][:per]]
+    log(f"STEP1_START rows {len(rows)} ({per} per family) of {len(fam)}; scored positions in them "
+        f"{int(sum((ev['role'][r, 1:] > 0).sum() for r in rows))}")
+    model, _ = load_text_causal_lm(a.model, a.device)
+    assert model.config._attn_implementation == "sdpa", model.config._attn_implementation
+    hook = KVHook()
+    hook.install()
+    runs = [("base", "-", 0, "-")]
+    runs += [(f"v_{s}_{b}", s, b, "v") for b in BUDGETS for s in SCHEMES]
+    runs += [(f"k_{s}_{b}", s, b, "k") for b in BUDGETS for s in SCHEMES]
+    slim = Path(a.slim)
+    for name, s, b, which in runs:
+        if name in res:
+            log(f"STEP1_SKIP {name} (done)")
+            continue
+        t0 = time.time()
+        hook.qmap = {} if which == "-" else make_quantizers(slim, s, b, which, a.device)
+        hook.calls = 0
+        m = run_pass(model, ev, rows, a.device)
+        want_calls = len(rows) * len(hook.qmap)
+        if hook.calls != want_calls:
+            raise SystemExit(f"STEP1_FAIL {name}: quantizer ran {hook.calls} times, expected {want_calls}")
+        m.update(scheme=s, bits=b, which=which, secs=round(time.time() - t0, 1))
+        if "base" in res and name != "base":
+            m["dkl"] = m["kl"] - res["base"]["kl"]
+        res[name] = m
+        tmp = res_p.with_name(res_p.name + ".partial")
+        tmp.write_text(json.dumps(res, indent=1))
+        os.replace(tmp, res_p)
+        log(f"STEP1_RUN {name}: KL {m['kl']:.5f} (+{m.get('dkl', 0):.5f}) top1 {m['top1']:.4f} {m['secs']}s")
+    log("STEP1_DONE")
+
+
+if __name__ == "__main__":
+    main()
