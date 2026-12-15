@@ -265,10 +265,13 @@ def generate(a) -> None:
                    parse_allow(a.allow_change), what="replay generate")
     atomic_write(_side(root, "pid"), f"{os.getpid()}\n")
     ctl = Control(_side(root, "control"), name="replay generate")
-    url = a.url.rstrip("/") + "/v1/chat/completions"
+    # --url may be a comma list (one server per GPU): each request goes to the server with the fewest in flight
+    urls = [u.rstrip("/") + "/v1/chat/completions" for u in a.url.split(",") if u.strip()]
+    url = ",".join(urls)
     lock = threading.Lock()
     done, redo = Counter(), Counter()
     inflight_ids: set[str] = set()
+    load = dict.fromkeys(urls, 0)
     status = {"v": "running"}
 
     def state() -> None:
@@ -311,15 +314,17 @@ def generate(a) -> None:
         # top_p .95, min_p .05), which otherwise win over SAMPLER and over the server's generation config
         body = {"model": a.model, "max_tokens": a.max_tokens, **SAMPLER, **r["body"], **(a.sampler_override or {}),
                 "stream": False}
-        req_f.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(req_f, json.dumps({"at": _now(), "url": url, "method": "POST", "sessionId": r["id"],
-                                         "body": body}))
         with lock:
+            target = min(urls, key=load.__getitem__)
+            load[target] += 1
             inflight_ids.add(r["id"])
+        req_f.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(req_f, json.dumps({"at": _now(), "url": target, "method": "POST", "sessionId": r["id"],
+                                         "body": body}))
         state()
         rec = {"at": None, "status": None, "body": "", "complete": False, "error": None}
         try:
-            q = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+            q = urllib.request.Request(target, json.dumps(body).encode(), {"Content-Type": "application/json"})
             with urllib.request.urlopen(q, timeout=a.timeout) as h:
                 rec["status"], rec["body"] = h.status, h.read().decode()
             rec["complete"] = True
@@ -327,6 +332,9 @@ def generate(a) -> None:
             rec["status"], rec["body"], rec["error"] = e.code, e.read().decode(errors="replace"), str(e)
         except Exception as e:  # timeout / connection: recorded, retried on the next run
             rec["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            with lock:
+                load[target] -= 1
         rec["at"] = _now()
         atomic_write(resp_f, json.dumps(rec))
         finish = None
@@ -414,7 +422,9 @@ def main() -> None:
     p.add_argument("--out", required=True)
     q = sub.add_parser("generate")
     q.add_argument("--prompts", required=True)
-    q.add_argument("--url", required=True, help="server base URL (llama-server / opencoti)")
+    q.add_argument("--url", required=True,
+                   help="server base URL (llama-server / opencoti / vLLM); a comma list spreads the requests over "
+                        "several servers (least in flight first)")
     q.add_argument("--model", required=True, help="served model name")
     q.add_argument("--out", required=True, help="capture dir (omk_qad.rollouts --capture)")
     q.add_argument("--max-tokens", type=int, default=16384)

@@ -252,3 +252,22 @@ def test_prompts_skip_an_empty_user_turn(tmp_path):
     assert [r["body"]["messages"][-1]["content"] for r in rows] == ["What is 2 + 2?"]
     census = json.loads(out.with_suffix(".manifest.json").read_text())["census"]
     assert census["math:empty_user_turn"] == 2
+
+
+def test_url_list_spreads_requests_over_servers(tmp_path):
+    """A comma list of servers: every prompt is answered once, both servers get work, each request names its server."""
+    prompts = tmp_path / "p.jsonl"
+    rows = [{"id": f"code/{n}", "body": {"messages": [{"role": "user", "content": str(n)}]}} for n in range(12)]
+    prompts.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (s1, seen1), (s2, seen2) = _server(), _server()
+    try:
+        url = f"http://127.0.0.1:{s1.server_port},http://127.0.0.1:{s2.server_port}"
+        generate(_args(tmp_path, prompts, url=url, parallel=4))
+    finally:
+        s1.shutdown()
+        s2.shutdown()
+    assert len(seen1) + len(seen2) == 12 and seen1 and seen2
+    cap = tmp_path / "cap" / "code"
+    used = {json.loads((cap / f"{n}.json").read_text())["url"] for n in range(12)}
+    assert used == {f"http://127.0.0.1:{s.server_port}/v1/chat/completions" for s in (s1, s2)}
+    assert all(json.loads((cap / f"{n}.response.json").read_text())["complete"] for n in range(12))
