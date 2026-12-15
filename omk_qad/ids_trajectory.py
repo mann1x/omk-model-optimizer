@@ -74,6 +74,17 @@ def render(tok, messages, tools, gen_prompt: bool, kw: dict) -> list[int]:
     return list(ids[0]) if ids and isinstance(ids[0], (list, tuple)) else list(ids)
 
 
+def try_render(tok, messages, tools, gen_prompt: bool, kw: dict) -> list[int] | None:
+    """``render``, or None when the reference encoding refuses the messages.
+
+    It refuses a tool call whose arguments are not valid JSON, which a length cut inside a call always leaves.
+    """
+    try:
+        return render(tok, messages, tools, gen_prompt, kw)
+    except ValueError:
+        return None
+
+
 def turn_stats(p: list[int], gen: list[int], a, st: Counter) -> dict | None:
     """Count one scored turn by token class (as ids_corpus does); returns a suspect record when it repeats itself."""
     k = classes(p, gen, a)
@@ -118,15 +129,22 @@ def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter, ns=None, sus
             continue
         st["requests"] += 1
         rec = json.loads(resp_f.read_text())
-        p = render(tok, body["messages"], body.get("tools"), True, kw)
+        p = try_render(tok, body["messages"], body.get("tools"), True, kw)
         gen, why = None, None
+        if p is None:
+            # the request itself cannot be rendered: it is neither context nor a scored turn, and it ends the chain
+            st["requests_not_renderable"] += 1
+            if cur and spans:
+                yield cur, spans
+            cur, spans = [], []
+            continue
         if not rec.get("complete") or rec.get("status") != 200:
             why = "response_incomplete"
         else:
             a, finish, usage = parse_response(rec["body"])
             if finish == "length" and ns is not None and len(p) == usage.get("prompt_tokens"):
-                full = render(tok, [*body["messages"], a], body.get("tools"), False, kw)
-                if full[:len(p)] == p:
+                full = try_render(tok, [*body["messages"], a], body.get("tools"), False, kw)
+                if full is not None and full[:len(p)] == p:
                     gen = capped_tail(full[len(p):], a, usage.get("completion_tokens"), end, ns.think_close)
                 why = None if gen is not None else "finish_length"
                 st["turns_capped_kept"] += gen is not None
@@ -135,9 +153,11 @@ def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter, ns=None, sus
             elif len(p) != usage.get("prompt_tokens"):
                 why = "prompt_tokens_differ"
             else:
-                full = render(tok, [*body["messages"], a], body.get("tools"), False, kw)
-                tail = full[len(p):]
-                if full[:len(p)] != p or end not in tail:
+                full = try_render(tok, [*body["messages"], a], body.get("tools"), False, kw)
+                tail = full[len(p):] if full is not None else []
+                if full is None:
+                    why = "turn_not_renderable"
+                elif full[:len(p)] != p or end not in tail:
                     why = "turn_not_a_suffix"
                 else:
                     tail = tail[:len(tail) - tail[::-1].index(end)]
