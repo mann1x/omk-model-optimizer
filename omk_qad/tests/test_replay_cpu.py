@@ -11,6 +11,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
+import pytest
+
 from omk_qad.replay import generate
 
 
@@ -271,3 +273,18 @@ def test_url_list_spreads_requests_over_servers(tmp_path):
     used = {json.loads((cap / f"{n}.json").read_text())["url"] for n in range(12)}
     assert used == {f"http://127.0.0.1:{s.server_port}/v1/chat/completions" for s in (s1, s2)}
     assert all(json.loads((cap / f"{n}.response.json").read_text())["complete"] for n in range(12))
+
+
+def test_extra_body_is_sent_and_is_identity(tmp_path):
+    """--extra-body keys reach the server; a restart without them is refused."""
+    prompts = tmp_path / "p.jsonl"
+    prompts.write_text(json.dumps({"id": "code/x", "body": {"messages": [{"role": "user", "content": "x"}]}}) + "\n")
+    srv, seen = _server()
+    try:
+        url = f"http://127.0.0.1:{srv.server_port}"
+        generate(_args(tmp_path, prompts, url=url, extra_body={"return_token_ids": True}))
+        assert seen[0]["return_token_ids"] is True
+        with pytest.raises(SystemExit):
+            generate(_args(tmp_path, prompts, url=url))
+    finally:
+        srv.shutdown()
