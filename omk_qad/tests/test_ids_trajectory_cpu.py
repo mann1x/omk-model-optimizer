@@ -1,8 +1,9 @@
 """omk_qad.ids_trajectory: prefix chains, the server-count checks, an unscored turn stays context."""
 import json
 from collections import Counter
+from types import SimpleNamespace
 
-from omk_qad.ids_trajectory import parse_response, run_sequences
+from omk_qad.ids_trajectory import parse_response, run_sequences, turn_stats
 
 END = 9
 
@@ -56,3 +57,16 @@ def test_wrong_prompt_count_is_not_scored(tmp_path):
     _write(d, 1, [{"role": "user", "content": "ab"}], "cd", 6, 3)
     st = Counter()
     assert not list(run_sequences(Tok(), d, {}, END, st)) and st["unscored:prompt_tokens_differ"] == 1
+
+
+def test_turn_stats_classes_and_suspect():
+    """A turn is counted by class; a turn that repeats one 60-token block inside its answer is a suspect."""
+    a = SimpleNamespace(think_open=68, think_close=69, call_open=58, call_close=59, end=END, suspect_r20=0.3,
+                        suspect_r50=0.1)
+    st = Counter()
+    assert turn_stats([5, 68], [1, 2, 69, 3, 58, 4, 59, END], a, st) is None
+    assert (st["gen_thinking"], st["gen_answer"], st["gen_tool"], st["gen_end"]) == (3, 1, 3, 1)
+    assert st["thinking_open"] == 1 and st["empty_thinking"] == 0 and st["tool_call_turns"] == 1
+    block = list(range(100, 160))
+    sus = turn_stats([5, 68], [69, *block, *block, *block, END], a, st)
+    assert sus and sus["repeat50"] > 0.5 and st["suspects"] == 1 and st["empty_thinking"] == 1

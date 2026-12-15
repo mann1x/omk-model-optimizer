@@ -18,8 +18,15 @@ rows (``spans`` = ``[start, end]`` of each generated turn) and ``<out>.stats.jso
 import argparse
 import contextlib
 import json
+import sys
 from collections import Counter
 from pathlib import Path
+
+try:
+    from omk_qad.ids_corpus import classes, repeat_share
+except ImportError:  # run as a script (python -I ids_trajectory.py): the package root is not on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from omk_qad.ids_corpus import classes, repeat_share
 
 
 def parse_response(body: str) -> tuple[dict, str | None, dict]:
@@ -67,7 +74,26 @@ def render(tok, messages, tools, gen_prompt: bool, kw: dict) -> list[int]:
     return list(ids[0]) if ids and isinstance(ids[0], (list, tuple)) else list(ids)
 
 
-def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter):
+def turn_stats(p: list[int], gen: list[int], a, st: Counter) -> dict | None:
+    """Count one scored turn by token class (as ids_corpus does); returns a suspect record when it repeats itself."""
+    k = classes(p, gen, a)
+    for key in ("thinking", "answer", "tool", "end"):
+        st[f"gen_{key}"] += k[key]
+    thinks = bool(p) and p[-1] == a.think_open
+    st["thinking_open"] += thinks
+    st["empty_thinking"] += thinks and k["thinking"] <= 1
+    st["tool_call_turns"] += a.call_open in gen
+    # within the thinking and within the answer, never across (an answer restating a draft is not a loop)
+    cut = gen.index(a.think_close) + 1 if thinks and a.think_close in gen else 0
+    r20 = max(repeat_share(gen[:cut], 20), repeat_share(gen[cut:], 20))
+    r50 = max(repeat_share(gen[:cut], 50), repeat_share(gen[cut:], 50))
+    if r50 >= a.suspect_r50 or r20 >= a.suspect_r20:
+        st["suspects"] += 1
+        return {"gen_tokens": len(gen), "repeat20": round(r20, 4), "repeat50": round(r50, 4)}
+    return None
+
+
+def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter, ns=None, suspects: list | None = None):
     """The sequences of one run: ``(ids, spans)`` per prefix chain."""
     cur: list[int] = []
     spans: list[list[int]] = []
@@ -115,6 +141,10 @@ def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter):
         cur = cur + gen
         st["turns_scored"] += 1
         st["gen_tokens"] += len(gen)
+        if ns is not None:
+            sus = turn_stats(p, gen, ns, st)
+            if sus is not None and suspects is not None:
+                suspects.append({"run": rdir.name, "request": rf.name, **sus})
     if cur and spans:
         yield cur, spans
 
@@ -130,11 +160,17 @@ def main(argv=None) -> int:
     ap.add_argument("--render-kwargs", type=json.loads,
                     default={"reasoning_effort": "high", "preserve_thinking": True})
     ap.add_argument("--end", type=int, default=248046)
+    ap.add_argument("--think-open", type=int, default=248068)
+    ap.add_argument("--think-close", type=int, default=248069)
+    ap.add_argument("--call-open", type=int, default=248058)
+    ap.add_argument("--call-close", type=int, default=248059)
+    ap.add_argument("--suspect-r20", type=float, default=0.30)
+    ap.add_argument("--suspect-r50", type=float, default=0.10)
     a = ap.parse_args(argv)
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
-    st, per_run = Counter(), {}
+    st, per_run, suspects = Counter(), {}, []
     out = Path(a.out)
     with open(out.with_suffix(".tmp"), "w") as w:
         for ln in Path(a.tasks).open():
@@ -147,7 +183,8 @@ def main(argv=None) -> int:
                 continue
             st["runs"] += 1
             before = Counter(st)
-            for k, (ids, spans) in enumerate(run_sequences(tok, rdir, a.render_kwargs, a.end, st)):
+            seqs = run_sequences(tok, rdir, a.render_kwargs, a.end, st, a, suspects)
+            for k, (ids, spans) in enumerate(seqs):
                 st["sequences"] += 1
                 st["tokens"] += len(ids)
                 w.write(json.dumps({"id": f"{run}/{k}", "part": a.part, "category": task, "run": run, "ids": ids,
@@ -155,7 +192,14 @@ def main(argv=None) -> int:
             per_run[run] = {"task": task, **{k: v - before[k] for k, v in st.items() if v != before[k]}}
             print(f"TRAJ_RUN {run} {task} {per_run[run]}", flush=True)
     out.with_suffix(".tmp").replace(out)
-    stats = {"total": dict(st), "runs": per_run, "args": vars(a)}
+    for sus in suspects:
+        sus["part"], sus["category"] = a.part, per_run.get(sus["run"].removeprefix("run-"), {}).get("task")
+    Path(str(out) + ".suspects.jsonl").write_text("".join(json.dumps(x) + "\n" for x in suspects))
+    by_task: dict[str, Counter] = {}
+    for r in per_run.values():
+        by_task.setdefault(r["task"], Counter()).update({k: v for k, v in r.items() if k != "task"})
+    stats = {"total": dict(st), "by_task": {t: dict(c) for t, c in sorted(by_task.items())}, "runs": per_run,
+             "args": vars(a)}
     Path(str(out) + ".stats.json").write_text(json.dumps(stats, indent=1))
     print("TRAJ_DONE", dict(st))
     return 0
