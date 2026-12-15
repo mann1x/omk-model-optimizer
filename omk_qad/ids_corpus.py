@@ -11,8 +11,9 @@ corpus card needs.
 Writes ``DIR/seqs.<NAME>.jsonl`` (``{id, part, category, finish, prompt_ids, gen_ids}``), ``DIR/card.json`` (per part
 and category: rows, finish reasons, prompt / generated tokens, generated tokens by class thinking / answer / tool
 call, empty thinking, capped turns, turns without the end token, image tokens) and ``DIR/suspects.jsonl`` (turns with
-repeated long n-grams: read them, a count is not a verdict). Token classes come from the ids: a prompt that ends
-on ``--think-open`` starts the turn in thinking until ``--think-close``; ``--call-open`` .. ``--call-close`` is a tool call.
+repeated long n-grams inside the thinking or inside the answer: read them, a count is not a verdict). Token classes
+come from the ids: a prompt that ends on ``--think-open`` starts the turn in thinking until ``--think-close``;
+``--call-open`` .. ``--call-close`` is a tool call.
 Defaults are the Qwen3.5 / Qwen4 vocabulary.
 """
 import argparse
@@ -95,7 +96,11 @@ def read_part(name: str, cap: Path, prompts: Path, out: Path, a, suspects) -> di
             c["tool_call_turns"] += bool(ch["message"].get("tool_calls"))
             c["capped"] += fin == "length"
             c["no_end_token"] += fin in ("stop", "tool_calls") and (not g or g[-1] != a.end)
-            r20, r50 = repeat_share(g, 20), repeat_share(g, 50)
+            # within the thinking and within the answer, never across: an answer that restates a draft from the
+            # thinking is not a loop
+            cut = g.index(a.think_close) + 1 if thinks and a.think_close in g else 0
+            r20 = max(repeat_share(g[:cut], 20), repeat_share(g[cut:], 20))
+            r50 = max(repeat_share(g[:cut], 50), repeat_share(g[cut:], 50))
             if r50 >= a.suspect_r50 or r20 >= a.suspect_r20:
                 c["suspects"] += 1
                 suspects.write(json.dumps({"part": name, "id": rid, "category": want[rid], "finish": fin,
@@ -136,8 +141,9 @@ def main(argv=None) -> int:
             card["parts"][name] = read_part(name, Path(cap), Path(prompts), out, a, sus)
             t = card["parts"][name]["total"]
             print(f"IDS_PART {name} rows {t.get('rows', 0)} answered {t.get('answered', 0)} "
-                  f"missing {t.get('missing', 0)} error {t.get('error', 0)} no_ids {t.get('no_ids', 0)} gen_tokens {t.get('gen_tokens', 0)} "
-                  f"capped {t.get('capped', 0)} suspects {t.get('suspects', 0)}", flush=True)
+                  f"missing {t.get('missing', 0)} error {t.get('error', 0)} no_ids {t.get('no_ids', 0)} "
+                  f"gen_tokens {t.get('gen_tokens', 0)} capped {t.get('capped', 0)} "
+                  f"suspects {t.get('suspects', 0)}", flush=True)
     (out / "suspects.jsonl.tmp").replace(out / "suspects.jsonl")
     (out / "card.json").write_text(json.dumps(card, indent=1))
     print("IDS_DONE", out)
