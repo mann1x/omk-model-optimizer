@@ -49,6 +49,18 @@ TENSORS = {
 }
 
 
+def get_w(hf: HfWeights, layer: int, name: str) -> torch.Tensor:
+    """float32 trunk ``…layers.<layer>.<name>.weight`` (HfWeights.get refuses layer 0: the MTP head has one too)."""
+    from safetensors import safe_open
+
+    suf = f"layers.{layer}.{name}.weight"
+    keys = [k for k in hf.map if k.endswith("." + suf) and "visual" not in k and not k.startswith("mtp.")]
+    if len(keys) != 1:
+        raise SystemExit(f"TRC_FAIL {len(keys)} trunk tensors end in {suf}: {keys[:4]}")
+    with safe_open(str(hf.dir / hf.map[keys[0]]), "pt") as fh:
+        return fh.get_tensor(keys[0]).float()
+
+
 def load_factors(dirs: list[str], layer: int) -> dict:
     """All factor tensors of a layer from the given sets (attention + MLP), merged."""
     out = {}
@@ -116,9 +128,9 @@ def main(argv=None) -> None:
         for name in want:
             akey, gkey, role, norm = TENSORS[name]
             suf = f"layers.{layer}.{name}.weight"
-            if akey not in f or not any(k.endswith(suf) and "visual" not in k for k in hf.map):
+            if akey not in f or not any(k.endswith("." + suf) and "visual" not in k for k in hf.map):
                 continue
-            w = hf.get(layer, name).to(dev)
+            w = get_w(hf, layer, name).to(dev)
             rows, n = w.shape
             am = fac(f, akey, dev)
             gm = fac(f, gkey, dev) if gkey and gkey in f else None
@@ -135,7 +147,7 @@ def main(argv=None) -> None:
                     var[f"sgn{k}"] = (hk.fold(w), fold2(hk, am), gm)
             if role == "reader":
                 # Qwen3.5-family RMSNorm: output = x_hat * (1 + weight) (weight is zero-initialised)
-                gam = 1.0 + hf.get(layer, norm).to(dev).reshape(-1)
+                gam = 1.0 + get_w(hf, layer, norm).to(dev).reshape(-1)
                 gs = torch.where(gam.abs() < 1e-6, torch.full_like(gam, 1e-6), gam)
                 ah = am / (gs[:, None] * gs[None, :])
                 var["gain"] = (w * gs, ah, None)
