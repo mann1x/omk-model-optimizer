@@ -21,6 +21,14 @@ the ``--seq`` span holding the most scored positions. Resumable and drainable: a
   python -m omk_qad.recipes.kv_factor_cache.step1b_cache_factors --model V6_DIR --cache CACHE --out OUT \
       [--windows 1024 --seq 2048 --seed 1 --rademacher]
 
+Step 1d (long windows): ``--windows-file`` reads pre-built windows (step1d_calib_windows: x / role / family, e.g.
+16,384 tokens of agentic + wikitext-train + code) instead of 2,048-token crops of the cache, and ``--grad-ckpt`` turns
+on non-reentrant gradient checkpointing of the decoder layers so a 16k fwd+bwd fits (the 2k run peaked at 81 GiB; 4k
+without checkpointing OOMs). Under checkpointing the SDPA wrapper runs again during the backward recompute; those calls
+are skipped (they would double S and register hooks that never fire) - the hooks registered in the first forward still
+fire, since non-reentrant checkpointing keeps that graph and only recomputes its saved tensors. ``--check-ckpt N``
+collects N windows with and without checkpointing from the same sampler state and prints their relative difference.
+
 Writes ``OUT/cache_factors.pt``: layers, kS / kG / vS / vG [16, 4, 256, 256] float32, tokens, windows, scored, meta.
 """
 from __future__ import annotations
@@ -71,7 +79,8 @@ class FactorHook:
 
         def wrapped(module, query, key, value, *a, **kw):
             li = getattr(module, "layer_idx", None)
-            if self.active and li in self.slot:
+            recompute = torch._C._current_graph_task_id() != -1  # checkpoint recompute inside the backward
+            if self.active and li in self.slot and not recompute:
                 i = self.slot[li]
                 if key.shape[1] != HEADS or key.shape[-1] != HD:
                     raise SystemExit(f"STEP1B_FAIL layer {li}: key {tuple(key.shape)}, expected [B, {HEADS}, S, {HD}]")
@@ -98,6 +107,9 @@ def main(argv=None) -> None:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--rademacher", action="store_true")
     ap.add_argument("--ckpt", type=int, default=32, help="checkpoint every N windows")
+    ap.add_argument("--windows-file", default=None, help="step1d_calib_windows .pt (x/role) instead of cache crops")
+    ap.add_argument("--grad-ckpt", action="store_true", help="gradient checkpointing of the decoder layers")
+    ap.add_argument("--check-ckpt", type=int, default=0, help="compare N windows with/without --grad-ckpt, exit")
     a = ap.parse_args(argv)
 
     from omk_qad.kfac import _window, fisher_backward
@@ -111,19 +123,70 @@ def main(argv=None) -> None:
         log(f"STEP1B_DONE {final} exists")
         return
     meta = json.loads((Path(a.cache) / "cache.json").read_text())
-    args = {k: getattr(a, k) for k in ("model", "cache", "windows", "seq", "seed", "rademacher")}
-    rows = CacheRows(a.cache, meta["n_seq"], meta["shard"], "shuffle", a.seed, anchor_teacher=True)
+    keys = ("model", "cache", "windows", "seq", "seed", "rademacher")
+    if a.windows_file:
+        keys += ("windows_file", "grad_ckpt")
+    args = {k: getattr(a, k) for k in keys}
+    if a.windows_file:
+        wf = torch.load(a.windows_file, map_location="cpu", weights_only=False)
+        if a.windows > wf["x"].shape[0] or a.seq != wf["seq"]:
+            raise SystemExit(f"STEP1B_FAIL --windows {a.windows} / --seq {a.seq} vs file {tuple(wf['x'].shape)}")
+
+        def get_window(w: int):
+            return wf["x"][w : w + 1].long().to(device), wf["role"][w : w + 1]
+    else:
+        rows = CacheRows(a.cache, meta["n_seq"], meta["shard"], "shuffle", a.seed, anchor_teacher=True)
+
+        def get_window(w: int):
+            return _window(rows, w, a.seq, device)
     device = torch.device(a.device)
     model, _ = load_text_causal_lm(a.model, str(device), torch.bfloat16)
     assert model.config._attn_implementation == "sdpa", model.config._attn_implementation
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
+
+    def set_ckpt(on: bool) -> None:
+        """HF checkpoints only in training mode: train() is safe here only with every dropout at 0 (asserted)."""
+        if on:
+            drop = [m.p for m in model.modules() if isinstance(m, torch.nn.Dropout) and m.p > 0]
+            ad = getattr(model.config, "attention_dropout", 0.0) or 0.0
+            if drop or ad:
+                raise SystemExit(f"STEP1B_FAIL --grad-ckpt needs train(): dropout {drop} attention_dropout {ad}")
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            model.train()
+        else:
+            model.gradient_checkpointing_disable()
+            model.eval()
     model.model.embed_tokens.register_forward_hook(lambda m, i, o: o.requires_grad_(True))
     hook = FactorHook(device)
     hook.install()
 
     gen = torch.Generator(device=device).manual_seed(a.seed)
+    if a.check_ckpt:
+        res = {}
+        for on in (False, True):
+            set_ckpt(on)
+            for v in hook.acc.values():
+                v.zero_()
+            gen.manual_seed(a.seed)
+            torch.cuda.reset_peak_memory_stats(device)
+            for w in range(a.check_ckpt):
+                x, role = get_window(w)
+                hook.active, hook.seen, hook.pending = True, 0, 0
+                fisher_backward(model, x, role, gen, rademacher=a.rademacher)
+                hook.active = False
+                if hook.seen != len(LAYERS) or hook.pending:
+                    raise SystemExit(f"STEP1B_CKPT_CHECK_FAIL ckpt={on} window {w}: {hook.seen} SDPA calls, "
+                                     f"{hook.pending} hooks did not fire")
+            res[on] = {k: v.clone() for k, v in hook.acc.items()}
+            log(f"STEP1B_CKPT_CHECK ckpt={on}: peak {torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB")
+        rel = {k: float((res[True][k] - res[False][k]).norm() / res[False][k].norm()) for k in res[False]}
+        ok = max(rel.values()) < 1e-2
+        diffs = json.dumps({k: f"{v:.2e}" for k, v in rel.items()})
+        log(f"STEP1B_CKPT_CHECK {'PASS' if ok else 'FAIL'} rel diff {diffs}")
+        return
+    set_ckpt(a.grad_ckpt)
     start, tokens, scored = 0, 0, 0
     part = out / "partial.pt"
     if part.exists():
@@ -145,7 +208,7 @@ def main(argv=None) -> None:
     torch.cuda.reset_peak_memory_stats(device)
     t0 = time.time()
     for w in range(start, a.windows):
-        x, role = _window(rows, w, a.seq, device)
+        x, role = get_window(w)
         hook.active, hook.seen, hook.pending = True, 0, 0
         k = fisher_backward(model, x, role, gen, rademacher=a.rademacher)
         hook.active = False
