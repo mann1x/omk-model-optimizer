@@ -19,7 +19,7 @@ the ``--seq`` span holding the most scored positions. Resumable and drainable: a
 ``--ckpt`` windows to ``OUT/partial.pt``; ``touch OUT/DRAIN`` stops at the next checkpoint, a rerun continues.
 
   python -m omk_qad.recipes.kv_factor_cache.step1b_cache_factors --model V6_DIR --cache CACHE --out OUT \
-      [--windows 512 --seq 4096 --seed 1 --rademacher]
+      [--windows 1024 --seq 2048 --seed 1 --rademacher]
 
 Writes ``OUT/cache_factors.pt``: layers, kS / kG / vS / vG [16, 4, 256, 256] float32, tokens, windows, scored, meta.
 """
@@ -93,8 +93,8 @@ def main(argv=None) -> None:
     ap.add_argument("--cache", required=True, help="omk_qad cache dir (cache.json + train shards)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--windows", type=int, default=512)
-    ap.add_argument("--seq", type=int, default=4096)
+    ap.add_argument("--windows", type=int, default=1024)
+    ap.add_argument("--seq", type=int, default=2048)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--rademacher", action="store_true")
     ap.add_argument("--ckpt", type=int, default=32, help="checkpoint every N windows")

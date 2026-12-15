@@ -21,7 +21,7 @@ p=glob.glob('/root/.cache/huggingface/datasets/Salesforce___wikitext/wikitext-2-
 t=pa.ipc.open_stream(open(p,'rb')).read_all(); open('long/wiki.test.raw','w').write(''.join(t.column('text').to_pylist()))" || { say "CHAIN_FAIL wiki extract"; exit 1; }
 fi
 $PY -m omk_qad.recipes.kv_factor_cache.step1b_cache_factors --model $M --cache $CACHE --out step1b \
-    --windows 512 --seq 4096 --seed 1 --rademacher || { say "CHAIN_FAIL step1b rc=$?"; exit 1; }
+    --windows 1024 --seq 2048 --seed 1 --rademacher || { say "CHAIN_FAIL step1b rc=$?"; exit 1; }
 [ -s step1b/cache_factors.pt ] || { say "CHAIN_DRAINED step1b (no cache_factors.pt)"; exit 0; }
 $PY -m omk_qad.recipes.kv_factor_cache.step1_long_ref --model $M --out long/longeval.pt \
     --source wikitext=long/wiki.test.raw --source code=/mnt/sdc/omk-model-optimizer/opencoti_c14r10_cuda/src/ggml/src \
