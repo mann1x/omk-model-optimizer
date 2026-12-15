@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Agentic runs (a harness's captured chat-completions requests) -> token sequences, checked against the server.
+
+A harness does not ask the server for token ids, so each request is rendered again with the model's reference chat
+encoding and CHECKED: the rendered prompt must have the server's ``usage.prompt_tokens``; the turn the model wrote,
+rendered back as history, must extend the prompt and have ``usage.completion_tokens``. A turn that fails a check is
+kept as context and never scored (counted, not guessed). Requests of one run whose prompt extends the previous
+prompt + turn are one sequence (a trajectory) with one generated span per turn; a rewritten history (compaction)
+starts a new sequence.
+
+  python ids_trajectory.py --model DIR --runs DIR --tasks runs.tsv --out seqs.p2.jsonl [--render-kwargs JSON]
+
+``--runs``: ``run-<id>/<stem>.json`` (``{body}``) + ``<stem>.response.json`` (``{status, body, complete}``; SSE or
+JSON).
+``--tasks``: ``run<TAB>task`` (the runs to take, e.g. the PASS runs). Writes ``{id, part, category, run, ids, spans}``
+rows (``spans`` = ``[start, end]`` of each generated turn) and ``<out>.stats.json``.
+"""
+import argparse
+import contextlib
+import json
+from collections import Counter
+from pathlib import Path
+
+
+def parse_response(body: str) -> tuple[dict, str | None, dict]:
+    """(assistant message, finish_reason, usage) of a chat-completions response: an SSE stream or one JSON body."""
+    msg = {"role": "assistant", "reasoning_content": "", "content": ""}
+    calls: dict[int, dict] = {}
+    finish, usage = None, {}
+    events = [json.loads(body)] if body.lstrip().startswith("{") else [
+        json.loads(ln[5:]) for ln in body.splitlines() if ln.startswith("data:") and ln[5:].strip() != "[DONE]"]
+    for ev in events:
+        usage = ev.get("usage") or usage
+        for ch in ev.get("choices") or []:
+            d = ch.get("delta") or ch.get("message") or {}
+            msg["reasoning_content"] += d.get("reasoning_content") or d.get("reasoning") or ""
+            msg["content"] += d.get("content") or ""
+            for k, tc in enumerate(d.get("tool_calls") or []):
+                c = calls.setdefault(tc.get("index", k),
+                                     {"type": "function", "function": {"name": "", "arguments": ""}})
+                c["id"] = tc.get("id") or c.get("id")
+                fn = tc.get("function") or {}
+                c["function"]["name"] += fn.get("name") or ""
+                c["function"]["arguments"] += fn.get("arguments") or ""
+            finish = ch.get("finish_reason") or finish
+    if calls:
+        msg["tool_calls"] = [calls[k] for k in sorted(calls)]
+    return msg, finish, usage
+
+
+def dict_args(messages: list[dict]) -> list[dict]:
+    """Copies of the messages with tool-call arguments as objects (what a server hands its chat encoding)."""
+    out = json.loads(json.dumps(messages))
+    for m in out:
+        for tc in m.get("tool_calls") or []:
+            a = tc.get("function", {}).get("arguments")
+            if isinstance(a, str):
+                with contextlib.suppress(ValueError):
+                    tc["function"]["arguments"] = json.loads(a)
+    return out
+
+
+def render(tok, messages, tools, gen_prompt: bool, kw: dict) -> list[int]:
+    """Token ids of the messages in the model's reference chat encoding."""
+    ids = tok.apply_chat_template(dict_args(messages), tools=tools or [], add_generation_prompt=gen_prompt,
+                                  tokenize=True, return_dict=True, **kw)["input_ids"]
+    return list(ids[0]) if ids and isinstance(ids[0], (list, tuple)) else list(ids)
+
+
+def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter):
+    """The sequences of one run: ``(ids, spans)`` per prefix chain."""
+    cur: list[int] = []
+    spans: list[list[int]] = []
+    for rf in sorted(f for f in rdir.glob("*.json") if not f.name.endswith(".response.json")):
+        body = json.loads(rf.read_text()).get("body") or {}
+        resp_f = rf.with_name(rf.name[:-5] + ".response.json")
+        if not body.get("messages") or not resp_f.is_file():
+            st["requests_skipped"] += 1
+            continue
+        st["requests"] += 1
+        rec = json.loads(resp_f.read_text())
+        p = render(tok, body["messages"], body.get("tools"), True, kw)
+        gen, why = None, None
+        if not rec.get("complete") or rec.get("status") != 200:
+            why = "response_incomplete"
+        else:
+            a, finish, usage = parse_response(rec["body"])
+            if finish not in ("stop", "tool_calls"):
+                why = f"finish_{finish}"
+            elif len(p) != usage.get("prompt_tokens"):
+                why = "prompt_tokens_differ"
+            else:
+                full = render(tok, [*body["messages"], a], body.get("tools"), False, kw)
+                tail = full[len(p):]
+                if full[:len(p)] != p or end not in tail:
+                    why = "turn_not_a_suffix"
+                else:
+                    tail = tail[:len(tail) - tail[::-1].index(end)]
+                    if len(tail) != usage.get("completion_tokens"):
+                        why = "completion_tokens_differ"
+                    else:
+                        gen = tail
+        if cur and p[:len(cur)] == cur:
+            cur = cur + p[len(cur):]
+            st["requests_chained"] += 1
+        else:
+            if cur and spans:
+                yield cur, spans
+            cur, spans = list(p), []
+            st["chains"] += 1
+        if gen is None:
+            st[f"unscored:{why}"] += 1
+            continue
+        spans.append([len(cur), len(cur) + len(gen)])
+        cur = cur + gen
+        st["turns_scored"] += 1
+        st["gen_tokens"] += len(gen)
+    if cur and spans:
+        yield cur, spans
+
+
+def main(argv=None) -> int:
+    """CLI entry point."""
+    ap = argparse.ArgumentParser(prog="omk_qad.ids_trajectory")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--runs", required=True)
+    ap.add_argument("--tasks", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--part", default="p2")
+    ap.add_argument("--render-kwargs", type=json.loads,
+                    default={"reasoning_effort": "high", "preserve_thinking": True})
+    ap.add_argument("--end", type=int, default=248046)
+    a = ap.parse_args(argv)
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
+    st, per_run = Counter(), {}
+    out = Path(a.out)
+    with open(out.with_suffix(".tmp"), "w") as w:
+        for ln in Path(a.tasks).open():
+            if not ln.strip():
+                continue
+            run, task = ln.rstrip("\n").split("\t")[:2]
+            rdir = Path(a.runs) / f"run-{run}"
+            if not rdir.is_dir():
+                st["runs_missing"] += 1
+                continue
+            st["runs"] += 1
+            before = Counter(st)
+            for k, (ids, spans) in enumerate(run_sequences(tok, rdir, a.render_kwargs, a.end, st)):
+                st["sequences"] += 1
+                st["tokens"] += len(ids)
+                w.write(json.dumps({"id": f"{run}/{k}", "part": a.part, "category": task, "run": run, "ids": ids,
+                                    "spans": spans}) + "\n")
+            per_run[run] = {"task": task, **{k: v - before[k] for k, v in st.items() if v != before[k]}}
+            print(f"TRAJ_RUN {run} {task} {per_run[run]}", flush=True)
+    out.with_suffix(".tmp").replace(out)
+    stats = {"total": dict(st), "runs": per_run, "args": vars(a)}
+    Path(str(out) + ".stats.json").write_text(json.dumps(stats, indent=1))
+    print("TRAJ_DONE", dict(st))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

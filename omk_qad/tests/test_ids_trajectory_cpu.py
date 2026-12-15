@@ -1,0 +1,58 @@
+"""omk_qad.ids_trajectory: prefix chains, the server-count checks, an unscored turn stays context."""
+import json
+from collections import Counter
+
+from omk_qad.ids_trajectory import parse_response, run_sequences
+
+END = 9
+
+
+class Tok:
+    """One id per character; a turn is opener (1 assistant, 2 other) + characters + END; the generation prompt is 1."""
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=False, **kw):
+        """Token ids of the messages."""
+        ids = []
+        for m in messages:
+            text = (m.get("reasoning_content") or "") + (m.get("content") or "")
+            ids += [1 if m["role"] == "assistant" else 2] + [ord(c) for c in text] + [END]
+        return {"input_ids": ids + ([1] if add_generation_prompt else [])}
+
+
+def _write(d, k, messages, answer, prompt_tokens, completion_tokens, finish="stop"):
+    (d / f"{k:04d}.json").write_text(json.dumps({"body": {"messages": messages}}))
+    body = {"choices": [{"message": {"content": answer}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}}
+    (d / f"{k:04d}.response.json").write_text(json.dumps({"complete": True, "status": 200, "body": json.dumps(body)}))
+
+
+def test_sse_and_json_bodies_parse_alike():
+    """A stream of deltas gives the message, the finish reason and the usage."""
+    sse = "\n\n".join(["data: " + json.dumps({"choices": [{"delta": {"reasoning": "r"}}]}),
+                       "data: " + json.dumps({"choices": [{"delta": {"content": "c"}, "finish_reason": "stop"}],
+                                              "usage": {"prompt_tokens": 3}}), "data: [DONE]", ""])
+    m, fin, usage = parse_response(sse)
+    assert (m["reasoning_content"], m["content"], fin, usage["prompt_tokens"]) == ("r", "c", "stop", 3)
+
+
+def test_chain_and_checks(tmp_path):
+    """Two chained requests are one sequence; a turn whose token count differs from the server's is not scored."""
+    d = tmp_path / "run-x"
+    d.mkdir()
+    u1 = [{"role": "user", "content": "ab"}]
+    _write(d, 1, u1, "cd", 5, 3)  # prompt [2 a b 9 1] = 5; turn [c d 9] = 3
+    u2 = [*u1, {"role": "assistant", "content": "cd"}, {"role": "user", "content": "e"}]
+    _write(d, 2, u2, "f", 12, 99)  # the server's completion count differs from the render's 2: context only
+    st = Counter()
+    seqs = list(run_sequences(Tok(), d, {}, END, st))
+    assert len(seqs) == 1 and seqs[0][1] == [[5, 8]] and len(seqs[0][0]) == 12
+    assert st["turns_scored"] == 1 and st["unscored:completion_tokens_differ"] == 1 and st["requests_chained"] == 1
+
+
+def test_wrong_prompt_count_is_not_scored(tmp_path):
+    """A prompt whose rendered length is not the server's prompt_tokens scores nothing."""
+    d = tmp_path / "run-y"
+    d.mkdir()
+    _write(d, 1, [{"role": "user", "content": "ab"}], "cd", 6, 3)
+    st = Counter()
+    assert not list(run_sequences(Tok(), d, {}, END, st)) and st["unscored:prompt_tokens_differ"] == 1
