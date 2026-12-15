@@ -136,22 +136,31 @@ def build_scheme(Sig: np.ndarray, G: np.ndarray, rot_pairs: int, scheme: str, bu
                                                                             enumerate(unit_coords) for _ in cs])}
 
 
+# Step of the MSE-optimal uniform quantizer of a unit Gaussian with 2^b levels (Max 1960), b = 1..8.
+GAUSS_STEP = {1: 1.596, 2: 0.9957, 3: 0.5860, 4: 0.3352, 5: 0.1881, 6: 0.1041, 7: 0.0568, 8: 0.0307}
+
+
 class HeadQuant:
-    """Torch-side quantize/dequantize of one KV head's vectors [..., 256] under a scheme."""
+    """Torch-side quantize/dequantize of one KV head's vectors [..., 256] under a scheme.
+
+    Every scheme uses the same quantizer: coordinates ordered by (bits, variance) descending, groups of 32 share one
+    per-token RMS scale s; a b-bit coordinate takes 2^b uniform levels (k - (2^b - 1) / 2) * step_b * s with the
+    MSE-optimal Gaussian step for b (a 1-bit coordinate is ±0.798 s, not ±absmax), b = 0 drops it. The first version
+    used an absmax scale, which at 1 bit gives ~2.3x the error of dropping the coordinate and penalised every scheme
+    that spends 1 bit on its tail (2026-12-15, step1_results.absmax_quantizer_partial.json).
+    """
 
     def __init__(self, sch: dict, device):
-        """Precompute the standardised, reordered transform and the per-coordinate levels."""
+        """Precompute the standardised, reordered transform and the per-coordinate levels and steps."""
         bits, std = sch["bits"], sch["std"]
-        # coordinates by bits desc, then by variance desc (keeps similar magnitudes in a scale group)
-        order = np.lexsort((-sch["var"], -bits))
+        order = np.lexsort((-sch["var"], -bits))  # bits desc, then variance desc
         f32 = torch.float32
-        Ts = (sch["T"] / std[:, None])[order]  # standardise, then reorder
-        Tinv = (sch["Tinv"] * std[None, :])[:, order]
-        self.T = torch.tensor(Ts, dtype=f32, device=device)
-        self.Tinv = torch.tensor(Tinv, dtype=f32, device=device)
-        b = torch.tensor(bits[order], dtype=f32, device=device)
-        self.levels = (2.0 ** b - 1).clamp_min(0)
-        self.keep = b > 0
+        self.T = torch.tensor((sch["T"] / std[:, None])[order], dtype=f32, device=device)
+        self.Tinv = torch.tensor((sch["Tinv"] * std[None, :])[:, order], dtype=f32, device=device)
+        b = bits[order]
+        self.half = torch.tensor((2.0 ** b - 1) / 2, dtype=f32, device=device)
+        self.step = torch.tensor([GAUSS_STEP.get(int(x), 1.0) for x in b], dtype=f32, device=device)
+        self.keep = torch.tensor(b > 0, device=device)
         self.n_bits = int(bits.sum())
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
@@ -159,12 +168,11 @@ class HeadQuant:
         shp = x.shape
         y = x.float().reshape(-1, shp[-1]) @ self.T.T
         yg = y.view(y.shape[0], -1, GROUP)
-        a = yg.abs().amax(-1, keepdim=True).clamp_min(1e-12)
-        L = self.levels.view(-1, GROUP)
-        q = torch.round((yg / a + 1) * 0.5 * L).clamp_(min=torch.zeros_like(L), max=L)
-        deq = (q / L.clamp_min(1) * 2 - 1) * a
-        deq = torch.where(self.keep.view(-1, GROUP), deq, torch.zeros_like(deq))
-        # 1 level (b=1 -> 2^1-1 = 1): q in {0,1} -> ±a, as intended
+        s = yg.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
+        st = self.step.view(-1, GROUP) * s
+        h = self.half.view(-1, GROUP)
+        q = torch.minimum(torch.maximum(torch.round(yg / st + h), torch.zeros_like(h)), 2 * h)
+        deq = torch.where(self.keep.view(-1, GROUP), (q - h) * st, torch.zeros_like(yg))
         return (deq.view(y.shape) @ self.Tinv.T).view(shp).to(x.dtype)
 
 
