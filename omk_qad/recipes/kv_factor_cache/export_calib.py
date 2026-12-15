@@ -22,7 +22,7 @@ K is the key AFTER k_norm and RoPE (what the cache holds); its 32 RoPE pairs (di
 identity basis. One basis serves every budget of a scheme family (the bits are monotone in the basis order).
 
   python -m omk_qad.recipes.kv_factor_cache.export_calib --cachefac STEP1B/cache_factors.pt --out kvf_v6.safetensors \
-      [--schemes ideal,bands3 --budgets 2,3,4]
+      [--schemes ideal,bands3 --budgets 2,3,4] [--k-schemes ideal_a075,bands3_a075 --v-schemes ideal,bands3]
 """
 from __future__ import annotations
 
@@ -36,7 +36,14 @@ import torch
 from safetensors.torch import save_file
 
 from omk_qad.recipes.kv_factor_cache.step0_spectra import HD, HEADS, ROT
-from omk_qad.recipes.kv_factor_cache.step1_kl import GAUSS_STEP, GROUP, HeadQuant, build_scheme
+from omk_qad.recipes.kv_factor_cache.step1_kl import (
+    GAUSS_STEP,
+    GROUP,
+    HeadQuant,
+    blend_g,
+    build_scheme,
+    split_alpha,
+)
 
 
 def reference_dequant(fwd: np.ndarray, inv: np.ndarray, bits: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -57,7 +64,9 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--cachefac", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--schemes", default="ideal,bands3")
+    ap.add_argument("--schemes", default="ideal,bands3", help="schemes for K and V (step1_kl names, e.g. ideal_a075)")
+    ap.add_argument("--k-schemes", default=None, help="K only (default --schemes); one blend per family")
+    ap.add_argument("--v-schemes", default=None, help="V only (default --schemes)")
     ap.add_argument("--budgets", default="2,3,4")
     ap.add_argument("--model-name", default="Qwen3.8-27B-Omnimerge-v6")
     a = ap.parse_args(argv)
@@ -72,9 +81,11 @@ def main(argv=None) -> None:
                 G = cf[w + "G"][i, h].double().numpy()  # noqa: N806
                 rp = ROT // 2 if w == "k" else 0
                 base = None
-                for sch in a.schemes.split(","):
+                schemes = (a.k_schemes if w == "k" else a.v_schemes) or a.schemes
+                for sch in schemes.split(","):
+                    base_sch, alpha = split_alpha(sch)
                     for b in map(int, a.budgets.split(",")):
-                        sc = build_scheme(S, G, rp, sch, b)
+                        sc = build_scheme(S, blend_g(G, alpha), rp, base_sch, b)
                         hq = HeadQuant(sc, "cpu")
                         f, v = sc["T"] / sc["std"][:, None], sc["Tinv"] * sc["std"][None, :]
                         if base is None:
@@ -106,7 +117,9 @@ def main(argv=None) -> None:
     meta = {"model": a.model_name, "layers": json.dumps(cf["layers"]), "n_kv": str(HEADS), "head_dim": str(HD),
             "group": str(GROUP), "gauss_step": json.dumps(GAUSS_STEP), "rope_dims": f"0..{ROT - 1} (pairs i, i+32)",
             "k_point": "after k_norm and RoPE", "v_point": "after v_proj", "dim_order": "HF",
-            "schemes": a.schemes, "budgets": a.budgets, "factors": json.dumps(cf["args"]),
+            "k_schemes": a.k_schemes or a.schemes, "v_schemes": a.v_schemes or a.schemes,
+            "blend": "<scheme>_aNNN: G -> (1 - NNN/100) G / mean-eig(G) + NNN/100 I before the basis is built",
+            "budgets": a.budgets, "factors": json.dumps(cf["args"]),
             "factor_tokens": str(cf["tokens"]), "bm": "bm-925", "ref_check_code_mismatch": f"{worst:.2e}"}
     save_file(tensors, a.out, metadata=meta)
     sha = hashlib.sha256(Path(a.out).read_bytes()).hexdigest()
