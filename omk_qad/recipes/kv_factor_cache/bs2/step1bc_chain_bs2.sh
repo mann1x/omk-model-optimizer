@@ -16,9 +16,9 @@ say "CHAIN_START code $(cat $C/COMMIT)"
 mkdir -p long
 if [ ! -s long/wiki.test.raw ]; then
   $PY -c "
-import datasets,glob
+import pyarrow as pa,glob
 p=glob.glob('/root/.cache/huggingface/datasets/Salesforce___wikitext/wikitext-2-raw-v1/0.0.0/*/wikitext-test.arrow')[0]
-d=datasets.Dataset.from_file(p); open('long/wiki.test.raw','w').write(''.join(d['text']))" || { say "CHAIN_FAIL wiki extract"; exit 1; }
+t=pa.ipc.open_stream(open(p,'rb')).read_all(); open('long/wiki.test.raw','w').write(''.join(t.column('text').to_pylist()))" || { say "CHAIN_FAIL wiki extract"; exit 1; }
 fi
 $PY -m omk_qad.recipes.kv_factor_cache.step1b_cache_factors --model $M --cache $CACHE --out step1b \
     --windows 512 --seq 4096 --seed 1 --rademacher || { say "CHAIN_FAIL step1b rc=$?"; exit 1; }
