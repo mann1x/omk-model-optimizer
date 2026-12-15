@@ -13,7 +13,7 @@ Sources, in order, per language until ``--per-lang`` (+ ``--eval-per-lang`` held
 A language short of Nemotron rows is filled half Magicoder, half commits (commits only when Magicoder has none).
 
   python -m omk_qad.code_prompts --scan DIR --magicoder oss.jsonl --magicoder-rev SHA --commitpack DIR \
-      --commitpack-rev SHA --langs go,rust,java,csharp,cpp,typescript --per-lang 400 --eval-per-lang 20 \
+      --commitpack-rev SHA --langs go,rust,java,csharp,cpp,typescript[,python] --per-lang 400 --eval-per-lang 20 \
       --sampler '{...}' --max-tokens 24576 --out code.train.jsonl --eval-out code.eval.jsonl
 writes <out>, <eval-out>, <out>.rowmap.jsonl (train and eval rows, split field) and <out>.stats.json.
 """
@@ -26,7 +26,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
-FENCE = {"go": "go", "rust": "rust", "java": "java", "csharp": "csharp", "cpp": "cpp", "typescript": "typescript"}
+FENCE = {"go": "go", "rust": "rust", "java": "java", "csharp": "csharp", "cpp": "cpp", "typescript": "typescript",
+         "python": "python"}
 SKIP_MSG = re.compile(r"^(merge|bump|version|release|typo|fix typo|update readme|\d+\.\d+)", re.IGNORECASE)
 
 
