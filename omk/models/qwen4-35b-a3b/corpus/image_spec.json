@@ -1,0 +1,20 @@
+{
+ "chart": {"file": "chartqa.parquet", "repo": "HuggingFaceM4/ChartQA", "rev": "b605b6e08b57faf4359aeb2fe6a3ca595f99b6c5",
+  "path": "parquet/default/train/0.parquet", "text": "query", "prompt": "{text}", "answer": "label"},
+ "document": {"file": "docvqa.parquet", "repo": "lmms-lab-encoder/DocVQA", "rev": "539088ef8a8ada01ac8e2e6d4e372586748a265e",
+  "path": "parquet/DocVQA/validation/0.parquet", "text": "question", "prompt": "{text}", "answer": "answers"},
+ "scene_text": {"file": "textvqa.parquet", "repo": "lmms-lab-encoder/textvqa", "rev": "9c0699cd19768ac5ab97568f6b3cbac4c0062884",
+  "path": "parquet/default/train/0.parquet", "text": "question", "prompt": "{text}", "answer": "answers"},
+ "photo": {"file": "coco.parquet", "repo": "lmms-lab-encoder/COCO-Caption2017", "rev": "3bdd5827e243cc3084ac69a1111e69c3ab9193ff",
+  "path": "parquet/default/val/0.parquet", "text": null, "answer": "answer",
+  "prompt": ["Describe this image in detail.", "What is happening in this picture?",
+             "Write a short caption for this image, then list the main objects you see.",
+             "Describe the scene and point out anything unusual about it."]},
+ "ui": {"file": "screenspot.parquet", "repo": "bevaya/ScreenSpot", "rev": "0be08781e2e188582f6131625ae1598d443b4d5d",
+  "path": "parquet/default/test/0.parquet", "text": "instruction", "answer": "bbox",
+  "prompt": "This is a screenshot ({data_source}). Which element would you click to do this: \"{text}\"? Describe the element and where it is on the screen."},
+ "webpage": {"file": "websight.parquet", "repo": "HuggingFaceM4/WebSight", "rev": "b11f8172f89c992b56ac702319e02c428cca4a4e",
+  "path": "parquet/v0.1/train/0.parquet", "text": null, "answer": "text",
+  "prompt": ["Write the HTML and CSS that reproduces this web page.",
+             "Recreate this page as a single HTML file with inline CSS."]}
+}
