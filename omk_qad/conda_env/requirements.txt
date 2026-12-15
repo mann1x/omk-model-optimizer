@@ -12,6 +12,7 @@ huggingface_hub==1.33.0
 accelerate==1.13.0
 numpy==1.26.4
 pyarrow==24.0.0          # .parquet training sources
+datasets==4.3.0          # HF dataset caches (wikitext etc.); 5.x needs numpy 2.x. Pulls fsspec 2025.9.0, pandas 3.0.6
 gguf==0.18.0             # GGUF reader/writer (export, imatrix); llama.cpp's own conversion/ comes from --llama-cpp
 PyYAML==6.0.3            # omk_qad.multi specs
 wandb==0.26.1            # training telemetry: on by itself when a key exists (WANDB_API_KEY or ~/.netrc)
