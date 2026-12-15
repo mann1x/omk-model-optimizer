@@ -3,7 +3,7 @@ import json
 from collections import Counter
 from types import SimpleNamespace
 
-from omk_qad.ids_trajectory import parse_response, run_sequences, turn_stats
+from omk_qad.ids_trajectory import capped_tail, parse_response, run_sequences, turn_stats
 
 END = 9
 
@@ -70,3 +70,22 @@ def test_turn_stats_classes_and_suspect():
     block = list(range(100, 160))
     sus = turn_stats([5, 68], [69, *block, *block, *block, END], a, st)
     assert sus and sus["repeat50"] > 0.5 and st["suspects"] == 1 and st["empty_thinking"] == 1
+
+
+def test_edit_call_is_not_a_loop_but_a_tripled_block_is():
+    """An edit call carrying the old text next to the new one is by design; the same block three times is not."""
+    a = SimpleNamespace(think_open=68, think_close=69, call_open=58, call_close=59, end=END, suspect_r20=0.3,
+                        suspect_r50=0.1, suspect_tool_r50=0.6)
+    block = list(range(100, 200))
+    assert turn_stats([5, 68], [69, 58, *block, 7, *block, 59, END], a, Counter()) is None
+    sus = turn_stats([5, 68], [69, 58, *block, *block, *block, *block, 59, END], a, Counter())
+    assert sus and sus["where"] == "tool"
+
+
+def test_capped_tail_needs_the_servers_count():
+    """A turn cut in its thinking is kept up to the closing tag the render added, only at the server's count."""
+    tail = [1, 2, 3, 69, END]
+    assert capped_tail(tail, {"content": ""}, 3, END, 69) == [1, 2, 3]
+    assert capped_tail(tail, {"content": ""}, 4, END, 69) is None
+    assert capped_tail([1, 69, 2, 3, END], {"content": "x"}, 4, END, 69) == [1, 69, 2, 3]
+    assert capped_tail(tail, {"content": "", "tool_calls": [{}]}, 3, END, 69) is None

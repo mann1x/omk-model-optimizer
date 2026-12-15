@@ -23,10 +23,10 @@ from collections import Counter
 from pathlib import Path
 
 try:
-    from omk_qad.ids_corpus import classes, repeat_share
+    from omk_qad.ids_corpus import classes, loop_suspect
 except ImportError:  # run as a script (python -I ids_trajectory.py): the package root is not on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from omk_qad.ids_corpus import classes, repeat_share
+    from omk_qad.ids_corpus import classes, loop_suspect
 
 
 def parse_response(body: str) -> tuple[dict, str | None, dict]:
@@ -83,14 +83,27 @@ def turn_stats(p: list[int], gen: list[int], a, st: Counter) -> dict | None:
     st["thinking_open"] += thinks
     st["empty_thinking"] += thinks and k["thinking"] <= 1
     st["tool_call_turns"] += a.call_open in gen
-    # within the thinking and within the answer, never across (an answer restating a draft is not a loop)
-    cut = gen.index(a.think_close) + 1 if thinks and a.think_close in gen else 0
-    r20 = max(repeat_share(gen[:cut], 20), repeat_share(gen[cut:], 20))
-    r50 = max(repeat_share(gen[:cut], 50), repeat_share(gen[cut:], 50))
-    if r50 >= a.suspect_r50 or r20 >= a.suspect_r20:
+    sus = loop_suspect(thinks, gen, a)
+    if sus is not None:
         st["suspects"] += 1
-        return {"gen_tokens": len(gen), "repeat20": round(r20, 4), "repeat50": round(r50, 4)}
+        return {"gen_tokens": len(gen), **sus}
     return None
+
+
+def capped_tail(tail: list[int], msg: dict, want: int, end: int, think_close: int) -> list[int] | None:
+    """The tokens of a turn cut by the token cap, when the re-render has exactly the server's completion count.
+
+    A turn cut inside its thinking renders back as thinking + a closing tag the model never wrote; one cut inside its
+    answer renders with an end token it never wrote. The cut point is taken only when it gives the server's count; a
+    turn cut inside a tool call is never reconstructed.
+    """
+    if msg.get("tool_calls"):
+        return None
+    if not msg.get("content"):
+        cut = tail.index(think_close) if think_close in tail else -1
+    else:
+        cut = len(tail) - 1 - tail[::-1].index(end) if end in tail else -1
+    return tail[:cut] if cut == want else None
 
 
 def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter, ns=None, suspects: list | None = None):
@@ -111,7 +124,13 @@ def run_sequences(tok, rdir: Path, kw: dict, end: int, st: Counter, ns=None, sus
             why = "response_incomplete"
         else:
             a, finish, usage = parse_response(rec["body"])
-            if finish not in ("stop", "tool_calls"):
+            if finish == "length" and ns is not None and len(p) == usage.get("prompt_tokens"):
+                full = render(tok, [*body["messages"], a], body.get("tools"), False, kw)
+                if full[:len(p)] == p:
+                    gen = capped_tail(full[len(p):], a, usage.get("completion_tokens"), end, ns.think_close)
+                why = None if gen is not None else "finish_length"
+                st["turns_capped_kept"] += gen is not None
+            elif finish not in ("stop", "tool_calls"):
                 why = f"finish_{finish}"
             elif len(p) != usage.get("prompt_tokens"):
                 why = "prompt_tokens_differ"
@@ -166,6 +185,7 @@ def main(argv=None) -> int:
     ap.add_argument("--call-close", type=int, default=248059)
     ap.add_argument("--suspect-r20", type=float, default=0.30)
     ap.add_argument("--suspect-r50", type=float, default=0.10)
+    ap.add_argument("--suspect-tool-r50", type=float, default=0.60)
     a = ap.parse_args(argv)
     from transformers import AutoTokenizer
 

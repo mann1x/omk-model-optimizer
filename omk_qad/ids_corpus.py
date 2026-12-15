@@ -54,6 +54,45 @@ def classes(prompt_ids: list[int], gen_ids: list[int], a) -> Counter:
     return c
 
 
+def segments(thinks: bool, gen_ids: list[int], a) -> tuple[list[int], list[int], list[list[int]]]:
+    """Generated tokens as (thinking, answer outside tool calls, [tokens of each tool call])."""
+    th, an, tools = [], [], []
+    state = "thinking" if thinks else "answer"
+    for t in gen_ids:
+        if t == a.end:
+            continue
+        if t in (a.think_open, a.think_close):
+            state = "thinking" if t == a.think_open else "answer"
+        elif t == a.call_open:
+            state = "tool"
+            tools.append([])
+        elif t == a.call_close:
+            state = "answer"
+        else:
+            (th if state == "thinking" else an if state == "answer" else tools[-1]).append(t)
+    return th, an, tools
+
+
+def loop_suspect(thinks: bool, gen_ids: list[int], a) -> dict | None:
+    """A record when a turn repeats itself, else None.
+
+    Measured inside the thinking, inside the answer and inside each tool call, never across: an answer restating a
+    draft from the thinking is not a loop, and an edit call that carries the old text next to the new one repeats
+    by design (so a tool call needs ``suspect_tool_r50``, a block written about three times over).
+    """
+    th, an, tools = segments(thinks, gen_ids, a)
+    r20 = {"thinking": repeat_share(th, 20), "answer": repeat_share(an, 20)}
+    r50 = {"thinking": repeat_share(th, 50), "answer": repeat_share(an, 50)}
+    rt = max((repeat_share(t, 50) for t in tools), default=0.0)
+    where = [k for k in ("thinking", "answer") if r50[k] >= a.suspect_r50 or r20[k] >= a.suspect_r20]
+    if rt >= getattr(a, "suspect_tool_r50", 0.6):
+        where.append("tool")
+    if not where:
+        return None
+    return {"where": "+".join(where), "repeat20": round(max(r20.values()), 4), "repeat50": round(max(r50.values()), 4),
+            "tool_repeat50": round(rt, 4)}
+
+
 def read_part(name: str, cap: Path, prompts: Path, out: Path, a, suspects) -> dict:
     """One capture dir -> ``seqs.<name>.jsonl``; returns its card block."""
     want = {}
@@ -96,16 +135,11 @@ def read_part(name: str, cap: Path, prompts: Path, out: Path, a, suspects) -> di
             c["tool_call_turns"] += bool(ch["message"].get("tool_calls"))
             c["capped"] += fin == "length"
             c["no_end_token"] += fin in ("stop", "tool_calls") and (not g or g[-1] != a.end)
-            # within the thinking and within the answer, never across: an answer that restates a draft from the
-            # thinking is not a loop
-            cut = g.index(a.think_close) + 1 if thinks and a.think_close in g else 0
-            r20 = max(repeat_share(g[:cut], 20), repeat_share(g[cut:], 20))
-            r50 = max(repeat_share(g[:cut], 50), repeat_share(g[cut:], 50))
-            if r50 >= a.suspect_r50 or r20 >= a.suspect_r20:
+            sus = loop_suspect(thinks, g, a)
+            if sus is not None:
                 c["suspects"] += 1
                 suspects.write(json.dumps({"part": name, "id": rid, "category": want[rid], "finish": fin,
-                                           "gen_tokens": len(g), "repeat20": round(r20, 4),
-                                           "repeat50": round(r50, 4)}) + "\n")
+                                           "gen_tokens": len(g), **sus}) + "\n")
             w.write(json.dumps({"id": rid, "part": name, "category": want[rid], "finish": fin, "prompt_ids": p,
                                 "gen_ids": g}) + "\n")
     (out / f"seqs.{name}.jsonl.tmp").replace(out / f"seqs.{name}.jsonl")
@@ -131,6 +165,7 @@ def main(argv=None) -> int:
     ap.add_argument("--image", type=int, default=248056)
     ap.add_argument("--suspect-r20", type=float, default=0.30)
     ap.add_argument("--suspect-r50", type=float, default=0.10)
+    ap.add_argument("--suspect-tool-r50", type=float, default=0.60)
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
