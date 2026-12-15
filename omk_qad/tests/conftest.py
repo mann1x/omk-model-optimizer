@@ -78,6 +78,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_gguf_eog_cpu.py": ("gguf", "qad"),
     "test_gguf_teacher_cpu.py": ("gguf",),
     "test_recovery_cpu.py": ("recovery",),
+    "test_ids_corpus_cpu.py": ("recovery", "rollouts"),
     "test_replay_cpu.py": ("recovery", "runctl"),
     "test_rollouts_cpu.py": ("recovery", "rollouts"),
     "test_rollouts_safety_cpu.py": ("recovery", "rollouts"),
