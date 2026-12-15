@@ -18,7 +18,7 @@ A directory manifest ``kfpack.manifest.json`` records, per file: original size +
 sha256 of every tensor. Nothing here is lossy: a tensor that is not exactly symmetric is stored whole.
 
   python -m omk_qad.asset_pack pack   SRC_DIR OUT_DIR [--zstd 3] [--threads 8]
-  python -m omk_qad.asset_pack unpack PACK_DIR OUT_DIR
+  python -m omk_qad.asset_pack unpack PACK_DIR OUT_DIR [--only layer_03.pt,layer_30.pt]
   python -m omk_qad.asset_pack verify FILE.pt
 """
 
@@ -173,6 +173,7 @@ def main(argv=None) -> None:
     p2 = sp.add_parser("unpack")
     p2.add_argument("src")
     p2.add_argument("out")
+    p2.add_argument("--only", default=None, help="comma list of original file names (default: all of the manifest)")
     p3 = sp.add_parser("verify")
     p3.add_argument("file")
     a = ap.parse_args(argv)
@@ -211,9 +212,19 @@ def main(argv=None) -> None:
               flush=True)
     else:
         man = json.loads((src / MANIFEST).read_text())
+        only = set(a.only.split(",")) if a.only else None
+        if only and only - set(man["files"]):
+            raise SystemExit(f"KFPACK_FAIL --only names not in the manifest: {sorted(only - set(man['files']))}")
+        done = 0
         for name, ent in sorted(man["files"].items()):
+            if only and name not in only:
+                continue
+            done += 1
+            if (out / ent["file"]).exists():  # written by os.replace after the tensor check -> complete; resumable
+                print(f"KFPACK_UNPACK_SKIP {ent['file']} exists", flush=True)
+                continue
             unpack_file(src / ent["packed"], ent, out)
-        print(f"KFPACK_UNPACK_DONE {len(man['files'])} files", flush=True)
+        print(f"KFPACK_UNPACK_DONE {done} files", flush=True)
 
 
 if __name__ == "__main__":
