@@ -12,8 +12,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-GROUP = {"linear_attn.in_proj_qkv": "attn reader", "linear_attn.in_proj_z": "attn reader", "self_attn.q_proj": "attn reader",
-         "self_attn.k_proj": "attn reader", "self_attn.v_proj": "attn reader", "linear_attn.out_proj": "attn writer",
+GROUP = {"linear_attn.in_proj_qkv": "attn reader", "linear_attn.in_proj_z": "attn reader",
+         "self_attn.q_proj": "attn reader", "self_attn.k_proj": "attn reader", "self_attn.v_proj": "attn reader", "linear_attn.out_proj": "attn writer",
          "self_attn.o_proj": "attn writer", "mlp.gate_proj": "mlp reader", "mlp.up_proj": "mlp reader",
          "mlp.down_proj": "mlp writer"}
 ORDER = ["none", "had256", "sgn0", "sgn1", "gain", "fold", "rowrot"]

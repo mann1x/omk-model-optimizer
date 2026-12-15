@@ -128,7 +128,8 @@ def main(argv=None) -> None:
         for name in want:
             akey, gkey, role, norm = TENSORS[name]
             suf = f"layers.{layer}.{name}.weight"
-            if akey not in f or not any(k.endswith("." + suf) and "visual" not in k for k in hf.map):
+            if akey not in f or not any(k.endswith("." + suf) and "visual" not in k and not k.startswith("mtp.")
+                                        for k in hf.map):
                 continue
             w = get_w(hf, layer, name).to(dev)
             rows, n = w.shape
