@@ -14,15 +14,19 @@ Schemes, per full-attention layer and KV head (the step-0 maths, ``step0_spectra
   * ``ideal``    K-FAC basis y = Uᵀ G^½ x (eigenvectors of G^½ Σ G^½), standardised, integer bits per direction;
   * ``bands2`` / ``bands3``  the K-FAC basis with 2 / 3 contiguous bit bands (the layout KVarN can carry).
 For K the 32 RoPE pairs (dims i, i+32 of [0, 64)) keep the identity basis in every calibrated scheme (they rotate
-with position), one width per pair. Every scheme uses the same quantizer: coordinates ordered by (bits, variance)
-descending, groups of 32 consecutive coordinates share one per-token absmax scale (8 scales per head per token in
-every scheme), uniform symmetric 2^b levels in [-a, a], b = 0 drops the coordinate.
+with position), one width per pair. Every scheme uses the same quantizer (``HeadQuant``): coordinates ordered by
+(bits, variance) descending, groups of 32 share one per-token RMS scale, MSE-optimal Gaussian step per bit width,
+b = 0 drops the coordinate.
 
-Runs: ``base``; V on all 16 full-attention layers; K on layers 3-19 only (on 23-63 the k_norm gain is ~0 and the
-pre-norm factors cannot place K in cache coordinates, step 0). Each at 2 / 3 / 4 bits per coordinate on average.
+Factor sources: ``--slim`` (step 0: Σ = W A Wᵀ from the weight factors; K's pre-norm G mapped through k_norm, valid
+on layers 3-19 only, and measured to misplace K's sensitivity) or ``--cachefac`` (step 1b: S and G measured on the
+cached K / V themselves, every full-attention layer for both).
 
-  python -m omk_qad.recipes.kv_factor_cache.step1_kl --model V6_DIR --eval CACHE/eval.pt --slim STEP0/slim \
-      --out OUT [--rows 24] [--device cuda:0]
+Runs: ``base``, then ``{v,k}_{scheme}_{bits}`` for ``--which`` x ``--schemes`` x ``--budgets`` (default: all,
+2 / 3 / 4 bits per coordinate on average). ``--eval`` may also be a long-context reference (``step1_long_ref``).
+
+  python -m omk_qad.recipes.kv_factor_cache.step1_kl --model V6_DIR --eval CACHE/eval.pt \
+      (--slim STEP0/slim | --cachefac STEP1B/cache_factors.pt) --out OUT [--rows 24] [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -176,9 +180,18 @@ class HeadQuant:
         return (deq.view(y.shape) @ self.Tinv.T).view(shp).to(x.dtype)
 
 
-def make_quantizers(slim: Path, scheme: str, budget: float, which: str, device) -> dict:
+def make_quantizers(slim: Path | None, scheme: str, budget: float, which: str, device, cachefac=None) -> dict:
     """{(layer, 'k'|'v'): [HeadQuant x 4]} for the layers this run quantizes."""
     out = {}
+    if cachefac is not None:  # step 1b: S and G measured in cache coordinates, every full-attention layer
+        for i, L in enumerate(cachefac["layers"]):
+            qs = []
+            for h in range(HEADS):
+                S = cachefac[which + "S"][i, h].double().numpy()
+                G = cachefac[which + "G"][i, h].double().numpy()
+                qs.append(HeadQuant(build_scheme(S, G, ROT // 2 if which == "k" else 0, scheme, budget), device))
+            out[(L, which)] = qs
+        return out
     layers = LAYERS if which == "v" else K_LAYERS
     for L in layers:
         f = torch.load(slim / f"layer_{L:02d}.pt", map_location="cpu", weights_only=False)
@@ -257,7 +270,12 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True)
     ap.add_argument("--eval", required=True)
-    ap.add_argument("--slim", required=True, help="step 0 slim factor dir (layer_NN.pt)")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--slim", help="step 0 slim factor dir (layer_NN.pt)")
+    src.add_argument("--cachefac", help="step 1b cache_factors.pt (S, G measured on the cached K / V)")
+    ap.add_argument("--which", default="v,k")
+    ap.add_argument("--schemes", default=",".join(SCHEMES))
+    ap.add_argument("--budgets", default=",".join(map(str, BUDGETS)))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=24, help="eval rows used, spread evenly over the families")
     ap.add_argument("--device", default="cuda:0")
@@ -277,15 +295,19 @@ def main(argv=None) -> None:
     hook = KVHook()
     hook.install()
     runs = [("base", "-", 0, "-")]
-    runs += [(f"v_{s}_{b}", s, b, "v") for b in BUDGETS for s in SCHEMES]
-    runs += [(f"k_{s}_{b}", s, b, "k") for b in BUDGETS for s in SCHEMES]
-    slim = Path(a.slim)
+    budgets = [int(b) for b in a.budgets.split(",")]
+    for w in a.which.split(","):
+        runs += [(f"{w}_{s}_{b}", s, b, w) for b in budgets for s in a.schemes.split(",")]
+    slim = Path(a.slim) if a.slim else None
+    cf = torch.load(a.cachefac, weights_only=False) if a.cachefac else None
+    if cf is not None:
+        log(f"STEP1_FACTORS cachefac {a.cachefac}: layers {cf['layers']}, {cf['tokens']} tokens, args {cf['args']}")
     for name, s, b, which in runs:
         if name in res:
             log(f"STEP1_SKIP {name} (done)")
             continue
         t0 = time.time()
-        hook.qmap = {} if which == "-" else make_quantizers(slim, s, b, which, a.device)
+        hook.qmap = {} if which == "-" else make_quantizers(slim, s, b, which, a.device, cf)
         hook.calls = 0
         m = run_pass(model, ev, rows, a.device)
         want_calls = len(rows) * len(hook.qmap)
