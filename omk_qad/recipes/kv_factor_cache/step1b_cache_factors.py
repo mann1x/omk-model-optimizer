@@ -27,7 +27,8 @@ on non-reentrant gradient checkpointing of the decoder layers so a 16k fwd+bwd f
 without checkpointing OOMs). Under checkpointing the SDPA wrapper runs again during the backward recompute; those calls
 are skipped (they would double S and register hooks that never fire) - the hooks registered in the first forward still
 fire, since non-reentrant checkpointing keeps that graph and only recomputes its saved tensors. ``--check-ckpt N``
-collects N windows with and without checkpointing from the same sampler state and prints their relative difference.
+collects N windows twice without and once with checkpointing from the same sampler state: the two plain runs give the
+noise floor (bf16 backward kernels are not bitwise deterministic), and the checkpointed run must stay within 2x of it.
 
 Writes ``OUT/cache_factors.pt``: layers, kS / kG / vS / vG [16, 4, 256, 256] float32, tokens, windows, scored, meta.
 """
@@ -165,7 +166,7 @@ def main(argv=None) -> None:
     gen = torch.Generator(device=device).manual_seed(a.seed)
     if a.check_ckpt:
         res = {}
-        for on in (False, True):
+        for tag, on in (("off", False), ("off2", False), ("on", True)):
             set_ckpt(on)
             for v in hook.acc.values():
                 v.zero_()
@@ -179,12 +180,16 @@ def main(argv=None) -> None:
                 if hook.seen != len(LAYERS) or hook.pending:
                     raise SystemExit(f"STEP1B_CKPT_CHECK_FAIL ckpt={on} window {w}: {hook.seen} SDPA calls, "
                                      f"{hook.pending} hooks did not fire")
-            res[on] = {k: v.clone() for k, v in hook.acc.items()}
-            log(f"STEP1B_CKPT_CHECK ckpt={on}: peak {torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB")
-        rel = {k: float((res[True][k] - res[False][k]).norm() / res[False][k].norm()) for k in res[False]}
-        ok = max(rel.values()) < 1e-2
-        diffs = json.dumps({k: f"{v:.2e}" for k, v in rel.items()})
-        log(f"STEP1B_CKPT_CHECK {'PASS' if ok else 'FAIL'} rel diff {diffs}")
+            res[tag] = {k: v.clone() for k, v in hook.acc.items()}
+            log(f"STEP1B_CKPT_CHECK {tag}: peak {torch.cuda.max_memory_allocated(device) / 2**30:.1f}GiB")
+
+        def rel(t: str) -> dict:
+            return {k: float((res[t][k] - res["off"][k]).norm() / res["off"][k].norm()) for k in res["off"]}
+
+        floor, ck = rel("off2"), rel("on")
+        ok = all(ck[k] <= 2 * floor[k] + 1e-4 for k in ck)
+        fmt = lambda d: json.dumps({k: f"{v:.2e}" for k, v in d.items()})  # noqa: E731
+        log(f"STEP1B_CKPT_CHECK {'PASS' if ok else 'FAIL'} ckpt-vs-plain {fmt(ck)} plain-vs-plain {fmt(floor)}")
         return
     set_ckpt(a.grad_ckpt)
     start, tokens, scored = 0, 0, 0
