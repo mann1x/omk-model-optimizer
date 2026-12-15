@@ -180,15 +180,36 @@ class HeadQuant:
         return (deq.view(y.shape) @ self.Tinv.T).view(shp).to(x.dtype)
 
 
+def split_alpha(scheme: str) -> tuple[str, float]:
+    """``ideal_a050`` -> ("ideal", 0.50): the scheme with its sensitivity factor blended toward the identity."""
+    if "_a" in scheme:
+        base, a = scheme.rsplit("_a", 1)
+        return base, int(a) / 100
+    return scheme, 0.0
+
+
+def blend_g(G: np.ndarray, alpha: float) -> np.ndarray:
+    """(1 - α) G / mean-eig(G) + α I: α = 0 is the K-FAC factor, α = 1 turns ``ideal`` into a Σ-eigenbasis (PCA).
+
+    For K the second-order model is not exact (K enters through softmax(qᵀk), V linearly): step 1 rerun with the
+    cache-coordinate factors still put every factor scheme on K behind plain PCA, so α scans between the two.
+    """
+    if alpha <= 0:
+        return G
+    d = G.shape[0]
+    return (1 - alpha) * G / (np.trace(G) / d) + alpha * np.eye(d)
+
+
 def make_quantizers(slim: Path | None, scheme: str, budget: float, which: str, device, cachefac=None) -> dict:
     """{(layer, 'k'|'v'): [HeadQuant x 4]} for the layers this run quantizes."""
     out = {}
+    scheme, alpha = split_alpha(scheme)
     if cachefac is not None:  # step 1b: S and G measured in cache coordinates, every full-attention layer
         for i, L in enumerate(cachefac["layers"]):
             qs = []
             for h in range(HEADS):
                 S = cachefac[which + "S"][i, h].double().numpy()
-                G = cachefac[which + "G"][i, h].double().numpy()
+                G = blend_g(cachefac[which + "G"][i, h].double().numpy(), alpha)
                 qs.append(HeadQuant(build_scheme(S, G, ROT // 2 if which == "k" else 0, scheme, budget), device))
             out[(L, which)] = qs
         return out
@@ -222,6 +243,8 @@ class KVHook:
         """No quantizers until ``qmap`` is set; ``calls`` counts quantized tensors (a liveness check)."""
         self.qmap: dict = {}
         self.calls = 0
+        self.gmap: dict = {}  # (layer, 'k'|'v') -> [G_h on device]: --diag accumulates the real error under G
+        self.diag: dict = {}
 
     def install(self):
         """Replace the global SDPA attention function with the quantizing wrapper (process-wide)."""
@@ -233,14 +256,28 @@ class KVHook:
             li = getattr(module, "layer_idx", None)
             if self.qmap:
                 if (li, "k") in self.qmap:
-                    key = torch.stack([q(key[:, h]) for h, q in enumerate(self.qmap[(li, "k")])], 1)
-                    self.calls += 1
+                    key = self._quant(li, "k", key)
                 if (li, "v") in self.qmap:
-                    value = torch.stack([q(value[:, h]) for h, q in enumerate(self.qmap[(li, "v")])], 1)
-                    self.calls += 1
+                    value = self._quant(li, "v", value)
             return orig(module, query, key, value, *a, **kw)
 
         AttentionInterface._global_mapping["sdpa"] = wrapped
+
+    def _quant(self, li: int, w: str, t: torch.Tensor) -> torch.Tensor:
+        """Quantize-dequantize every KV head of ``t`` [B, H, S, D]; with ``gmap`` also add up eᵀGe and eᵀe."""
+        outs = []
+        for h, q in enumerate(self.qmap[(li, w)]):
+            x = t[:, h]
+            xq = q(x)
+            if (li, w) in self.gmap:
+                e = (xq.float() - x.float()).reshape(-1, x.shape[-1])
+                d = self.diag.setdefault(f"{w}{li}", [0.0, 0.0, 0])
+                d[0] += float(((e @ self.gmap[(li, w)][h]) * e).sum())
+                d[1] += float((e * e).sum())
+                d[2] += e.shape[0]
+            outs.append(xq)
+        self.calls += 1
+        return torch.stack(outs, 1)
 
 
 @torch.no_grad()
@@ -276,6 +313,9 @@ def main(argv=None) -> None:
     ap.add_argument("--which", default="v,k")
     ap.add_argument("--schemes", default=",".join(SCHEMES))
     ap.add_argument("--budgets", default=",".join(map(str, BUDGETS)))
+    ap.add_argument("--diag", action="store_true", help="with --cachefac: also record the real quantization error "
+                    "weighted by G (gerr) and unweighted (mse) per layer, per run: does the second-order model rank "
+                    "the schemes like the measured KL?")
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=24, help="eval rows used, spread evenly over the families")
     ap.add_argument("--device", default="cuda:0")
@@ -309,18 +349,28 @@ def main(argv=None) -> None:
         t0 = time.time()
         hook.qmap = {} if which == "-" else make_quantizers(slim, s, b, which, a.device, cf)
         hook.calls = 0
+        hook.diag = {}
+        hook.gmap = {}
+        if a.diag and cf is not None and which != "-":
+            for i, L in enumerate(cf["layers"]):
+                hook.gmap[(L, which)] = [cf[which + "G"][i, h].float().to(a.device) for h in range(HEADS)]
         m = run_pass(model, ev, rows, a.device)
         want_calls = len(rows) * len(hook.qmap)
         if hook.calls != want_calls:
             raise SystemExit(f"STEP1_FAIL {name}: quantizer ran {hook.calls} times, expected {want_calls}")
         m.update(scheme=s, bits=b, which=which, secs=round(time.time() - t0, 1))
+        if hook.diag:
+            m["diag"] = {k: {"gerr": v[0] / v[2], "mse": v[1] / v[2]} for k, v in hook.diag.items()}
+            m["gerr"] = sum(v["gerr"] for v in m["diag"].values())
+            m["mse"] = sum(v["mse"] for v in m["diag"].values())
         if "base" in res and name != "base":
             m["dkl"] = m["kl"] - res["base"]["kl"]
         res[name] = m
         tmp = res_p.with_name(res_p.name + ".partial")
         tmp.write_text(json.dumps(res, indent=1))
         os.replace(tmp, res_p)
-        log(f"STEP1_RUN {name}: KL {m['kl']:.5f} (+{m.get('dkl', 0):.5f}) top1 {m['top1']:.4f} {m['secs']}s")
+        extra = f" gerr {m['gerr']:.4e} mse {m['mse']:.2f}" if "gerr" in m else ""
+        log(f"STEP1_RUN {name}: KL {m['kl']:.5f} (+{m.get('dkl', 0):.5f}) top1 {m['top1']:.4f} {m['secs']}s{extra}")
     log("STEP1_DONE")
 
 
