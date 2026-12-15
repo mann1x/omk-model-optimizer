@@ -9,8 +9,9 @@ For every projection of a layer (HF order; weights W [rows, n], input second mom
   had256    the same with 256-wide blocks (item 7e: 8 butterfly stages instead of 10)
   sgnK      K-th random sign table, standard block (item 4: is there anything to search in the sign table?)
   fold      residual-stream READERS only (q/k/v, in_proj_qkv/z, gate/up): the stream itself is Hadamard-rotated and the
-            RMSNorm gain gamma is folded into the weight (QuaRot): stored W diag(gamma) Rᵀ, input R x_hat, NO online
-            rotation. Metric in that basis: A_hat = diag(1/gamma) A diag(1/gamma), rotated.
+            RMSNorm gain gamma = 1 + weight is folded into the weight (QuaRot): stored W diag(gamma) Rᵀ, input
+            R x_hat, NO online rotation. Metric in that basis: A_hat = diag(1/gamma) A diag(1/gamma), rotated.
+  gain      readers only: the gain folded but no rotation at all (reference for ``fold``).
   rowrot    residual-stream WRITERS only (o_proj / out_proj / down_proj): what the same fold does to them -- rows
             rotated (stored R W), input side still Hadamard-folded online; G rotated with the rows.
 
@@ -133,9 +134,11 @@ def main(argv=None) -> None:
                     hk = HadamardBasis(n, dev, signs=s)
                     var[f"sgn{k}"] = (hk.fold(w), fold2(hk, am), gm)
             if role == "reader":
-                gam = hf.get(layer, norm).to(dev).reshape(-1)
+                # Qwen3.5-family RMSNorm: output = x_hat * (1 + weight) (weight is zero-initialised)
+                gam = 1.0 + hf.get(layer, norm).to(dev).reshape(-1)
                 gs = torch.where(gam.abs() < 1e-6, torch.full_like(gam, 1e-6), gam)
                 ah = am / (gs[:, None] * gs[None, :])
+                var["gain"] = (w * gs, ah, None)
                 var["fold"] = (hb.fold(w * gs), fold2(hb, ah), None)
             else:
                 hr = HadamardBasis(rows, dev)
