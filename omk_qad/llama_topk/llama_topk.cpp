@@ -32,7 +32,7 @@ static void write_all(const void * p, size_t n) {
 }
 
 int main(int argc, char ** argv) {
-    std::string model_path;
+    std::string model_path, pre;
     int n_ctx = 16384, topk = 64, ngl = 999, n_ubatch = 512, threads = 16;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string k = argv[i], v = argv[i + 1];
@@ -42,6 +42,7 @@ int main(int argc, char ** argv) {
         else if (k == "--ngl") ngl = std::stoi(v);
         else if (k == "--ubatch") n_ubatch = std::stoi(v);
         else if (k == "--threads") threads = std::stoi(v);
+        else if (k == "--pre") pre = v;
         else { fprintf(stderr, "llama_topk: unknown option %s\n", k.c_str()); return 2; }
     }
     if (model_path.empty()) { fprintf(stderr, "llama_topk: --model is required\n"); return 2; }
@@ -49,6 +50,17 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    // --pre NAME: read the file as if tokenizer.ggml.pre were NAME. A file written by a newer converter can name a
+    // pre-tokenizer this engine build does not know ("qwen4" on b12386, which has "qwen35"); the sequences here are
+    // token ids, so the pre-tokenizer is never used.
+    llama_model_kv_override kvo[2];
+    memset(kvo, 0, sizeof(kvo));
+    if (!pre.empty()) {
+        kvo[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+        snprintf(kvo[0].key, sizeof(kvo[0].key), "tokenizer.ggml.pre");
+        snprintf(kvo[0].val_str, sizeof(kvo[0].val_str), "%s", pre.c_str());
+        mp.kv_overrides = kvo;  // ends at the entry with an empty key
+    }
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) { fprintf(stderr, "llama_topk: cannot load %s\n", model_path.c_str()); return 1; }
     llama_context_params cp = llama_context_default_params();

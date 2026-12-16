@@ -71,8 +71,11 @@ class GGUFTeacher:
         if not exe.exists():
             raise SystemExit(f"{exe}: not built (see omk_qad/gguf_teacher.py)")
         self.k, self.seq_timeout, self.log = topk, seq_timeout, log
+        # OMK_QAD_GGUF_PRE=NAME: load a file whose tokenizer.ggml.pre this engine build does not know as NAME
+        # (Unsloth's Qwen4 files say "qwen4"; b12386 has "qwen35"). Token ids go in, the pre-tokenizer is unused.
+        pre = ["--pre", os.environ["OMK_QAD_GGUF_PRE"]] if os.environ.get("OMK_QAD_GGUF_PRE") else []
         self.p = subprocess.Popen([str(exe), "--model", gguf, "--ctx", str(n_ctx), "--topk", str(topk),
-                                   "--ngl", str(ngl), "--ubatch", str(ubatch), "--threads", str(threads)],
+                                   "--ngl", str(ngl), "--ubatch", str(ubatch), "--threads", str(threads), *pre],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True, preexec_fn=_die_with_parent, env=_pinned_env(device))
         for ln in self.p.stderr:  # the load log, up to the ready line
