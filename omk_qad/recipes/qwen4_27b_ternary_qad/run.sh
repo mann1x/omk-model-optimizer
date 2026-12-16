@@ -44,6 +44,9 @@ EXPORT_PREFIX=(nice -n 10 taskset -c 16-31)
 # ------------------------------------------------------------------------------- end of template --
 
 SEQ=16384; N_TRAIN=5475; N_EVAL=316                               # windows (windows: prints the counts and sha256)
+# A checkpoint is 63 GB and a save holds SNAPSHOT_KEEP + 1 of them for a moment (the numbered ckpt_stepN.pt are hard
+# links of last.pt): size SNAPSHOT_KEEP to the free space of $RUN, never below 1.
+SNAPSHOT_KEEP=${SNAPSHOT_KEEP:-1}
 RECIPE=(--mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --llama-cpp "$LLAMA_CPP" --seq "$SEQ" --topk 64
         --mtp train)
 # --export-only "": the embedding is trained through its ternary encoding. --gate 0.1: the "unquantized" student of
@@ -54,7 +57,7 @@ STUDENT=(--imatrix "$CACHE/imatrix.gguf" --imatrix-convention msq --ternary-meth
 TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 --bs 1 --data-order cache --n-seq "$N_TRAIN"
        --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5 --min-lr 1e-7 --warmup 100 --beta1 0
        --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4 --ggml-refresh 4 --no-track-move
-       --eval-every 100 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep 2 --background-save
+       --eval-every 100 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep "$SNAPSHOT_KEEP" --background-save
        --log-every 1 --allow-change accum dp --wandb-project "$WANDB_PROJECT" --wandb-name "$WANDB_NAME" --out "$OUT")
 CTL=("$PY" -m omk_qad.runctl)
 export PYTHONPATH=$OMK
