@@ -81,6 +81,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_recovery_cpu.py": ("recovery",),
     "test_ids_corpus_cpu.py": ("recovery", "rollouts"),
     "test_ids_trajectory_cpu.py": ("recovery", "rollouts"),
+    "test_ids_windows_cpu.py": ("rollouts",),  # bm-926 exact-id sequences -> .roles.jsonl windows
     "test_replay_cpu.py": ("recovery", "runctl"),
     "test_rollouts_cpu.py": ("recovery", "rollouts"),
     "test_rollouts_safety_cpu.py": ("recovery", "rollouts"),
