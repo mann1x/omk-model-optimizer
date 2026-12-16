@@ -20,7 +20,9 @@ dadb2c843d15b7ae) that scored every v6 / Gemma GGUF so far (bm-921, owner 2026-1
 ``--stride S`` scores rows 0, S, 2S, ... only (a subset for a slow engine, e.g. CPU while the GPUs train): the result
 names the rows, and two files are comparable only at the same stride. ``--ngl 0 --device cpu`` runs libllama on CPU.
 ``--resume-rows F`` keeps each row's sums in F after every row: a stopped run continues from its last finished row, and
-a later run at a smaller stride (or the full set) reuses the rows already scored.
+a later run at a smaller stride (or the full set) reuses the rows already scored. ``--order scored`` takes the rows
+with the most scored positions first; ``coverage`` is the share of the set's scored positions done. Each row is cut
+after its last scored position (a causal model: the scored positions do not see what follows).
 """
 
 from __future__ import annotations
@@ -39,13 +41,18 @@ from .runctl import atomic_json
 
 
 def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 262144, device: str = "cuda:0",
-          log=print, stride: int = 1, ngl: int = 999, threads: int = 16, resume_rows: str = "") -> dict:
+          log=print, stride: int = 1, ngl: int = 999, threads: int = 16, resume_rows: str = "",
+          order: str = "index") -> dict:
     """Return klk / top1 / miss_mass of ``gguf`` on ``eval_pt`` (overall and per family), on every ``stride``-th row."""
     ev = torch.load(eval_pt, weights_only=False)
     x_all, role_all, ti_all, tv_all = ev["x"], ev["role"], ev["idx"], ev["val"]
     fams, fam_of = ev["families"], ev["family"].tolist()
     n_rows, seq = x_all.shape
     rows = list(range(0, n_rows, max(1, stride)))
+    per_row = (role_all[:, 1:] > 0).sum(1).tolist()  # scored positions of every row of the set
+    total = sum(per_row)
+    if order == "scored":  # most scored positions first: the running numbers cover the set's positions fastest
+        rows.sort(key=lambda r: -per_row[r])
     ident = {"gguf": gguf, "gguf_bytes": os.path.getsize(gguf) if os.path.exists(gguf) else 0, "eval": eval_pt,
              "eval_rows": n_rows, "seq": seq, "topk": topk}
     state = {"identity": ident, "rows": {}}
@@ -68,9 +75,10 @@ def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 
             if str(r) in state["rows"]:
                 add(r)
                 continue
-            x = x_all[r : r + 1].long()
             role = role_all[r].long()
             want = (role[1:] > 0)[None]  # roles 1..4 (anchor as teacher)
+            end = int(want[0].nonzero().max()) + 2 if want.any() else 0  # nothing is scored after it (causal model)
+            x, want = x_all[r : r + 1, :end].long(), want[:, : max(end - 1, 0)]
             f = {"n": 0, "top1": 0.0, "klk": 0.0, "miss": 0.0}
             if want.any():
                 if g is None:
@@ -102,13 +110,14 @@ def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 
             run_klk = sum(v["klk"] for v in acc) / max(done, 1)
             run_top1 = sum(v["top1"] for v in acc) / max(done, 1)
             log(f"row {r + 1}/{n_rows} ({k + 1}/{len(rows)}) {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s"
-                f" running klk {run_klk:.4f} top1 {run_top1:.4f}")
+                f" running klk {run_klk:.4f} top1 {run_top1:.4f} coverage {done / max(total, 1):.4f}")
     finally:
         if g is not None:
             g.close()
     n = sum(v["n"] for v in acc)
     return {"gguf": gguf, "eval": eval_pt, "topk": topk, "scored": n, "stride": stride, "rows": len(rows),
             "rows_total": n_rows, "rows_resumed": kept, "ngl": ngl, "seconds": round(time.time() - t0, 1),
+            "order": order, "coverage": n / max(total, 1),
             "klk": sum(v["klk"] for v in acc) / n, "top1": sum(v["top1"] for v in acc) / n,
             "miss_mass": sum(v["miss"] for v in acc) / n,
             "families": {nm: {"n": v["n"], "klk": v["klk"] / v["n"], "top1": v["top1"] / v["n"],
@@ -129,12 +138,15 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--stride", type=int, default=1, help="score every STRIDE-th row of the eval set (1 = all)")
     ap.add_argument("--ngl", type=int, default=999, help="GPU layers of the engine (0 with --device cpu = CPU)")
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--order", choices=("index", "scored"), default="index",
+                    help="scored = rows with the most scored positions first (coverage of the set rises fastest)")
     ap.add_argument("--resume-rows", default="", help="per-row sums, written after every row and reused on the next "
                     "run of the same GGUF + eval set at any stride (a stopped run continues; a subset extends)")
     ap.add_argument("--out", default="", help="result json (written atomically)")
     a = ap.parse_args(argv)
     res = score(a.gguf, a.eval, a.bin, a.topk, a.n_vocab, a.device, log=lambda m: print(m, flush=True),
-                stride=a.stride, ngl=a.ngl, threads=a.threads, resume_rows=a.resume_rows)
+                stride=a.stride, ngl=a.ngl, threads=a.threads, resume_rows=a.resume_rows,
+                order=a.order)
     print(json.dumps(res, indent=1))
     if a.out:
         atomic_json(a.out, res)

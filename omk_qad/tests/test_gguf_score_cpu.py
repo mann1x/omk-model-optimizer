@@ -102,3 +102,15 @@ def test_resume_rows_reuses_finished_rows_and_extends_a_subset(tmp_path):
     assert again["rows_resumed"] == 2 and abs(again["klk"] - fresh["klk"]) < 1e-12 and len(lines) == 2
     with pytest.raises(SystemExit, match="RESUME_MISMATCH"):
         score(str(tmp_path / "y.gguf"), str(ev), str(exe), **kw)
+
+
+def test_order_scored_takes_the_fullest_row_first_and_reports_coverage(tmp_path):
+    exe, ev, n = _setup(tmp_path, reverse=True)
+    lines = []
+    kw = {"topk": K, "n_vocab": 16, "device": "", "log": lines.append}
+    by_index = score(str(tmp_path / "x.gguf"), str(ev), str(exe), **kw)
+    by_scored = score(str(tmp_path / "x.gguf"), str(ev), str(exe), order="scored", **kw)
+    assert by_scored["coverage"] == 1.0 and abs(by_scored["klk"] - by_index["klk"]) < 1e-12
+    assert lines[2].startswith("row 1/2 (1/2)") and "coverage 0.6667" in lines[2]  # row 0 holds 4 of the 6
+    half = score(str(tmp_path / "x.gguf"), str(ev), str(exe), stride=2, **kw)
+    assert abs(half["coverage"] - 4 / 6) < 1e-12
