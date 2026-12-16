@@ -73,7 +73,7 @@ def sdpa_without_gqa() -> None:
     """
     import transformers.integrations.sdpa_attention as sdpa
 
-    sdpa.use_gqa_in_sdpa = lambda attention_mask, key: False
+    sdpa.use_gqa_in_sdpa = lambda *args, **kwargs: False  # (mask, key) up to 5.9, (mask, key, value) in 5.27
 
 
 def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.bfloat16, ple_table: str = "dense"):

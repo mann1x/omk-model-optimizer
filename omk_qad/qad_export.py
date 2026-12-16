@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from .fakequant import FLOAT_TYPES, TERNARY_TYPES, Codec
-from .gguf_export import _import_llama_cpp, converter_model_dir
+from .gguf_export import _import_llama_cpp, converter_model_dir, vendor_hparams
 from .imatrix import mean_sq
 
 log = logging.getLogger("omk_qad.qad_export")
@@ -359,6 +359,13 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     stage = tempfile.TemporaryDirectory(prefix="omk_conv_")  # symlinks only (Qwen4: tokenizer-compat as the root)
     conv_dir = converter_model_dir(model_dir, Path(stage.name))
     conv = LiveModel(conv_dir, gguf.LlamaFileType.ALL_F32, out, eager=True)
+    vendor_hparams(conv)
+    from .ple_table import table_modules
+
+    for parent, attr in table_modules(model).values():
+        # Qwen4: the converter takes the table's row width (KV ``embedding_length_per_layer_input``, without which the
+        # runtime refuses the file) from the shards, which it never sees here (opencoti mail 2901, 2026-12-16)
+        conv._ple_row_dim = int(getattr(parent, attr).embedding_dim)
     from . import gguf_eog
 
     eog_stamped = gguf_eog.install(conv, gguf)  # Gemma 4: eos <turn|> / eot <eos>, not the converter's eos 1

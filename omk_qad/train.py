@@ -3394,11 +3394,162 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     tel.finish()
 
 
+def ref_dump_hooks(student, out: Path) -> list:
+    """``--ref-dump``: save what each block of the decoder computes for the reference sequence, as float32 .npy.
+
+    Names follow the runtime's graph dumps so the two can be bisected (k = block index, batch dim dropped):
+    ``tok_embd`` the token embeddings; ``l_last-k`` residual streams after block k;
+    ``hc_attn_mix-k`` / ``hc_ffn_mix-k`` the mixed input of each half;
+    ``linear_attn_out-k`` / ``attn_out-k`` / ``ffn_out-k`` each half's output; ``attn_pre_o-k`` the gated attention
+    output before o_proj; ``indexer_topk-k`` what the indexer returns; ``ple_embd-k`` the gathered table rows,
+    ``ple_gated_value-k`` and ``ple_out-k`` the per-layer-embedding block; ``result_norm`` the decoder's output.
+    With a Qwen4 MTP head and ``--ref-mtp-logits``: ``mtp_enorm``, ``mtp_hnorm``, ``mtp_eh_proj`` (the block's
+    input), ``mtp_hc_attn_mix``, ``mtp_attn_pre_o``, ``mtp_attn_out``, ``mtp_indexer_topk``, ``mtp_hc_ffn_mix``,
+    ``mtp_ffn_out``, ``mtp_h_nextn`` (streams after the head's block) and ``mtp_result_norm``, one row per token.
+    """
+    import numpy as np
+
+    out.mkdir(parents=True, exist_ok=True)
+
+    def save(name, value) -> None:
+        value = value[0] if isinstance(value, (tuple, list)) else value
+        if torch.is_tensor(value):
+            value = value[0].detach()
+            np.save(out / f"{name}.npy", (value.float() if value.is_floating_point() else value).cpu().numpy())
+
+    def after(name):
+        return lambda _m, _a, result: save(name, result)
+
+    def before(name):
+        return lambda _m, args: save(name, args[0])
+
+    body = student.get_decoder()
+    hooks = [student.get_input_embeddings().register_forward_hook(after("tok_embd"))]
+    for k, layer in enumerate(body.layers):
+        hooks.append(layer.register_forward_hook(after(f"l_last-{k}")))
+        for attr, name in (("attn_hyper_connection", "hc_attn_mix"), ("mlp_hyper_connection", "hc_ffn_mix"),
+                           ("linear_attn", "linear_attn_out"), ("self_attn", "attn_out"), ("mlp", "ffn_out"),
+                           ("ple", "ple_out")):
+            mod = getattr(layer, attr, None)
+            if mod is not None:
+                hooks.append(mod.register_forward_hook(after(f"{name}-{k}")))
+        attn, ple = getattr(layer, "self_attn", None), getattr(layer, "ple", None)
+        if attn is not None:
+            hooks.append(attn.o_proj.register_forward_pre_hook(before(f"attn_pre_o-{k}")))
+            if getattr(attn, "indexer", None) is not None:
+                hooks.append(attn.indexer.register_forward_hook(after(f"indexer_topk-{k}")))
+        if ple is not None:
+            hooks.append(ple.ple_embedding.register_forward_hook(after(f"ple_embd-{k}")))
+            hooks.append(ple.norm_conv.register_forward_pre_hook(before(f"ple_gated_value-{k}")))
+    mixer = getattr(body, "hyper_connection_mixer", None) or getattr(body, "norm", None)
+    if mixer is not None:
+        hooks.append(mixer.register_forward_hook(after("result_norm")))
+    head = getattr(student, "mtp", None)
+    if head is not None and hasattr(head, "fc_hidden"):  # the Qwen4 head (--ref-mtp-logits runs it), graph_mtp names
+        layer = head.layers[0]
+        hooks += [head.pre_fc_norm_embedding.register_forward_hook(after("mtp_enorm")),
+                  head.pre_fc_norm_hidden.register_forward_hook(after("mtp_hnorm")),
+                  layer.register_forward_pre_hook(before("mtp_eh_proj")),
+                  layer.attn_hyper_connection.register_forward_hook(after("mtp_hc_attn_mix")),
+                  layer.self_attn.register_forward_hook(after("mtp_attn_out")),
+                  layer.self_attn.o_proj.register_forward_pre_hook(before("mtp_attn_pre_o")),
+                  layer.self_attn.indexer.register_forward_hook(after("mtp_indexer_topk")),
+                  layer.mlp_hyper_connection.register_forward_hook(after("mtp_hc_ffn_mix")),
+                  layer.mlp.register_forward_hook(after("mtp_ffn_out")),
+                  layer.register_forward_hook(after("mtp_h_nextn")),
+                  head.hyper_connection_mixer.register_forward_hook(after("mtp_result_norm"))]
+    return hooks
+
+
+def serve_export_only(latents: dict, layout: dict, a) -> list[str]:
+    """Make an ``--export-only`` class compute with what the GGUF holds for it; returns the GGUF names changed.
+
+    Training serves such a class in full precision and the exporter quantizes it on the way out, so the student as
+    trained is not the file. Here each of its targets is encoded exactly as the exporter does (the same function) and
+    the decoded values are written into the latent, in float32. Building the student with the class quantized instead
+    is NOT the file: a folded latent is stored fp16, and re-folding then rounding moved the top-K threshold in 9 % of
+    the rows of a tiny Qwen4 embedding, one trit each (found as a jump in opencoti's engine gate, 2026-12-16).
+    Ternary targets only (the embedding of a full-ternary plan); anything else is refused.
+    """
+    from .fakequant import FLOAT_TYPES, TERNARY_TYPES, Codec
+    from .imatrix import load as load_imatrix
+    from .qad_export import _ternary_tensor
+    from .ternary import HadamardBasis
+
+    export_only = set(a.export_only.split(",")) if a.export_only else set()
+    codec = Codec(Path(a.llama_cpp))  # as export_gguf builds it
+    fpath = Path(a.imatrix).with_name("imatrix.folded.pt") if a.imatrix not in ("", "none", "auto") else None
+    imatrix_folded = load_imatrix(fpath) if fpath is not None and fpath.exists() else None
+    done = []
+    for g, t in layout["targets"].items():
+        if t.get("cls") not in export_only or t["type"] in FLOAT_TYPES:
+            continue
+        lat = latents.get(t["src"]) if t["mapping"] == "direct" else None
+        if lat is None or lat.basis is not None or lat.segments or t["type"] not in TERNARY_TYPES:
+            raise SystemExit(f"--ref-ids: export-only target {g} ({t['type']}, {t['mapping']}) is not a plain ternary "
+                             "tensor of an unquantized latent: no reference for it yet")
+        if t["colperm"] is not None:
+            raise SystemExit(f"--ref-ids: export-only target {g} has a column permutation: not handled")
+        cols = int(lat.param.shape[-1])
+        w = lat.param.data.float().reshape(-1, cols).clone()
+        rows = t["rows"].long()
+        _, dec = _ternary_tensor(g, t, w[rows].cpu(), "export-only", {}, codec, layout, imatrix_folded)
+        w[rows] = HadamardBasis(cols, block=layout["hadamard_block"]).unfold(torch.from_numpy(dec)).to(w)
+        lat.param.data = w.reshape(lat.param.shape)  # float32: the unfolded values do not fit fp16 exactly
+        lat.touch()
+        done.append(g)
+    return done
+
+
+def write_ref_logits(student, head, a) -> None:
+    """``--ref-ids``: float32 logits [T, V] of the student for one token id sequence (``--ref-logits`` .npy).
+
+    The reference a runtime's logits for the exported GGUF are compared with: the student as export sees it, with
+    each ``--export-only`` class replaced by the exporter's own encoding of it (serve_export_only), so it computes
+    with the weights the GGUF holds; float error and the GGUF's F16 tensors are the only differences.
+    ``--ref-dump DIR`` also saves what each block computes (ref_dump_hooks).
+    """
+    import numpy as np
+
+    src = Path(a.ref_ids)
+    ids = [int(t) for t in (src.read_text() if src.is_file() else a.ref_ids).replace(",", " ").split()]
+    cuda = a.device != "cpu"
+    student.eval()
+    hooks = ref_dump_hooks(student, Path(a.ref_dump)) if a.ref_dump else []
+    with torch.no_grad():
+        h = hidden_of(student, torch.tensor([ids], device=a.device), cuda)
+        logits = softcap(F.linear(h[0].float(), head.served().float()), getattr(a, "softcap", None))
+        mtp_logits = None
+        if a.ref_mtp_logits:  # the head's rows as a runtime's drafter computes them, teacher-forced
+            if not has_mtp(student):
+                raise SystemExit("--ref-mtp-logits: this student has no MTP head")
+            x = torch.tensor([ids], device=a.device)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cuda):
+                z = student.mtp(student.get_input_embeddings()(x), h, student.get_decoder().rotary_emb,
+                                first_row=True)
+            mtp_logits = softcap(F.linear(z[0].float(), head.served().float()), getattr(a, "softcap", None))
+    for hook in hooks:
+        hook.remove()
+    if hooks:
+        say(f"REF_DUMP {a.ref_dump}: {len(list(Path(a.ref_dump).glob('*.npy')))} tensors")
+    if mtp_logits is not None:
+        Path(a.ref_mtp_logits).parent.mkdir(parents=True, exist_ok=True)
+        np.save(a.ref_mtp_logits, mtp_logits.float().cpu().numpy())
+        say(f"REF_MTP_LOGITS {a.ref_mtp_logits}: {tuple(mtp_logits.shape)} float32; row k = head fed (token k, "
+            f"trunk streams of position k-1; zeros for k = 0) at position k, predicts token k+1")
+    out = Path(a.ref_logits)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.save(out, logits.float().cpu().numpy())
+    say(f"REF_LOGITS {out}: {tuple(logits.shape)} float32, argmax of the first 8 positions "
+        f"{logits.argmax(-1)[:8].tolist()}")
+
+
 def phase_export(a) -> None:
     """GGUF of the trained (or, without --load, the untrained = PTQ floor) student at the layout's plan.
 
     ``--mode bf16``: the source HF checkpoint with the trained tensors of ``--load`` written in (``--out-hf``).
     ``--mode qad --out-hf DIR``: the student as a plain HF checkpoint, every weight as it is served (export_dense).
+    ``--ref-ids IDS --ref-logits F.npy``: no file exported; the student's logits for those ids (write_ref_logits).
     """
     if a.mode == "bf16":
         from .recovery import export_bf16
@@ -3431,7 +3582,9 @@ def phase_export(a) -> None:
             raise SystemExit(f"--imatrix {a.imatrix} differs from the one this run trained with ({trained_with})")
     elif a.imatrix in ("", "auto"):
         a.imatrix = "none"
-    student, latents, fp_params, _, _ = build_student(a, layout)
+    if a.ref_ids and not a.ref_logits:
+        raise SystemExit("--ref-ids needs --ref-logits OUT.npy")
+    student, latents, fp_params, _, head_name = build_student(a, layout)
     if a.load:
         if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: a --train-classes checkpoint (before the save fix) lacks
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say, exact=False)  # its FROZEN fp
@@ -3444,6 +3597,10 @@ def phase_export(a) -> None:
                                delta_alpha=a.init_delta_alpha if a.init_delta_base else 0.0)
         if a.init_fp_from_gguf:
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say, exact=False)
+    if a.ref_ids:
+        say(f"REF_EXPORT_ONLY served as exported: {serve_export_only(latents, layout, a)}")
+        write_ref_logits(student, latents[head_name], a)
+        return
     if a.out_hf:  # bm-920: the student as a plain HF checkpoint (served weights), instead of a GGUF
         from .recovery import export_dense
 
@@ -3541,6 +3698,13 @@ def main(argv=None) -> None:
     ap.add_argument("--cache", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--gguf", default="")
+    ap.add_argument("--ref-ids", default="", help="export: token ids (text, or a file of them) to write the student's "
+                    "logits for, instead of a GGUF (the reference of a runtime gate)")
+    ap.add_argument("--ref-logits", default="", help="export --ref-ids: output .npy, float32 [tokens, vocab]")
+    ap.add_argument("--ref-mtp-logits", default="", help="export --ref-ids: also the MTP head's logits, one row per "
+                    "token as a runtime's drafter pairs them (token k with the trunk hidden of k-1; zero for k = 0)")
+    ap.add_argument("--ref-dump", default="", help="export --ref-ids: also save each block's outputs for those ids "
+                    "into this directory (.npy, named like the runtime's graph dumps)")
     ap.add_argument("--file-type", default="",
                     help="export: general.file_type label (e.g. IQ2_XXS); default the layout's ftype")
     ap.add_argument("--device", default="cuda:0")

@@ -42,6 +42,31 @@ GGML_ALGO = {
 }
 
 
+def vendor_hparams(conv) -> int:
+    """Put the checkpoint's own layer-type names back into a converter's ``hparams``; returns how many changed.
+
+    llama.cpp reads the hparams through ``AutoConfig`` whenever transformers knows the model type, and Qwen4's config
+    class renames the checkpoint's ``full_attention`` layers to ``indexed_attention``. The converter was written
+    against the checkpoint's spelling: it writes the indexer compress ratio only for layers named ``full_attention``.
+    With transformers 5.27 every ratio came out 0 and the runtime attended unpooled where the model pools by 4
+    (opencoti found it on the tiny file as a jump in the logits at position 27, mail 2903, 2026-12-16).
+    """
+    changed = 0
+
+    def walk(node) -> None:
+        nonlocal changed
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if str(key).endswith("layer_types") and isinstance(value, list) and "indexed_attention" in value:
+                    node[key] = ["full_attention" if kind == "indexed_attention" else kind for kind in value]
+                    changed += 1
+                else:
+                    walk(value)
+
+    walk(conv.hparams)
+    return changed
+
+
 def converter_model_dir(model_dir: Path, stage: Path) -> Path:
     """The directory llama.cpp's converter should read config and vocabulary from.
 
@@ -54,7 +79,9 @@ def converter_model_dir(model_dir: Path, stage: Path) -> Path:
     compat = model_dir / "tokenizer-compat"
     if not (compat / "tokenizer.json").exists() or (model_dir / "tokenizer.json").exists():
         return model_dir
-    stage = Path(stage)
+    # a subdirectory with the model's own name: the converter derives ``general.name`` from the directory name, and
+    # a bare temporary directory put "Omk_Conv_<random>" into every exported file (2026-12-16)
+    stage = Path(stage) / model_dir.resolve().name
     stage.mkdir(parents=True, exist_ok=True)
     links = {f.name: f for pat in ("*.json", "*.safetensors") for f in model_dir.glob(pat)
              if not f.name.startswith("tokenizer")}

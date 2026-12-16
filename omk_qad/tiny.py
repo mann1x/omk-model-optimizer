@@ -129,10 +129,12 @@ def _fuse_experts_on_disk(path: Path) -> None:
         save_file(sd, str(path), metadata={"format": "pt"})
 
 
-def make_tiny_qwen4(out: Path, seed: int = 0, std: float = 0.05) -> Path:
+def make_tiny_qwen4(out: Path, seed: int = 0, std: float = 0.05, mtp: bool = False) -> Path:
     """Save a tiny ``Qwen4MoeForConditionalGeneration`` checkpoint laid out like Qwen4-35B-A3B.
 
-    No MTP head: transformers' classes do not carry it (the real checkpoint's ``mtp.*`` tensors are ignored on load).
+    transformers' classes do not carry the MTP head (a checkpoint's ``mtp.*`` tensors are ignored on load). ``mtp``
+    adds one random head built by :class:`omk_qad.mtp.Qwen4MTPHead` as ``model-mtp.safetensors`` and puts the
+    vendor's config keys back (``mtp_num_hidden_layers``, ``mtp``), which ``save_pretrained`` renames.
     """
     from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
 
@@ -140,6 +142,7 @@ def make_tiny_qwen4(out: Path, seed: int = 0, std: float = 0.05) -> Path:
     text, vision = dict(cfg["text_config"]), dict(cfg["vision_config"])
     text.update(SHRINK_QWEN4)
     vision.update(SHRINK_QWEN4_VISION)
+    vendor_mtp = {k: text[k] for k in ("mtp", "mtp_num_hidden_layers", "mtp_use_dedicated_embeddings") if k in text}
     for key in (
         "mtp",
         "mtp_num_hidden_layers",
@@ -169,6 +172,24 @@ def make_tiny_qwen4(out: Path, seed: int = 0, std: float = 0.05) -> Path:
             hf_hub_download(REFERENCE["qwen4_moe"], fname, subfolder="tokenizer-compat"),
             compat / fname,
         )
+    # The vendor's config spelling, which save_pretrained rewrites: attention layers are "full_attention" (llama.cpp's
+    # converter writes the indexer compress ratio only for layers of that name: a config saying "indexed_attention"
+    # exports ratio 0 on every layer and the runtime then attends unpooled, opencoti mail 2903, 2026-12-16).
+    saved = json.loads((out / "config.json").read_text())
+    saved["text_config"]["layer_types"] = [
+        "full_attention" if kind == "indexed_attention" else kind for kind in saved["text_config"]["layer_types"]
+    ]
+    if mtp:
+        for key in ("num_mtp_layers", "mtp_layer_types"):  # the names save_pretrained gives them
+            saved["text_config"].pop(key, None)
+        saved["text_config"].update(vendor_mtp)
+    (out / "config.json").write_text(json.dumps(saved, indent=2))
+    if mtp:
+        from .mtp import save_random_weights
+        from .ptq import load_text_causal_lm
+
+        text_model, _ = load_text_causal_lm(str(out), "cpu", torch.bfloat16)
+        save_random_weights(text_model, out, std=std, seed=seed + 1)
     return out
 
 
@@ -207,11 +228,7 @@ def make_tiny(kind: str, out: Path, seed: int = 0, std: float = 0.05, mtp: bool 
     if mtp and kind == "gemma4_moe":
         raise ValueError("gemma4_moe has no MTP layer (its drafter is a separate assistant model)")
     if kind == "qwen4_moe":
-        if mtp:
-            raise ValueError(
-                "qwen4_moe: the MTP head is not part of transformers' classes (see omk_qad.mtp)"
-            )
-        return make_tiny_qwen4(out, seed, std)
+        return make_tiny_qwen4(out, seed, std, mtp)
     text = tiny_text_config(kind, mtp)
     config_cls, model_cls = {
         "moe": (Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM),

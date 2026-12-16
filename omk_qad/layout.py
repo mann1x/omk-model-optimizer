@@ -42,7 +42,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .gguf_export import _import_llama_cpp, converter_model_dir
+from .gguf_export import _import_llama_cpp, converter_model_dir, vendor_hparams
 
 log = logging.getLogger("omk_qad.layout")
 
@@ -128,8 +128,12 @@ def meta_text_model(model_dir: Path, mtp: bool = True):
     return model, config
 
 
-def param_classes(model) -> dict[str, str]:
-    """Census class of every parameter (exact entry, else the longest module prefix, else 'vectors')."""
+def param_classes(model, structural: bool = False) -> dict[str, str]:
+    """Census class of every parameter (exact entry, else the longest module prefix, else 'vectors').
+
+    The MTP head's parameters are class ``mtp`` whatever they are; ``structural`` keeps what they are instead
+    (routed_experts, attention, hyper_conn ...), which is what ``--mtp-type trunk`` plans them by.
+    """
     from .census import classify_model
 
     census = classify_model(model)
@@ -145,7 +149,7 @@ def param_classes(model) -> dict[str, str]:
                 best = (mod, cls)
         out[name] = best[1] if best else ("vectors" if p.ndim <= 1 else "other")
     for name in out:  # the MTP head is its own class (its own format), whatever its structure
-        if name.startswith("mtp."):
+        if name.startswith("mtp.") and not structural:
             out[name] = "mtp"
     emb_in, emb_out = model.get_input_embeddings(), model.get_output_embeddings()
     if emb_out is not None and emb_in.weight is emb_out.weight:
@@ -258,6 +262,7 @@ def _converter_pass(
     stage = tempfile.TemporaryDirectory(prefix="omk_conv_")  # symlinks only (Qwen4: tokenizer-compat as the root)
     conv_dir = converter_model_dir(model_dir, Path(stage.name))
     model = ProbeModel(conv_dir, gguf.LlamaFileType.ALL_F32, sparse_out or Path("/dev/null"), eager=True)
+    vendor_hparams(model)
     writer = model.gguf_writer
     if tables:  # the row width is metadata the converter takes from the shards it did not see
         model._ple_row_dim = int(params[next(iter(tables))][-1])
@@ -328,6 +333,7 @@ def probe_model(model_dir: Path, llama_cpp: Path, work: Path, mtp: bool = True) 
     model_type = str(getattr(config, "model_type", "") or "")
     params = {n: tuple(p.shape) for n, p in model.named_parameters()}
     classes = param_classes(model)
+    mtp_classes = {n: c for n, c in param_classes(model, structural=True).items() if n.startswith("mtp.")}
     names = list(params)
     del model
     has_mtp = any(n.startswith("mtp.") for n in names)
@@ -391,6 +397,7 @@ def probe_model(model_dir: Path, llama_cpp: Path, work: Path, mtp: bool = True) 
     # a transformed tensor (e.g. norm + 1) shifts the source-id probe too, so only proven mappings keep a source
     source = {g: names[int(src[g][0])] for g in cols_of}
     return {"model_dir": str(model_dir), "llama_cpp": str(llama_cpp), "params": params, "classes": classes,
+            "mtp_classes": mtp_classes,
             "shapes": shapes, "source": source, "rows": rows_of, "cols": cols_of, "bad": bad, "sparse": sparse,
             "work": work, "has_mtp": has_mtp, "model_type": model_type, "seconds": round(time.time() - t0, 1)}
 
@@ -496,19 +503,28 @@ def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None =
     fixed = {c: _check_type(t, lc) for c, t in fixed.items()}
     overrides = {c: _check_type(t, lc) for c, t in (overrides or {}).items()}
     regex = {r: _check_type(t, lc) for r, t in (regex or {}).items()}
-    if probe.get("has_mtp") and mtp_type.lower() != "rest":  # "rest": llama.cpp's own rules for the nextn block
+    # "rest": llama.cpp's own rules for the nextn block. "trunk": every head tensor takes the type its kind has in
+    # the trunk (its experts ternary where the trunk's are, its hyper-connections Q8_0 ...): the head of a
+    # full-ternary model (bm-926, owner 2026-12-16 "full ternary, everything").
+    mtp_as_trunk = bool(probe.get("has_mtp")) and mtp_type.lower() == "trunk"
+    if probe.get("has_mtp") and mtp_type.lower() not in ("rest", "trunk"):
         overrides = {"mtp": _check_type(mtp_type, lc), **overrides}
     if set(fixed) & set(overrides):
         raise SystemExit(f"classes both fixed and overridden: {sorted(set(fixed) & set(overrides))}")
     shapes, source, classes = probe["shapes"], probe["source"], probe["classes"]
+    plan_cls = dict(classes)  # the class a tensor is PLANNED by; ``classes`` (what it is trained as) keeps "mtp"
+    if mtp_as_trunk:
+        if not probe.get("mtp_classes"):
+            raise SystemExit("--mtp-type trunk: this probe has no structural classes of the MTP head (re-probe)")
+        plan_cls.update(probe["mtp_classes"])
     exact: dict[str, str] = {g: _check_type(t, lc) for g, t in (ref or {}).items()
                              if g in shapes and len(shapes[g]) >= 2}
     for table in (fixed, overrides):
         for g in shapes:
             p = source.get(g)
-            if p is not None and classes.get(p) in table and len(shapes[g]) >= 2 and g not in exact:
-                exact[g] = table[classes[p]]
-    if not ref and not any(classes.get(source.get(g)) in fixed for g in exact):
+            if p is not None and plan_cls.get(p) in table and len(shapes[g]) >= 2 and g not in exact:
+                exact[g] = table[plan_cls[p]]
+    if not ref and not any(plan_cls.get(source.get(g)) in fixed for g in exact):
         raise SystemExit(f"no tensor of the fixed classes {sorted(fixed)} exists in this model")
     if any(t in TERNARY_TYPES for t in regex.values()):
         raise SystemExit("ternary types are set per class (--fixed / --override), not by --override-regex")
@@ -516,11 +532,18 @@ def plan_layout(probe: dict, rest: str = "IQ2_M", fixed: dict[str, str] | None =
     # llama-quantize does not know the ternary types: plan them as an IQ2_XXS placeholder, then put them back
     patterns = [(f"^{re.escape(g)}$", "IQ2_XXS" if t in TERNARY_TYPES else t) for g, t in exact.items()]
     patterns += list(regex.items())
+    # Qwen4: nextn.eh_proj is [fc_embedding | fc_hidden], two checkpoint tensors in one GGUF tensor. Such a target
+    # has no single source, so it cannot be trained through a quantizer (training refuses that): planned F16 unless
+    # the caller typed it (16 MB on the 27B).
+    merged = [g for g in shapes if g.endswith("nextn.eh_proj.weight") and source.get(g) is None and g not in exact]
+    patterns += [(f"^{re.escape(g)}$", "F16") for g in merged]
+    if merged:
+        log.info("two-source MTP projection planned F16 (not trainable through a quantizer): %s", merged)
     family = family_of(probe.get("model_type"))
     for cls in FAMILY_FLOORS.get(family, {}):  # after the caller's patterns: first match wins
         floor_t = _check_type(floor_type(family, cls, rest_ftype), lc)
         floored = [g for g in shapes if g not in exact and len(shapes[g]) >= 2
-                   and source.get(g) is not None and classes.get(source[g]) == cls]
+                   and source.get(g) is not None and plan_cls.get(source[g]) == cls]
         patterns += [(f"^{re.escape(g)}$", floor_t) for g in floored]
         log.info("family floor %s at rest %s: %d %s tensors default to %s (an --override/--override-regex of yours "
                  "wins; --allow-low-attention to go under 4 bits)", family, rest_ftype, len(floored), cls, floor_t)
@@ -675,7 +698,9 @@ def main() -> None:
                     help="published GGUF whose per-tensor types the layout reproduces exactly (wins over --fixed / "
                          "--override / --override-regex; refused unless every tensor matches)")
     ap.add_argument("--no-mtp", action="store_true", help="leave the MTP (nextn) head out even if declared")
-    ap.add_argument("--mtp-type", default=DEFAULT_MTP_TYPE, help="type of the MTP head tensors, or 'rest'")
+    ap.add_argument("--mtp-type", default=DEFAULT_MTP_TYPE,
+                    help="type of the MTP head tensors; 'rest' = llama.cpp's own rules; 'trunk' = each head tensor "
+                    "takes the type its kind has in the trunk")
     ap.add_argument("--compare", default="", help="comma list of rest presets: print a size table, save --rest only")
     ap.add_argument("--allow-low-attention", action="store_true",
                     help="plan a FAMILY_FLOORS class under 4 bits anyway (Gemma-4 attention; refused otherwise)")
