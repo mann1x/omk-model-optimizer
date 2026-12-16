@@ -5,6 +5,8 @@
 #   OMK=<omk-model-optimizer tree> bs2_score_gguf.sh DEVICE STRIDE NAME=FILE [NAME=FILE ...]
 #   DEVICE  cpu (both GPUs train; use a STRIDE, e.g. 10 = 32 windows) | cuda:N (full set: STRIDE 1)
 #   ORDER=scored  windows with the most scored positions first (150 of the 316 hold 93 % of the positions)
+#   SHARD=I/N     one of N processes on the same file (each its own rows file; they read each other's at start);
+#                 when all are done, one run without SHARD writes the complete result from their rows
 #   MAX_ROWS=N    only the first N windows of that order (a cross-check of another file on the same windows)
 #   bs2_score_gguf.sh status NAME   running KL / top-1 / coverage of NAME from its per-window sums (any time)
 # Engine: llama_topk built against llama.cpp b12386 (qwen4exp) = $BIN; build it with `bs2_score_gguf.sh build`.
@@ -23,10 +25,12 @@ if [ "${1:-}" = build ]; then
   exit 0
 fi
 if [ "${1:-}" = status ]; then
-  $PY -I - $S/${2:?name}.rows.json $EVAL <<'PYS'
+  $PY -I - $EVAL $(ls $S/${2:?name}.rows.json $S/$2.shard*.rows.json 2> /dev/null) <<'PYS'
 import json, sys, torch
-st = json.load(open(sys.argv[1]))["rows"]
-total = int((torch.load(sys.argv[2], weights_only=False)["role"][:, 1:] > 0).sum())
+st = {}
+for f in sys.argv[2:]:
+    st.update(json.load(open(f))["rows"])
+total = int((torch.load(sys.argv[1], weights_only=False)["role"][:, 1:] > 0).sum())
 n = sum(v["n"] for v in st.values())
 print("SCORE_STATUS windows %d scored %d coverage %.4f klk %.4f top1 %.4f miss %.4f" % (
     len(st), n, n / total, sum(v["klk"] for v in st.values()) / max(n, 1), sum(v["top1"] for v in st.values()) / max(n, 1),
@@ -40,13 +44,14 @@ if [ "$DEV" = cpu ]; then export CUDA_VISIBLE_DEVICES=; NGL=0; else export CUDA_
 export PYTHONPATH=$OMK TMPDIR=/mnt/sdc/envs/tmp XDG_CACHE_HOME=/mnt/sdc/envs/xdg_cache HF_HUB_OFFLINE=1 OMP_NUM_THREADS=$THREADS
 say "SCORE_START dev $DEV stride $STRIDE order ${ORDER:-index} threads $THREADS cores $CORES omk $(cat $OMK/COMMIT 2> /dev/null): $*"
 for pair in "$@"; do
-  n=${pair%%=*}; f=${pair#*=}; out=$S/$n.s$STRIDE.json
+  n=${pair%%=*}; f=${pair#*=}; tag=$n; [ -n "${SHARD:-}" ] && tag=$n.shard${SHARD%%/*}; out=$S/$tag.s$STRIDE.json
+  seeds=$(ls $S/$n.rows.json $S/$n.shard*.rows.json 2> /dev/null | grep -v -F "$S/$tag.rows.json" | tr "\n" " ")
   [ -s $out ] && { say "SCORE_SKIP $n (result exists)"; continue; }
   [ -s "$f" ] || { say "SCORE_FAIL $n no file $f"; continue; }
   if nice -n 5 taskset -c $CORES $PY -W ignore -m omk_qad.gguf_score --gguf "$f" --eval $EVAL --bin $BIN --n-vocab 248320 \
-       --device "$DEV" --ngl $NGL --threads $THREADS --stride $STRIDE --order ${ORDER:-index} --max-rows ${MAX_ROWS:-0} --resume-rows $S/$n.rows.json --out $out \
-       >> $S/$n.s$STRIDE.log 2>&1; then
-    say "SCORE_RESULT $n $($PY -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('klk %.4f top1 %.4f miss %.4f scored %d rows %d/%d %.0fs' % (d['klk'], d['top1'], d['miss_mass'], d['scored'], d['rows'], d['rows_total'], d['seconds']))" $out)"
-  else say "SCORE_FAIL $n $(tail -n 2 $S/$n.s$STRIDE.log | tr '\n' ' ' | cut -c1-240)"; fi
+       --device "$DEV" --ngl $NGL --threads $THREADS --stride $STRIDE --order ${ORDER:-index} --max-rows ${MAX_ROWS:-0} --shard ${SHARD:-0/1} --seed-rows $seeds \
+       --resume-rows $S/$tag.rows.json --out $out >> $S/$tag.s$STRIDE.log 2>&1; then
+    say "SCORE_RESULT $tag $($PY -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('klk %.4f top1 %.4f miss %.4f scored %d coverage %.4f complete %s rows %d/%d %.0fs' % (d['klk'], d['top1'], d['miss_mass'], d['scored'], d['coverage'], d['complete'], d['rows'], d['rows_total'], d['seconds']))" $out)"
+  else say "SCORE_FAIL $tag $(tail -n 2 $S/$tag.s$STRIDE.log | tr '\n' ' ' | cut -c1-240)"; fi
 done
 say "SCORE_ALL_DONE"

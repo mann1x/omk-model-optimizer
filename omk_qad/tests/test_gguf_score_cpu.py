@@ -114,3 +114,16 @@ def test_order_scored_takes_the_fullest_row_first_and_reports_coverage(tmp_path)
     assert lines[2].startswith("row 1/2 (1/2)") and "coverage 0.6667" in lines[2]  # row 0 holds 4 of the 6
     half = score(str(tmp_path / "x.gguf"), str(ev), str(exe), stride=2, **kw)
     assert abs(half["coverage"] - 4 / 6) < 1e-12
+
+
+def test_shards_split_the_rows_and_a_seeded_run_writes_the_complete_result(tmp_path):
+    exe, ev, n = _setup(tmp_path, reverse=True)
+    gg = str(tmp_path / "x.gguf")
+    kw = {"topk": K, "n_vocab": 16, "device": "", "log": lambda m: None}
+    fresh = score(gg, str(ev), str(exe), **kw)
+    files = [str(tmp_path / f"x.shard{i}.rows.json") for i in range(2)]
+    parts = [score(gg, str(ev), str(exe), shard=(i, 2), resume_rows=files[i], **kw) for i in range(2)]
+    assert [p["scored"] for p in parts] == [4, 2] and not parts[0]["complete"] and not parts[1]["complete"]
+    full = score(gg, str(ev), str(tmp_path / "no_such_binary"), seed_rows=files, **kw)  # nothing left to compute
+    assert full["complete"] and full["scored"] == n and abs(full["klk"] - fresh["klk"]) < 1e-12
+    assert full["families"] == fresh["families"]
