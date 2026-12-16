@@ -54,10 +54,12 @@ RECIPE=(--mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --llama-
 # 0.017 with the dense table = this model's run-to-run floor). 0.1 still stops a wrong model or cache (klk > 1).
 STUDENT=(--imatrix "$CACHE/imatrix.gguf" --imatrix-convention msq --ternary-method top:86 --latent-dtype fp16
          --export-only "" --ple-table "$TABLE" --gate 0.1)
+# --eval-every 200 (owner 2026-12-16; run1 started at 100 and was drained + resumed at step ~105): one eval of the 316
+# held-out windows takes ~14 min on two GPUs, 27 of them were ~6 h on top of the steps. Snapshots stay every 100.
 TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 --bs 1 --data-order cache --n-seq "$N_TRAIN"
        --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5 --min-lr 1e-7 --warmup 100 --beta1 0
        --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4 --ggml-refresh 4 --no-track-move
-       --eval-every 100 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep "$SNAPSHOT_KEEP" --background-save
+       --eval-every 200 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep "$SNAPSHOT_KEEP" --background-save
        --log-every 1 --allow-change accum dp --wandb-project "$WANDB_PROJECT" --wandb-name "$WANDB_NAME" --out "$OUT")
 CTL=("$PY" -m omk_qad.runctl)
 export PYTHONPATH=$OMK
