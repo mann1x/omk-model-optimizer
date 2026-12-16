@@ -59,6 +59,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_snapshot_cpu.py": ("qad", "runctl"),
     "test_ternary.py": ("ternary",),
     "test_ternary_fold_chunk.py": ("ternary",),
+    "test_ternary_serve_batch_cpu.py": ("ternary",),
     "test_bonsai_init_cpu.py": ("ternary", "qad"),  # bm-905 PrismML sign table + seeding from a ternary GGUF
     "test_fp_exact_seed_cpu.py": ("ternary", "qad"),  # bm-905 seeded fp params reproduce the file in the forward
     "test_layout_floors.py": ("layout",),

@@ -27,6 +27,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import math
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -76,6 +77,13 @@ GPU_TYPES = MODELOPT_TYPES | set(NATIVE_TYPES)  # encoded on the training device
 FLOAT_TYPES = {"F32", "F16", "BF16"}
 TERNARY_TYPES = {"PQ2_0", "PTQ1_0"}  # PrismML Bonsai 2 (omk_qad.ternary); the latent lives in the folded basis
 CHUNK_ELEMS = 64 * 2**20  # rows are encoded / updated in chunks of about this many values
+# Ternary latents: consecutive chunks of a segment (the experts of one tensor) are encoded and unfolded in one call of
+# about this many values. One chunk is one expert (~2M values, ~60 torch ops): 24k chunks a step made a full QAD spend
+# half of every step launching small kernels at 30-45 % GPU load (bm-930). The values served are the same bits.
+# 8M is the measured optimum on an RTX PRO 6000 (192 x 1024 x 2048: 0.137 s a tensor per chunk, 0.067 s at 8M, 0.085 s
+# at 16M, 0.139 s at 128M; cache hit 0.072 -> 0.032 s): larger calls only move more memory. 0 = one call per chunk
+# (the previous path).
+SERVE_BATCH_ELEMS = int(os.environ.get("OMK_QAD_SERVE_BATCH_ELEMS", 1 << 23))
 
 
 LLAMA_WEIGHT_TYPES: set[str] = set()  # ModelOpt types encoded with llama.cpp's per-value weights (--iq2-llama-weights)
@@ -175,6 +183,17 @@ class Codec:
             return _native(qtype).encode(qtype, x.float().contiguous(), importance)
         imat = None if importance is None else importance.detach().float().cpu().numpy()
         return self.ggml.quantize(int(self.qtype(qtype)), x.detach().float().cpu().numpy(), imat)
+
+    def encode_decode_ternary(self, x: torch.Tensor, ready: torch.Tensor | None, batch: int):
+        """(payload, served float32) of ``batch`` stacked row blocks ``x``: :meth:`encode` + :meth:`decode` per block.
+
+        ``ready``: the blocks' ``ternary.clamped_importance`` [batch, 1, cols // 128, 128] or None. The served values
+        come straight from the trits and scales that are packed (unpack is their exact inverse).
+        """
+        from .ternary import decode, pack, ternarize
+
+        trits, d = ternarize(x.float(), self.ternary_method, ready=ready, batch=batch)
+        return pack("PQ2_0", trits, d), decode(trits, d)
 
     def decode(self, qtype: str, packed, rows: int, cols: int, device, dtype=torch.float32) -> torch.Tensor:
         """Inverse of :meth:`encode`, as a [rows, cols] tensor on ``device``."""
@@ -397,6 +416,7 @@ class Latent:
         self._cache: dict[int, tuple] = {}  # chunk id -> (latent version, step encoded, payload)
         self.msq: torch.Tensor | None = None  # imatrix E[x^2] per expert [E, C] (set_imatrix)
         self._imp: dict = {}
+        self._imp_ready: dict = {}  # (segment, expert, rows) -> ternary.clamped_importance of that chunk
 
     def _init_folded(self) -> None:
         """Ternary weight: every row is in a ternary segment sharing one column order; store the folded latent."""
@@ -456,6 +476,8 @@ class Latent:
         if self.ctl.bypass:
             return self._to_model(w.to(dev)).to(dtype).reshape(self.shape)
         out = torch.empty(self.rows, self.cols, dtype=dtype, device=dev)
+        if SERVE_BATCH_ELEMS and not self.ctl.track_move:
+            return self._served_folded_batched(w, out, dtype).reshape(self.shape)
         k = 0
         for seg in self.segments:
             for rows, n, expert in seg.chunks:
@@ -472,6 +494,60 @@ class Latent:
                 out[rows] = self._to_model(d).to(dtype)
                 k += 1
         return out.reshape(self.shape)
+
+    @torch.no_grad()
+    def _served_folded_batched(self, w: torch.Tensor, out: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """:meth:`_served_folded` with consecutive chunks of a segment handled in one call (same bits, same cache).
+
+        A batch is a run of chunks with equal row counts, adjoining row slices and the same cache state (all to
+        encode, or all current), of at most SERVE_BATCH_ELEMS values.
+        """
+        dev, k, cap = self.dev, 0, max(1, SERVE_BATCH_ELEMS // self.cols)
+
+        def flush(seg: Segment, pend: list) -> None:
+            n, b = pend[0][2], len(pend)
+            rows = pend[0][1] if b == 1 else slice(pend[0][1].start, pend[-1][1].stop)
+            if pend[0][4] is None:
+                imps = [self._ready_importance(seg, e, n) for _, _, _, e, _ in pend]
+                ready = None if imps[0] is None else torch.stack(imps)[:, None]
+                payload, d = self.codec.encode_decode_ternary(w[rows].to(dev), ready, b)
+                for i, item in enumerate(pend):
+                    self._cache[item[0]] = (self.version, self.ctl.step, payload[i * n : (i + 1) * n])
+                self.ctl.stats["encodes"] += b
+            else:
+                packed = pend[0][4] if b == 1 else torch.cat([item[4] for item in pend])
+                d = self.codec.decode(seg.qtype, packed, b * n, self.cols, dev)
+            out[rows] = self._to_model(d).to(dtype)
+
+        for seg in self.segments:
+            pend: list = []
+            for rows, n, expert in seg.chunks:
+                hit = self._cache.get(k)
+                cur = hit[2] if hit is not None and hit[0] == self.version else None
+                if pend:
+                    last = pend[-1]
+                    joins = (isinstance(rows, slice) and isinstance(last[1], slice) and last[1].stop == rows.start
+                             and last[2] == n and (last[4] is None) == (cur is None) and (len(pend) + 1) * n <= cap)
+                    if not joins:
+                        flush(seg, pend)
+                        pend = []
+                pend.append((k, rows, n, expert, cur))
+                k += 1
+            if pend:
+                flush(seg, pend)
+        return out
+
+    def _ready_importance(self, seg: Segment, expert: int, n: int) -> torch.Tensor | None:
+        """``ternary.clamped_importance`` of one chunk (``n`` rows of ``expert``), kept until the imatrix changes."""
+        imp = self.importance(seg, expert)
+        if imp is None:
+            return None
+        key = (seg.gguf, expert, n)
+        if key not in self._imp_ready:
+            from .ternary import clamped_importance
+
+            self._imp_ready[key] = clamped_importance(imp, n, self.cols, self.dev)
+        return self._imp_ready[key]
 
     @torch.no_grad()
     def _track_move(self, qtype: str, old, new, d_new: torch.Tensor) -> None:
@@ -496,7 +572,7 @@ class Latent:
             raise ValueError(f"{self.name}: a folded-basis imatrix for a model-basis latent")
         if self.basis is not None and not folded:
             msq = None
-        self.msq, self._imp, self._cache = msq, {}, {}
+        self.msq, self._imp, self._imp_ready, self._cache = msq, {}, {}, {}
 
     def importance(self, seg: Segment, expert: int) -> torch.Tensor | None:
         """Encoder importance for one expert's rows of ``seg`` (columns in GGUF order)."""

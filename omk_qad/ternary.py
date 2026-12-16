@@ -54,19 +54,37 @@ def _snap_bf16(x: torch.Tensor) -> torch.Tensor:
     return x.to(torch.bfloat16).float()  # round-to-nearest-even, as PrismML's snap
 
 
+def clamped_importance(importance: torch.Tensor, rows: int, n: int, device=None) -> torch.Tensor:
+    """The floored importance :func:`ternarize` weighs a [rows, n] block with, as [n // 128, 128].
+
+    The floor is a share of the mean over the block as ``ternarize`` always took it (the vector expanded to ``rows``
+    rows), so a caller that keeps this per block and passes it back as ``ready`` gets the same bits.
+    """
+    imp = importance.detach().float().to(device).reshape(1, n // G, G).expand(rows, n // G, G)
+    return imp.clamp_min(IMPORTANCE_FLOOR * float(imp.mean().clamp_min(torch.finfo(torch.float32).tiny)))[0].clone()
+
+
 def ternarize(x: torch.Tensor, method: str = "top:86", importance: torch.Tensor | None = None,
-              scale: str = "fp16") -> tuple[torch.Tensor, torch.Tensor]:
-    """``x`` [rows, n] -> (trits int8 [rows, n], d float32 [rows, n // 128]; d is an fp16 value)."""
+              scale: str = "fp16", ready: torch.Tensor | None = None, batch: int = 1
+              ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x`` [rows, n] -> (trits int8 [rows, n], d float32 [rows, n // 128]; d is an fp16 value).
+
+    ``batch`` > 1: ``x`` holds ``batch`` equal blocks of rows, each with its own importance; ``ready`` is then their
+    :func:`clamped_importance` stacked as [batch, 1, n // 128, 128] (None = unweighted). Every 128-group is solved
+    alone, so the result is the blocks' separate results, concatenated.
+    """
     rows, n = x.shape
     if n % G:
         raise ValueError(f"row length {n} is not a multiple of {G}")
-    w = x.detach().float().reshape(rows, n // G, G)
+    if importance is not None and (ready is not None or batch != 1):
+        raise ValueError("ternarize: importance (one block) or ready + batch (stacked blocks), not both")
+    if rows % batch:
+        raise ValueError(f"{rows} rows are not {batch} equal blocks")
+    w = x.detach().float().reshape(batch, rows // batch, n // G, G)
     a = w.abs()
-    if importance is None:
-        imp = torch.ones_like(a)
-    else:
-        imp = importance.detach().float().to(w.device).reshape(1, n // G, G).expand_as(w)
-        imp = imp.clamp_min(IMPORTANCE_FLOOR * float(imp.mean().clamp_min(torch.finfo(torch.float32).tiny)))
+    if importance is not None:
+        ready = clamped_importance(importance, rows, n, w.device)[None, None]
+    imp = torch.ones_like(a) if ready is None else ready.to(w.device).expand_as(w)
     kind, *arg = method.split(":")
     if kind == "top":
         k = int(arg[0])
@@ -91,7 +109,7 @@ def ternarize(x: torch.Tensor, method: str = "top:86", importance: torch.Tensor 
     d = d.half().float()
     trits = (torch.sign(w) * m).to(torch.int8)
     trits[d == 0] = 0  # a zero scale decodes to zeros; keep the trits consistent with what the packer writes
-    return trits.reshape(rows, n), d
+    return trits.reshape(rows, n), d.reshape(rows, n // G)
 
 
 def decode(trits: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
