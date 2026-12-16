@@ -3,7 +3,8 @@
 """CPU tests of omk_qad.gguf_score against a fake ``llama_topk`` (the real pipe protocol, a fixed distribution).
 
 A student equal to the teacher scores klk ~ 0 / top1 1; a teacher whose order is reversed scores top1 0 and the
-closed-form KL; only positions predicting a role > 0 token are scored; --expect-scored refuses a mismatch.
+closed-form KL; only positions predicting a role > 0 token are scored; --expect-scored refuses a mismatch;
+--resume-rows reuses finished rows across strides and refuses another GGUF's rows.
 """
 
 import json
@@ -13,6 +14,7 @@ import sys
 import textwrap
 
 import numpy as np
+import pytest
 import torch
 
 from omk_qad.gguf_score import score
@@ -84,3 +86,19 @@ def test_cli_refuses_a_scored_mismatch(tmp_path):
     assert json.loads(out.read_text())["scored"] == n
     p = subprocess.run([*cli, "--expect-scored", str(n + 1)], capture_output=True, text=True, check=False)
     assert p.returncode != 0 and "SCORED_MISMATCH" in p.stderr
+
+
+def test_resume_rows_reuses_finished_rows_and_extends_a_subset(tmp_path):
+    exe, ev, n = _setup(tmp_path, reverse=True)
+    gg, rr, lines = str(tmp_path / "x.gguf"), str(tmp_path / "x.rows.json"), []
+    kw = {"topk": K, "n_vocab": 16, "device": "", "log": lines.append, "resume_rows": rr}
+    sub = score(gg, str(ev), str(exe), stride=2, **kw)
+    assert sub["rows"] == 1 and sub["rows_resumed"] == 0 and sub["scored"] == 4 and len(lines) == 1
+    full = score(gg, str(ev), str(exe), **kw)
+    fresh = score(gg, str(ev), str(exe), topk=K, n_vocab=16, device="", log=lambda m: None)
+    assert full["rows_resumed"] == 1 and len(lines) == 2 and full["scored"] == n == fresh["scored"]
+    assert abs(full["klk"] - fresh["klk"]) < 1e-12 and full["families"] == fresh["families"]
+    again = score(gg, str(ev), str(tmp_path / "no_such_binary"), **kw)  # all rows kept: the engine is not started
+    assert again["rows_resumed"] == 2 and abs(again["klk"] - fresh["klk"]) < 1e-12 and len(lines) == 2
+    with pytest.raises(SystemExit, match="RESUME_MISMATCH"):
+        score(str(tmp_path / "y.gguf"), str(ev), str(exe), **kw)

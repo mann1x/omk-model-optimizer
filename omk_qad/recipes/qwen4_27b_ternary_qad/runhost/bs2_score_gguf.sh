@@ -6,7 +6,8 @@
 #   DEVICE  cpu (both GPUs train; use a STRIDE, e.g. 10 = 32 windows) | cuda:N (full set: STRIDE 1)
 # Engine: llama_topk built against llama.cpp b12386 (qwen4exp) = $BIN; build it with `bs2_score_gguf.sh build`.
 # Results: $S/<NAME>.s<STRIDE>.json, log $S/score.log. Markers SCORE_START / SCORE_RESULT / SCORE_FAIL / SCORE_ALL_DONE.
-# A result that exists is kept (resume = run again).
+# A result that exists is kept. Every finished window is kept in $S/<NAME>.rows.json: stop = SIGTERM the process group,
+# resume = run again; a later run at a smaller STRIDE (or 1 = full set) reuses the windows already scored.
 set -uo pipefail
 OMK=${OMK:?path of the omk-model-optimizer tree}; Q=/mnt/sdc/ml/qwen4; S=$Q/gguf_score; mkdir -p $S
 LC=/mnt/sdc/ml/llama.cpp-b12386; BIN=$S/llama_topk_b12386; PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python
@@ -28,7 +29,8 @@ for pair in "$@"; do
   [ -s $out ] && { say "SCORE_SKIP $n (result exists)"; continue; }
   [ -s "$f" ] || { say "SCORE_FAIL $n no file $f"; continue; }
   if nice -n 5 taskset -c $CORES $PY -W ignore -m omk_qad.gguf_score --gguf "$f" --eval $EVAL --bin $BIN --n-vocab 248320 \
-       --device "$DEV" --ngl $NGL --threads $THREADS --stride $STRIDE --out $out > $S/$n.s$STRIDE.log 2>&1; then
+       --device "$DEV" --ngl $NGL --threads $THREADS --stride $STRIDE --resume-rows $S/$n.rows.json --out $out \
+       >> $S/$n.s$STRIDE.log 2>&1; then
     say "SCORE_RESULT $n $($PY -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('klk %.4f top1 %.4f miss %.4f scored %d rows %d/%d %.0fs' % (d['klk'], d['top1'], d['miss_mass'], d['scored'], d['rows'], d['rows_total'], d['seconds']))" $out)"
   else say "SCORE_FAIL $n $(tail -n 2 $S/$n.s$STRIDE.log | tr '\n' ' ' | cut -c1-240)"; fi
 done

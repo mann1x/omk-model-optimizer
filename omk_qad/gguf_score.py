@@ -19,6 +19,8 @@ dadb2c843d15b7ae) that scored every v6 / Gemma GGUF so far (bm-921, owner 2026-1
 
 ``--stride S`` scores rows 0, S, 2S, ... only (a subset for a slow engine, e.g. CPU while the GPUs train): the result
 names the rows, and two files are comparable only at the same stride. ``--ngl 0 --device cpu`` runs libllama on CPU.
+``--resume-rows F`` keeps each row's sums in F after every row: a stopped run continues from its last finished row, and
+a later run at a smaller stride (or the full set) reuses the rows already scored.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 
 import numpy as np
@@ -36,53 +39,76 @@ from .runctl import atomic_json
 
 
 def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 262144, device: str = "cuda:0",
-          log=print, stride: int = 1, ngl: int = 999, threads: int = 16) -> dict:
+          log=print, stride: int = 1, ngl: int = 999, threads: int = 16, resume_rows: str = "") -> dict:
     """Return klk / top1 / miss_mass of ``gguf`` on ``eval_pt`` (overall and per family), on every ``stride``-th row."""
     ev = torch.load(eval_pt, weights_only=False)
     x_all, role_all, ti_all, tv_all = ev["x"], ev["role"], ev["idx"], ev["val"]
     fams, fam_of = ev["families"], ev["family"].tolist()
     n_rows, seq = x_all.shape
     rows = list(range(0, n_rows, max(1, stride)))
-    g = GGUFTeacher(gguf, seq + 8, topk, n_vocab, binary, ngl=ngl, threads=threads, device=device)
+    ident = {"gguf": gguf, "gguf_bytes": os.path.getsize(gguf) if os.path.exists(gguf) else 0, "eval": eval_pt,
+             "eval_rows": n_rows, "seq": seq, "topk": topk}
+    state = {"identity": ident, "rows": {}}
+    if resume_rows and os.path.exists(resume_rows):
+        with open(resume_rows) as fh:
+            state = json.load(fh)
+        if state["identity"] != ident:
+            raise SystemExit(f"GGUF_SCORE RESUME_MISMATCH {resume_rows}: {state['identity']} != {ident}")
+    kept = sum(str(r) in state["rows"] for r in rows)
     acc = [{"n": 0, "top1": 0.0, "klk": 0.0, "miss": 0.0} for _ in fams]
+
+    def add(r: int) -> None:
+        for key, v in state["rows"][str(r)].items():
+            acc[fam_of[r]][key] += v
+
+    g = None
     t0 = time.time()
     try:
         for k, r in enumerate(rows):
+            if str(r) in state["rows"]:
+                add(r)
+                continue
             x = x_all[r : r + 1].long()
             role = role_all[r].long()
             want = (role[1:] > 0)[None]  # roles 1..4 (anchor as teacher)
-            if not want.any():
-                continue
-            gi, gv, _ = g(x, want)
-            gi = np.asarray(gi[0])
-            gv = np.asarray(gv[0].float() if torch.is_tensor(gv) else gv[0], np.float32)
-            ti, tv = ti_all[r].numpy(), tv_all[r].float().numpy()
-            f = acc[fam_of[r]]
-            for p in np.nonzero(want[0].numpy())[0]:
-                s = dict(zip(gi[p].tolist(), gv[p].tolist(), strict=True))
-                floor = gv[p, -1]
-                lps = np.array([s.get(int(t), floor) for t in ti[p]], np.float64)
-                miss = np.array([int(t) not in s for t in ti[p]])
-                lpt = tv[p].astype(np.float64)
-                pt = np.exp(lpt)
-                pt_rest = max(0.0, 1.0 - pt.sum())
-                ps_rest = max(1e-12, 1.0 - np.exp(lps).sum())
-                kl = float((pt * (lpt - lps)).sum() + (pt_rest * math.log(pt_rest) if pt_rest > 0 else 0.0)
-                           - pt_rest * math.log(ps_rest))
-                f["n"] += 1
-                f["top1"] += float(gi[p, 0] == ti[p, 0])
-                f["klk"] += kl
-                f["miss"] += float((pt * miss).sum())
+            f = {"n": 0, "top1": 0.0, "klk": 0.0, "miss": 0.0}
+            if want.any():
+                if g is None:
+                    g = GGUFTeacher(gguf, seq + 8, topk, n_vocab, binary, ngl=ngl, threads=threads, device=device)
+                gi, gv, _ = g(x, want)
+                gi = np.asarray(gi[0])
+                gv = np.asarray(gv[0].float() if torch.is_tensor(gv) else gv[0], np.float32)
+                ti, tv = ti_all[r].numpy(), tv_all[r].float().numpy()
+                for p in np.nonzero(want[0].numpy())[0]:
+                    s = dict(zip(gi[p].tolist(), gv[p].tolist(), strict=True))
+                    floor = gv[p, -1]
+                    lps = np.array([s.get(int(t), floor) for t in ti[p]], np.float64)
+                    miss = np.array([int(t) not in s for t in ti[p]])
+                    lpt = tv[p].astype(np.float64)
+                    pt = np.exp(lpt)
+                    pt_rest = max(0.0, 1.0 - pt.sum())
+                    ps_rest = max(1e-12, 1.0 - np.exp(lps).sum())
+                    kl = float((pt * (lpt - lps)).sum() + (pt_rest * math.log(pt_rest) if pt_rest > 0 else 0.0)
+                               - pt_rest * math.log(ps_rest))
+                    f["n"] += 1
+                    f["top1"] += float(gi[p, 0] == ti[p, 0])
+                    f["klk"] += kl
+                    f["miss"] += float((pt * miss).sum())
+            state["rows"][str(r)] = f
+            add(r)
+            if resume_rows:
+                atomic_json(resume_rows, state)
             done = sum(v["n"] for v in acc)
             run_klk = sum(v["klk"] for v in acc) / max(done, 1)
             run_top1 = sum(v["top1"] for v in acc) / max(done, 1)
             log(f"row {r + 1}/{n_rows} ({k + 1}/{len(rows)}) {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s"
                 f" running klk {run_klk:.4f} top1 {run_top1:.4f}")
     finally:
-        g.close()
+        if g is not None:
+            g.close()
     n = sum(v["n"] for v in acc)
     return {"gguf": gguf, "eval": eval_pt, "topk": topk, "scored": n, "stride": stride, "rows": len(rows),
-            "rows_total": n_rows, "ngl": ngl, "seconds": round(time.time() - t0, 1),
+            "rows_total": n_rows, "rows_resumed": kept, "ngl": ngl, "seconds": round(time.time() - t0, 1),
             "klk": sum(v["klk"] for v in acc) / n, "top1": sum(v["top1"] for v in acc) / n,
             "miss_mass": sum(v["miss"] for v in acc) / n,
             "families": {nm: {"n": v["n"], "klk": v["klk"] / v["n"], "top1": v["top1"] / v["n"],
@@ -103,10 +129,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--stride", type=int, default=1, help="score every STRIDE-th row of the eval set (1 = all)")
     ap.add_argument("--ngl", type=int, default=999, help="GPU layers of the engine (0 with --device cpu = CPU)")
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--resume-rows", default="", help="per-row sums, written after every row and reused on the next "
+                    "run of the same GGUF + eval set at any stride (a stopped run continues; a subset extends)")
     ap.add_argument("--out", default="", help="result json (written atomically)")
     a = ap.parse_args(argv)
     res = score(a.gguf, a.eval, a.bin, a.topk, a.n_vocab, a.device, log=lambda m: print(m, flush=True),
-                stride=a.stride, ngl=a.ngl, threads=a.threads)
+                stride=a.stride, ngl=a.ngl, threads=a.threads, resume_rows=a.resume_rows)
     print(json.dumps(res, indent=1))
     if a.out:
         atomic_json(a.out, res)
