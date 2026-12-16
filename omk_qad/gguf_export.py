@@ -47,8 +47,8 @@ def converter_model_dir(model_dir: Path, stage: Path) -> Path:
 
     Qwen4 keeps the standard tokenizer files (tokenizer.json, vocab.json, merges.txt, ...) in ``tokenizer-compat/``;
     its root holds the vendor's own tokenizer, which the converter cannot hash. For such a model ``stage`` becomes a
-    view of the model: the root's config files plus the ``tokenizer-compat/`` files, as symlinks. Weights are never
-    read through it (the converter gets its tensors from the caller). Any other model: ``model_dir`` itself.
+    view of the model: the root's config and weight files plus the ``tokenizer-compat/`` files, as symlinks. Any
+    other model: ``model_dir`` itself.
     """
     model_dir = Path(model_dir)
     compat = model_dir / "tokenizer-compat"
@@ -56,7 +56,8 @@ def converter_model_dir(model_dir: Path, stage: Path) -> Path:
         return model_dir
     stage = Path(stage)
     stage.mkdir(parents=True, exist_ok=True)
-    links = {f.name: f for f in model_dir.glob("*.json") if not f.name.startswith(("tokenizer", "model.safetensors"))}
+    links = {f.name: f for pat in ("*.json", "*.safetensors") for f in model_dir.glob(pat)
+             if not f.name.startswith("tokenizer")}
     links.update({f.name: f for f in compat.iterdir() if f.is_file()})
     for name, target in links.items():
         link = stage / name

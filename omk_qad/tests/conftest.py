@@ -78,6 +78,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_gguf_eog_cpu.py": ("gguf", "qad"),
     "test_gguf_teacher_cpu.py": ("gguf",),
     "test_qwen4_tiny_cpu.py": ("qwen4",),  # bm-926 Qwen4 MoE: tiny checkpoint layout + loader (skips without qwen4_moe)
+    "test_qwen4_e2e_cpu.py": ("qwen4",),  # windows -> cache -> QAD steps -> ternary GGUF with the n-gram table
     "test_recovery_cpu.py": ("recovery",),
     "test_ids_corpus_cpu.py": ("recovery", "rollouts"),
     "test_ids_trajectory_cpu.py": ("recovery", "rollouts"),

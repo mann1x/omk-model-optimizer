@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from .fakequant import FLOAT_TYPES, TERNARY_TYPES, Codec
-from .gguf_export import _import_llama_cpp
+from .gguf_export import _import_llama_cpp, converter_model_dir
 from .imatrix import mean_sq
 
 log = logging.getLogger("omk_qad.qad_export")
@@ -202,6 +202,36 @@ def stamp_imatrix_kv(writer, imatrix: dict | None, gguf) -> dict | None:
     return kv
 
 
+PLE_GGUF_NAME = "per_layer_token_embd.weight"
+
+
+def _add_ple_table(model, targets: dict, real_add, codec, gguf, report: dict) -> dict[str, tuple[str, str]]:
+    """Write Qwen4's n-gram table (a :class:`omk_qad.ple_table.TernaryRows`) as one ternary tensor, unfolded.
+
+    Its type is the layout's ternary type (PTQ1_0 when the layout has none or more than one). Returns
+    ``{gguf name: (type, sha256 of the bytes)}`` for the read-back check; ``{}`` for a model without such a table.
+    """
+    from .ple_table import FrozenRows, TernaryRows, table_modules
+    from .ternary import register_gguf_types
+
+    tables = {n: getattr(p, a) for n, (p, a) in table_modules(model).items()}
+    tables = {n: m for n, m in tables.items() if isinstance(m, (FrozenRows, TernaryRows))}
+    if not tables:
+        return {}
+    if len(tables) > 1 or not all(isinstance(m, TernaryRows) for m in tables.values()):
+        raise SystemExit(f"export: {sorted(tables)} must be one per-row ternary table (--ple-table tern or a file); "
+                         "a dense host table or several tables have no GGUF form here")
+    (src, table), = tables.items()
+    kinds = {t["type"] for t in targets.values() if t["type"] in TERNARY_TYPES}
+    fmt = kinds.pop() if len(kinds) == 1 else "PTQ1_0"
+    register_gguf_types(gguf)
+    raw = table.gguf_rows(fmt).numpy()
+    real_add(PLE_GGUF_NAME, raw, raw_dtype=codec.qtype(fmt))
+    report["tensors"][PLE_GGUF_NAME] = {"type": fmt, "how": "ple-table", "src": src + ".weight", "folded": False}
+    report["ple_table"] = {"type": fmt, "rows": int(raw.shape[0]), "bytes": int(raw.nbytes)}
+    return {PLE_GGUF_NAME: (fmt, hashlib.sha256(np.ascontiguousarray(raw).tobytes()).hexdigest())}
+
+
 def converter_names(base_cls, model_dir: Path, gguf, no_mtp: bool) -> set[str]:
     """GGUF tensor names llama.cpp's converter writes for the checkpoint on disk (lazy mode: names, no data)."""
     import os
@@ -293,8 +323,9 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
 
     def tensor_of(name):
         last_src[0] = name
-        if name in buffers:
-            return buffers[name].detach().to("cpu", torch.float32)
+        if name in buffers:  # integer buffers keep their type (Qwen4's int64 PLE hash constants are GGUF metadata)
+            b = buffers[name].detach().to("cpu")
+            return b if not b.is_floating_point() else b.to(torch.float32)
         if name in folded:  # a ternary latent is stored folded: the converter must see the model's basis
             return folded[name].model_weight().to("cpu", torch.float32)
         return named[name].detach().to("cpu", torch.float32)
@@ -323,7 +354,11 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
             finally:
                 ModelBase.index_tensors = real
 
-    conv = LiveModel(model_dir, gguf.LlamaFileType.ALL_F32, out, eager=True)
+    import tempfile
+
+    stage = tempfile.TemporaryDirectory(prefix="omk_conv_")  # symlinks only (Qwen4: tokenizer-compat as the root)
+    conv_dir = converter_model_dir(model_dir, Path(stage.name))
+    conv = LiveModel(conv_dir, gguf.LlamaFileType.ALL_F32, out, eager=True)
     from . import gguf_eog
 
     eog_stamped = gguf_eog.install(conv, gguf)  # Gemma 4: eos <turn|> / eot <eos>, not the converter's eos 1
@@ -355,6 +390,10 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
             src = (exact_fp or {}).get(name)
             if src is not None:
                 data, how = _exact_float(name, t["type"], data, src), "seed-exact"
+            if t["type"] == "F16" and data.dtype == np.float32:
+                # planned F16 from a float32 converter pass (llama-quantize's fallback for a row width no block
+                # type takes, e.g. Qwen4's ple_conv1d [1024, 1, 4]): write what the plan says, raw_dtype with it
+                data, raw_dtype = data.astype(np.float16), None
             real_add(name, data, raw_shape=raw_shape, raw_dtype=raw_dtype, tensor_endianess=tensor_endianess)
             expected[name] = _float_sha(data, t["type"])
             report["tensors"][name] = {"type": t["type"], "how": how}
@@ -395,12 +434,13 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     if ternary:
         report["prism_hadamard"] = _prism_kv(writer, targets, layout["hadamard_block"],
                                              bool((layout.get("hadamard_signs") or {}).get("gdn_v_grouped")))
+    ple_raw_sha = _add_ple_table(model, targets, real_add, codec, gguf, report)
     conv.write()
     log.info("written %s in %.1fs", out, time.time() - t0)
 
     # the GGUF must hold exactly the tensors a plain conversion of the source checkpoint holds: a source weight
     # that never reaches the GGUF is invisible to the tensor verify below (it checks what was written)
-    plain = converter_names(base_cls, model_dir, gguf, LiveModel.no_mtp)
+    plain = converter_names(base_cls, conv_dir, gguf, LiveModel.no_mtp)
     written = set(report["tensors"])
     not_exported, not_in_source = sorted(plain - written), sorted(written - plain)
     eog = gguf_eog.check(out, gguf)
@@ -422,6 +462,14 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     bad, wrong_type, checked = [], [], 0
     for t in reader.tensors:
         if t.name in from_buffers:
+            continue
+        if t.name in ple_raw_sha:  # the n-gram table: checked by its bytes (decoding 20B weights is not needed)
+            fmt, sha = ple_raw_sha[t.name]
+            if t.tensor_type.name != fmt:
+                wrong_type.append(f"{t.name}: {t.tensor_type.name} != {fmt}")
+            checked += 1
+            if hashlib.sha256(np.ascontiguousarray(t.data).tobytes()).hexdigest() != sha:
+                bad.append(t.name)
             continue
         planned = targets[t.name]["type"]
         if t.tensor_type.name != planned:

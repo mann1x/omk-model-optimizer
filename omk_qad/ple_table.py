@@ -116,6 +116,23 @@ class TernaryRows(nn.Module):
         trits = self.lut[self.packed[ids].long()].flatten(-2)
         return (trits.to(torch.float32) * self.scale[ids].to(torch.float32).unsqueeze(-1)).to(self.out_dtype)
 
+    def gguf_rows(self, fmt: str, chunk: int = 1 << 20) -> "torch.Tensor":
+        """The table as GGUF ``PQ2_0`` / ``PTQ1_0`` bytes, uint8 [rows, block bytes]: one 128-wide group per row.
+
+        Both formats hold one fp16 scale per 128 weights, so a 128-wide row is exactly one block: the same trits and
+        the same scale, unfolded (no Hadamard basis; a row is looked up, never multiplied by an activation).
+        """
+        from .ternary import BLOCK_BYTES, G
+        from .ternary import pack as gguf_pack
+
+        if self.embedding_dim != G:
+            raise SystemExit(f"a {self.embedding_dim}-wide table row is not one {G}-weight ternary block")
+        out = torch.empty(self.num_embeddings, BLOCK_BYTES[fmt], dtype=torch.uint8)
+        for i in range(0, self.num_embeddings, chunk):
+            trits = self.lut[self.packed[i:i + chunk].long()].flatten(-2)
+            out[i:i + chunk] = gguf_pack(fmt, trits, self.scale[i:i + chunk].float().unsqueeze(1)).cpu()
+        return out
+
     @classmethod
     def from_dense(cls, weight: torch.Tensor, dtype: torch.dtype = torch.bfloat16, chunk: int = 1 << 20,
                    device: str | torch.device | None = None) -> tuple["TernaryRows", float]:
