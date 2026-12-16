@@ -11,6 +11,11 @@ Every weight of an HF causal LM is put in one class by STRUCTURE, not by a per-a
   attention       nn.Linear under a module whose class name contains "Attention" (softmax attention)
   linear_attn     nn.Linear under GatedDeltaNet / linear-attention / Mamba-style mixers
   small_proj      any nn.Linear with out_features < SMALL_OUT (gated-delta a/b, shared_expert_gate, ...)
+  indexer         Qwen4: the sparse-attention indexer's projections (under a module named "indexer"); they pick which
+                  keys an indexed-attention layer attends to and get no gradient from a distillation loss
+  hyper_conn      Qwen4: hyper-connection mixers (modules named "*hyper_connection*": up / down / inject weights)
+  ple             Qwen4: the per-layer n-gram embedding block (under a module named "ple": key / value projections,
+                  its conv, and the n-gram table itself, which no trainer path touches: see omk_qad.layout.ple_tables)
   embedding       model.get_input_embeddings()
   lm_head         model.get_output_embeddings()
   other           anything else; reported loudly, never silently quantized
@@ -62,6 +67,9 @@ DEFAULT_POLICY = {
     "attention": "q8_0",
     "linear_attn": "q8_0",
     "small_proj": "none",
+    "indexer": "none",
+    "hyper_conn": "none",
+    "ple": "none",
     "router": "none",
     "embedding": "q8_0",  # applied at GGUF export (ModelOpt does not fake-quant nn.Embedding)
     "lm_head": "q8_0",
@@ -70,6 +78,18 @@ DEFAULT_POLICY = {
 }
 EXPORT_ONLY = {"embedding"}
 LINEAR_ATTN_HINTS = ("gateddelta", "linearattention", "linear_attn", "mamba", "mixer", "ssm")
+
+
+def _named_class(path: str) -> str | None:
+    """The class a module path names outright (Qwen4's indexer / hyper-connection / PLE blocks), else None."""
+    segs = path.split(".")
+    if "indexer" in segs:
+        return "indexer"
+    if any("hyper_connection" in seg for seg in segs):
+        return "hyper_conn"
+    if "ple" in segs:
+        return "ple"
+    return None
 
 
 @dataclass
@@ -186,6 +206,8 @@ def classify_model(model: nn.Module) -> Census:
             cls = "routed_experts"
         elif m.out_features in (moe_blocks.get(parent), moe_blocks.get(grand)):  # Gemma-4: <layer>.router.proj
             cls = "router"
+        elif _named_class(n):
+            cls = _named_class(n)
         elif m.out_features < SMALL_OUT:
             cls = "small_proj"
         elif any(seg.startswith("shared_expert") for seg in n.split(".")):
@@ -217,6 +239,7 @@ def classify_model(model: nn.Module) -> Census:
             parent = n.rsplit(".", 1)[0] if "." in n else ""
             is_router = n in moe_blocks or (parent in moe_blocks and t.shape[0] == moe_blocks[parent])
             cls = "router" if is_router and t.ndim == 2 and t.shape[0] in moe_blocks.values() else "other"
+            cls = _named_class(n) or cls
             kind = "conv" if "conv" in type(m).__name__.lower() else "param"
             census.entries.append(Entry(f"{n}.{pn}" if n else pn, cls, kind, t.numel(), int(t.shape[-1])))
     if vec_params:

@@ -42,6 +42,30 @@ GGML_ALGO = {
 }
 
 
+def converter_model_dir(model_dir: Path, stage: Path) -> Path:
+    """The directory llama.cpp's converter should read config and vocabulary from.
+
+    Qwen4 keeps the standard tokenizer files (tokenizer.json, vocab.json, merges.txt, ...) in ``tokenizer-compat/``;
+    its root holds the vendor's own tokenizer, which the converter cannot hash. For such a model ``stage`` becomes a
+    view of the model: the root's config files plus the ``tokenizer-compat/`` files, as symlinks. Weights are never
+    read through it (the converter gets its tensors from the caller). Any other model: ``model_dir`` itself.
+    """
+    model_dir = Path(model_dir)
+    compat = model_dir / "tokenizer-compat"
+    if not (compat / "tokenizer.json").exists() or (model_dir / "tokenizer.json").exists():
+        return model_dir
+    stage = Path(stage)
+    stage.mkdir(parents=True, exist_ok=True)
+    links = {f.name: f for f in model_dir.glob("*.json") if not f.name.startswith(("tokenizer", "model.safetensors"))}
+    links.update({f.name: f for f in compat.iterdir() if f.is_file()})
+    for name, target in links.items():
+        link = stage / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target.resolve())
+    return stage
+
+
 def _import_llama_cpp(llama_cpp: Path):
     """Import the converter and gguf-py from the llama.cpp tree (never a pip gguf: they must match)."""
     for p in (str(llama_cpp / "gguf-py"), str(llama_cpp)):
@@ -53,7 +77,17 @@ def _import_llama_cpp(llama_cpp: Path):
     from conversion import get_model_architecture, get_model_class
     from conversion.base import ModelType
 
-    return gguf, get_model_architecture, get_model_class, ModelType.TEXT
+    def model_class(arch: str):
+        # Qwen4-35B-A3B's config names transformers' classes (Qwen4MoeFor*); converters up to at least b12386
+        # register the architecture under its earlier name (Qwen4ExpFor*). Same tensors, same GGUF arch qwen4exp.
+        try:
+            return get_model_class(arch)
+        except NotImplementedError:
+            if arch.startswith("Qwen4Moe"):
+                return get_model_class("Qwen4Exp" + arch[len("Qwen4Moe"):])
+            raise
+
+    return gguf, get_model_architecture, model_class, ModelType.TEXT
 
 
 class RowIndex:

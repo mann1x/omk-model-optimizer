@@ -34,6 +34,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -41,7 +42,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .gguf_export import _import_llama_cpp
+from .gguf_export import _import_llama_cpp, converter_model_dir
 
 log = logging.getLogger("omk_qad.layout")
 
@@ -155,6 +156,39 @@ def param_classes(model) -> dict[str, str]:
     return out
 
 
+# Qwen4's PLE block: the n-gram table (160M rows x 128 in the 35B: a pure row lookup, 41 GB in bf16) never goes
+# through the converter probes or the main GGUF. The runtime loads it from its own file; omk_qad.ple_table writes
+# that file. The block's int64 hash constants are GGUF metadata: the converter reads them from the checkpoint.
+PLE_TABLE_SUFFIX = ".ple_embedding.ngram_embedding.weight"
+PLE_CONSTANTS = (
+    "ple_embedding.layer_multipliers",
+    "ple_embedding.ngram_heads_offsets",
+    "ple_embedding.ngram_heads_vocab_sizes",
+)
+
+
+def ple_tables(names) -> list[str]:
+    """The n-gram table parameters among ``names`` (Qwen4; none for other models)."""
+    return [n for n in names if n.endswith(PLE_TABLE_SUFFIX)]
+
+
+def ple_constants(model_dir: Path) -> dict[str, torch.Tensor]:
+    """{text-model buffer name: int64 tensor} of the PLE hash constants, read from the checkpoint."""
+    from safetensors import safe_open
+
+    from .recovery import checkpoint_keys
+
+    out = {}
+    for key, fname in checkpoint_keys(Path(model_dir)).items():
+        if key.endswith(PLE_CONSTANTS) and key.startswith("model."):
+            with safe_open(str(Path(model_dir) / fname), "pt") as f:
+                value = f.get_tensor(key)
+            if value.dtype != torch.int64:
+                raise SystemExit(f"{model_dir}: {key} is {value.dtype}, the PLE hash constants must be int64")
+            out[key.replace("model.language_model.", "model.", 1)] = value
+    return out
+
+
 def _rows_cols(shape: tuple[int, ...]) -> tuple[int, int]:
     if len(shape) == 0:
         return 1, 1
@@ -181,6 +215,8 @@ def _converter_pass(
     hparams = json.loads((model_dir / "config.json").read_text())
     base_cls = get_model_class(get_model_architecture(hparams, text_type))
     names = list(params)
+    tables = set(ple_tables(names))
+    constants = ple_constants(model_dir) if tables else {}
 
     class ProbeModel(base_cls):  # type: ignore[misc, valid-type]
         model_arch = base_cls.model_arch
@@ -200,8 +236,14 @@ def _converter_pass(
                 del remote_hf_model_id
                 out = {}
                 for sid, name in enumerate(names):
+                    if name in tables:  # never built (see PLE_TABLE_SUFFIX); source ids keep their positions
+                        continue
                     gen = lambda name=name, sid=sid: _probe(params[name], kind, sid)  # noqa: E731
                     item = model_self.filter_tensors((name, gen))
+                    if item:
+                        out[item[0]] = item[1]
+                for name, value in constants.items():  # exact int64: the converter stores them as metadata
+                    item = model_self.filter_tensors((name, lambda value=value: value))
                     if item:
                         out[item[0]] = item[1]
                 return out
@@ -213,8 +255,12 @@ def _converter_pass(
             finally:
                 ModelBase.index_tensors = real
 
-    model = ProbeModel(model_dir, gguf.LlamaFileType.ALL_F32, sparse_out or Path("/dev/null"), eager=True)
+    stage = tempfile.TemporaryDirectory(prefix="omk_conv_")  # symlinks only (Qwen4: tokenizer-compat as the root)
+    conv_dir = converter_model_dir(model_dir, Path(stage.name))
+    model = ProbeModel(conv_dir, gguf.LlamaFileType.ALL_F32, sparse_out or Path("/dev/null"), eager=True)
     writer = model.gguf_writer
+    if tables:  # the row width is metadata the converter takes from the shards it did not see
+        model._ple_row_dim = int(params[next(iter(tables))][-1])
 
     def add_tensor(name, tensor, raw_shape=None, raw_dtype=None, tensor_endianess=None):
         del raw_shape, tensor_endianess
