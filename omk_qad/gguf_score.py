@@ -42,7 +42,7 @@ from .runctl import atomic_json
 
 def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 262144, device: str = "cuda:0",
           log=print, stride: int = 1, ngl: int = 999, threads: int = 16, resume_rows: str = "",
-          order: str = "index") -> dict:
+          order: str = "index", max_rows: int = 0) -> dict:
     """Return klk / top1 / miss_mass of ``gguf`` on ``eval_pt`` (overall and per family), on every ``stride``-th row."""
     ev = torch.load(eval_pt, weights_only=False)
     x_all, role_all, ti_all, tv_all = ev["x"], ev["role"], ev["idx"], ev["val"]
@@ -53,6 +53,7 @@ def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 
     total = sum(per_row)
     if order == "scored":  # most scored positions first: the running numbers cover the set's positions fastest
         rows.sort(key=lambda r: -per_row[r])
+    rows = rows[:max_rows] if max_rows else rows
     ident = {"gguf": gguf, "gguf_bytes": os.path.getsize(gguf) if os.path.exists(gguf) else 0, "eval": eval_pt,
              "eval_rows": n_rows, "seq": seq, "topk": topk}
     state = {"identity": ident, "rows": {}}
@@ -140,13 +141,14 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--order", choices=("index", "scored"), default="index",
                     help="scored = rows with the most scored positions first (coverage of the set rises fastest)")
+    ap.add_argument("--max-rows", type=int, default=0, help="only the first N rows of that order (0 = all)")
     ap.add_argument("--resume-rows", default="", help="per-row sums, written after every row and reused on the next "
                     "run of the same GGUF + eval set at any stride (a stopped run continues; a subset extends)")
     ap.add_argument("--out", default="", help="result json (written atomically)")
     a = ap.parse_args(argv)
     res = score(a.gguf, a.eval, a.bin, a.topk, a.n_vocab, a.device, log=lambda m: print(m, flush=True),
                 stride=a.stride, ngl=a.ngl, threads=a.threads, resume_rows=a.resume_rows,
-                order=a.order)
+                order=a.order, max_rows=a.max_rows)
     print(json.dumps(res, indent=1))
     if a.out:
         atomic_json(a.out, res)
