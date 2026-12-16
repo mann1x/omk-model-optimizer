@@ -473,7 +473,7 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
         def topk_of(x, want=None):
             return gguf(x, want)
     else:
-        teacher, tok = load_text_causal_lm(a.model, a.device, dtype)
+        teacher, tok = load_text_causal_lm(a.model, a.device, dtype, ple_policy(a, "teacher"))
         teacher.requires_grad_(False)
         cap = softcap_of(teacher)  # Gemma-4: the teacher's distribution is the soft-capped one
         from .mtp import attach, checkpoint_mtp_keys, load_weights, mtp_layers
@@ -742,7 +742,8 @@ def _eval_teacher(a):
         g = GGUFTeacher(a.teacher_gguf, a.seq, a.topk, len(tok), a.teacher_gguf_bin, a.teacher_ngl, a.teacher_ubatch,
                         log=say, device=a.device)
         return g, g.close, True
-    teacher, _ = load_text_causal_lm(a.model, a.device, torch.float32 if a.device == "cpu" else torch.bfloat16)
+    teacher, _ = load_text_causal_lm(a.model, a.device, torch.float32 if a.device == "cpu" else torch.bfloat16,
+                                     ple_policy(a, "teacher"))
     teacher.requires_grad_(False)
     cap = softcap_of(teacher)
 
@@ -772,7 +773,7 @@ def anchor_pass(a, dtype, st: State, control: RunControl) -> None:
     check_identity(Path(a.cache) / "anchor_identity.json", {"anchor_model": a.model, "id": _model_id(a.model)},
                    parse_allow(getattr(a, "allow_change", [])), what=f"anchor {a.cache}", log=say)
     st.update(status="running")
-    model, _ = load_text_causal_lm(a.model, a.device, dtype)
+    model, _ = load_text_causal_lm(a.model, a.device, dtype, ple_policy(a, "teacher"))
     model.requires_grad_(False)
     cap = softcap_of(model)
     n_sh, done = math.ceil(meta["n_seq"] / meta["shard"]), 0
@@ -810,6 +811,20 @@ def anchor_pass(a, dtype, st: State, control: RunControl) -> None:
     say(f"ANCHOR_DONE {done} shards from {a.model}")
 
 
+def ple_policy(a, role: str) -> str:
+    """``--ple-table`` for ``role`` (Qwen4's n-gram table; ignored by a model without one).
+
+    ``auto``: the teacher reads the checkpoint's table from the host, the student a per-row ternary one (ternarized at
+    load). A table file path applies to the student only; ``dense`` / ``host`` / ``tern`` apply to both.
+    """
+    policy = getattr(a, "ple_table", "auto") or "auto"
+    if policy == "auto":
+        return "host" if role == "teacher" else "tern"
+    if policy in ("dense", "host", "tern"):
+        return policy
+    return "host" if role == "teacher" else policy
+
+
 # ===================================================================================================== student
 def build_student(a, layout: dict):
     """Student model with latents installed; returns (model, latents, fp_params, ctl, head_name)."""
@@ -817,14 +832,19 @@ def build_student(a, layout: dict):
     # --export-device (bm-905 2026-12-12, partial GPU offload): the student waits in RAM as bf16 (the checkpoint's own
     # precision; latents and fp params are re-typed below) instead of fp32, so a 27B export fits a 128 GB host
     held = torch.bfloat16 if cuda or getattr(a, "export_device", "") else torch.float32
-    student, _ = load_text_causal_lm(a.model, a.device, held)
+    student, _ = load_text_causal_lm(a.model, a.device, held, ple_policy(a, "student"))
     if layout.get("mtp"):  # the layout carries the MTP head: rebuild it and load the checkpoint's mtp.* tensors
         from .mtp import attach, load_weights
 
         attach(student)
         say(f"MTP head: {load_weights(student, Path(a.model))} tensors loaded from {a.model} (mode {a.mtp})")
+    from .ple_table import param_shapes, trainable_tables
+
+    if trainable_tables(student):
+        raise SystemExit(f"RUN_REFUSED the student holds {trainable_tables(student)} as a dense parameter; "
+                         "--ple-table must be auto, tern, host or a table file")
     named = dict(student.named_parameters())
-    if {n: list(p.shape) for n, p in named.items()} != layout["params"]:
+    if param_shapes(student) != layout["params"]:
         raise SystemExit("student parameters do not match the layout (names or shapes); an MTP-less layout needs "
                          "a checkpoint without MTP or a layout built with --no-mtp")
     from .fakequant import Codec
@@ -3461,6 +3481,9 @@ def main(argv=None) -> None:
     """CLI entry point."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--phase", choices=["cache", "evalset", "train", "export"], required=True)
+    ap.add_argument("--ple-table", default="auto",
+                    help="Qwen4 n-gram table (omk_qad.ple_table): auto = teacher from the host, student per-row "
+                         "ternary; or dense | host | tern | a table file built by `omk_qad.ple_table build` (student)")
     ap.add_argument("--mode", choices=["qad", "bf16"], default="qad",
                     help="qad: fake-quantized latents per --layout; bf16: train the model's own bf16 weights in "
                     "--train-scope, no quantizer (omk_qad.recovery)")

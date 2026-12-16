@@ -158,3 +158,49 @@ def test_ternary_layout_plans_and_leaves_the_table_out(tiny, tmp_path):
     assert not [p for p in lay["by_param"] if "ngram_embedding" in p]
     refused, log = _plan(tiny, llama_cpp, tmp_path / "lay2", {**over, "hyper_conn": "PQ2_0"})
     assert refused is None and "does not fold" in log, log
+
+
+def test_ternary_rows_is_the_per_row_optimum_and_packs():
+    """The row rule beats every other support size; pack / unpack round-trips."""
+    from omk_qad.ple_table import pack, ternary_rows, unpack
+
+    x = torch.randn(64, 16, generator=torch.Generator().manual_seed(0))
+    x[3] = 0
+    trits, scale = ternary_rows(x)
+    got = ((trits.float() * scale.float().unsqueeze(1) - x) ** 2).sum(1)
+    srt = x.abs().sort(dim=1, descending=True).values
+    for k in range(1, 17):  # keep the k largest magnitudes at their mean
+        s = srt[:, :k].mean(1, keepdim=True)
+        q = torch.where(x.abs() >= srt[:, k - 1:k], torch.sign(x) * s, torch.zeros_like(x))
+        assert (got <= ((q - x) ** 2).sum(1) + 1e-3).all()
+    assert trits.dtype == torch.int8 and scale.dtype == torch.float16 and not trits[3].any()
+    assert (unpack(pack(trits)) == trits).all()
+
+
+def test_table_policies(tiny, tmp_path):
+    """The host table is the dense model exactly; tern equals a built file; no policy leaves a parameter."""
+    from omk_qad.ple_table import FrozenRows, TernaryRows, build, check, table_modules
+
+    out = tmp_path / "table.safetensors"
+    info = build(tiny, out, log=lambda *_: None)
+    (name, stats), = info.items()
+    assert name == "model.layers.1.ple.ple_embedding.ngram_embedding" and stats["dim"] == 128 and stats["shards"] == 4
+    assert 0.3 < stats["rel_err"] < 0.6  # Gaussian rows: the ternary optimum leaves ~44 % relative error
+    assert check(tiny, out, rows=4000)[name]["mismatch"] == 0
+
+    ids = torch.randint(0, 248000, (1, 24), generator=torch.Generator().manual_seed(1))
+    policies = ("dense", "host", "tern", str(out))
+    models = {p: load_text_causal_lm(str(tiny), "cpu", torch.float32, p)[0] for p in policies}
+    logits = {p: m(input_ids=ids).logits for p, m in models.items()}
+    assert torch.equal(logits["dense"], logits["host"])
+    assert torch.equal(logits["tern"], logits[str(out)]) and not torch.equal(logits["tern"], logits["dense"])
+    for policy, kind in (("host", FrozenRows), ("tern", TernaryRows), (str(out), TernaryRows)):
+        (parent, attr), = table_modules(models[policy]).values()
+        assert isinstance(getattr(parent, attr), kind)
+        assert not [n for n, _ in models[policy].named_parameters() if "ngram_embedding" in n]
+        assert not [n for n in models[policy].state_dict() if "ngram_embedding" in n and "heads" not in n]
+    dense = models["dense"].model.layers[1].ple.ple_embedding.ngram_embedding.weight
+    table = models["tern"].model.layers[1].ple.ple_embedding.ngram_embedding
+    rows = torch.tensor([0, 5, 16000])
+    err = (table(rows) - dense[rows]).norm() / dense[rows].norm()
+    assert abs(float(err) - stats["rel_err"]) < 0.05

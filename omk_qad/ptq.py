@@ -76,8 +76,14 @@ def sdpa_without_gqa() -> None:
     sdpa.use_gqa_in_sdpa = lambda attention_mask, key: False
 
 
-def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.bfloat16):
-    """The text causal LM of ``model_dir`` (vision tower / MTP head not loaded) and its tokenizer."""
+def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.bfloat16, ple_table: str = "dense"):
+    """The text causal LM of ``model_dir`` (vision tower / MTP head not loaded) and its tokenizer.
+
+    ``ple_table`` (Qwen4's n-gram table, see :mod:`omk_qad.ple_table`; no effect on a model without one): ``dense``
+    loads it like any weight; ``host`` keeps the checkpoint's values on the host as a frozen buffer; ``tern`` or the
+    path of a built table file make it a packed per-row ternary table on ``device``. For anything but ``dense`` the
+    model is loaded on the host first and moved once the table is replaced.
+    """
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     config = AutoConfig.from_pretrained(model_dir).get_text_config()
@@ -96,14 +102,21 @@ def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.
         keys = []
     nested = any(k.startswith("model.language_model.") for k in keys)
     remap = {r"^model\.language_model\.": "model."} if nested else None
-    model, info = AutoModelForCausalLM.from_pretrained(model_dir, config=config, dtype=dtype, device_map={"": device},
-                                                       key_mapping=remap, output_loading_info=True)
+    staged = ple_table != "dense" and any(".ple_embedding.ngram_embedding." in k for k in keys)
+    model, info = AutoModelForCausalLM.from_pretrained(model_dir, config=config, dtype=dtype, key_mapping=remap,
+                                                       device_map={"": "cpu" if staged else device},
+                                                       output_loading_info=True)
     out_emb = model.get_output_embeddings()
     tied = out_emb is not None and out_emb.weight is model.get_input_embeddings().weight
     missing = [k for k in info["missing_keys"] if not (tied and k == "lm_head.weight")]
     if missing:
         raise SystemExit(f"{model_dir}: {len(missing)} weights not in the checkpoint (would be random), e.g. "
                          f"{sorted(missing)[:3]}")
+    if staged:
+        from .ple_table import install, to_device
+
+        install(model, ple_table, dtype)
+        to_device(model, device)
     if torch.device(device).type == "cpu":
         use_torch_kernels(model)
     else:

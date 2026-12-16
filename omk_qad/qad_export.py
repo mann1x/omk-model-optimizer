@@ -268,8 +268,10 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     low_bit_violations(layout, allow=bool(layout.get("allow_low_bits")))
     hparams = json.loads((model_dir / "config.json").read_text())
     base_cls = get_model_class(get_model_architecture(hparams, text_type))
+    from .ple_table import param_shapes
+
     named = dict(model.named_parameters())
-    if {n: list(p.shape) for n, p in named.items()} != layout["params"]:
+    if param_shapes(model) != layout["params"]:
         raise SystemExit("model parameters do not match the layout's (names or shapes)")
     # Persistent buffers the checkpoint stores are model weights too (Gemma 4's per-layer ``layer_scalar`` ->
     # blk.<n>.layer_output_scale): the converter writes them from a checkpoint, so the export must as well.
