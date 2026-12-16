@@ -2332,7 +2332,9 @@ def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = 
     if not weights_only:
         load_adafactor_state(latents, ck["adafactor"])
         if opt is not None and ck.get("adamw"):
-            opt.load_state_dict(ck["adamw"])
+            # a copy: Optimizer.load_state_dict keeps every parameter's `step` tensor as given (and any tensor already
+            # on the parameter's device), which would pin a mapped checkpoint for the rest of the run
+            opt.load_state_dict(_owned(ck["adamw"]))
         if ck.get("rng"):
             _set_rng_state(ck["rng"], device, ck.get("args", {}).get("device"))
         if ctl is not None and ck.get("stats"):
