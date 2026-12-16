@@ -16,6 +16,9 @@ dadb2c843d15b7ae) that scored every v6 / Gemma GGUF so far (bm-921, owner 2026-1
 
   python -m omk_qad.gguf_score --gguf F.gguf --eval CACHE/eval.pt --bin llama_topk --n-vocab 248320 \
       --expect-scored N --out F.score.json
+
+``--stride S`` scores rows 0, S, 2S, ... only (a subset for a slow engine, e.g. CPU while the GPUs train): the result
+names the rows, and two files are comparable only at the same stride. ``--ngl 0 --device cpu`` runs libllama on CPU.
 """
 
 from __future__ import annotations
@@ -33,17 +36,18 @@ from .runctl import atomic_json
 
 
 def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 262144, device: str = "cuda:0",
-          log=print) -> dict:
-    """Return klk / top1 / miss_mass of ``gguf`` on ``eval_pt`` (overall and per family)."""
+          log=print, stride: int = 1, ngl: int = 999, threads: int = 16) -> dict:
+    """Return klk / top1 / miss_mass of ``gguf`` on ``eval_pt`` (overall and per family), on every ``stride``-th row."""
     ev = torch.load(eval_pt, weights_only=False)
     x_all, role_all, ti_all, tv_all = ev["x"], ev["role"], ev["idx"], ev["val"]
     fams, fam_of = ev["families"], ev["family"].tolist()
     n_rows, seq = x_all.shape
-    g = GGUFTeacher(gguf, seq + 8, topk, n_vocab, binary, ngl=999, device=device)
+    rows = list(range(0, n_rows, max(1, stride)))
+    g = GGUFTeacher(gguf, seq + 8, topk, n_vocab, binary, ngl=ngl, threads=threads, device=device)
     acc = [{"n": 0, "top1": 0.0, "klk": 0.0, "miss": 0.0} for _ in fams]
     t0 = time.time()
     try:
-        for r in range(n_rows):
+        for k, r in enumerate(rows):
             x = x_all[r : r + 1].long()
             role = role_all[r].long()
             want = (role[1:] > 0)[None]  # roles 1..4 (anchor as teacher)
@@ -70,11 +74,12 @@ def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 
                 f["klk"] += kl
                 f["miss"] += float((pt * miss).sum())
             done = sum(v["n"] for v in acc)
-            log(f"row {r + 1}/{n_rows} {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s")
+            log(f"row {r + 1}/{n_rows} ({k + 1}/{len(rows)}) {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s")
     finally:
         g.close()
     n = sum(v["n"] for v in acc)
-    return {"gguf": gguf, "eval": eval_pt, "topk": topk, "scored": n,
+    return {"gguf": gguf, "eval": eval_pt, "topk": topk, "scored": n, "stride": stride, "rows": len(rows),
+            "rows_total": n_rows, "ngl": ngl, "seconds": round(time.time() - t0, 1),
             "klk": sum(v["klk"] for v in acc) / n, "top1": sum(v["top1"] for v in acc) / n,
             "miss_mass": sum(v["miss"] for v in acc) / n,
             "families": {nm: {"n": v["n"], "klk": v["klk"] / v["n"], "top1": v["top1"] / v["n"],
@@ -92,9 +97,13 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--n-vocab", type=int, default=262144)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--expect-scored", type=int, default=0, help="the trainer's scored count (0 = do not check)")
+    ap.add_argument("--stride", type=int, default=1, help="score every STRIDE-th row of the eval set (1 = all)")
+    ap.add_argument("--ngl", type=int, default=999, help="GPU layers of the engine (0 with --device cpu = CPU)")
+    ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--out", default="", help="result json (written atomically)")
     a = ap.parse_args(argv)
-    res = score(a.gguf, a.eval, a.bin, a.topk, a.n_vocab, a.device, log=lambda m: print(m, flush=True))
+    res = score(a.gguf, a.eval, a.bin, a.topk, a.n_vocab, a.device, log=lambda m: print(m, flush=True),
+                stride=a.stride, ngl=a.ngl, threads=a.threads)
     print(json.dumps(res, indent=1))
     if a.out:
         atomic_json(a.out, res)

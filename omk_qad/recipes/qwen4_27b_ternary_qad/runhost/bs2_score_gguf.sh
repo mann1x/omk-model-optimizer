@@ -1,0 +1,35 @@
+#!/bin/bash
+# bm-928 / bm-926: score GGUF files of the pruned Qwen4-27B on the ternary run's own held-out eval set (cache eval.pt:
+# 316 windows of 16,384 tokens, 1,142,918 scored generated positions) with omk_qad.gguf_score: KL to the BF16 teacher and
+# top-1, the trainer's arithmetic, so a plain quant and the ternary student read on one scale.
+#   OMK=<omk-model-optimizer tree> bs2_score_gguf.sh DEVICE STRIDE NAME=FILE [NAME=FILE ...]
+#   DEVICE  cpu (both GPUs train; use a STRIDE, e.g. 10 = 32 windows) | cuda:N (full set: STRIDE 1)
+# Engine: llama_topk built against llama.cpp b12386 (qwen4exp) = $BIN; build it with `bs2_score_gguf.sh build`.
+# Results: $S/<NAME>.s<STRIDE>.json, log $S/score.log. Markers SCORE_START / SCORE_RESULT / SCORE_FAIL / SCORE_ALL_DONE.
+# A result that exists is kept (resume = run again).
+set -uo pipefail
+OMK=${OMK:?path of the omk-model-optimizer tree}; Q=/mnt/sdc/ml/qwen4; S=$Q/gguf_score; mkdir -p $S
+LC=/mnt/sdc/ml/llama.cpp-b12386; BIN=$S/llama_topk_b12386; PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python
+EVAL=$Q/ternary_v1/cache_27b_v1/eval.pt; THREADS=${THREADS:-16}; CORES=${CORES:-8-23}
+say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a $S/score.log; }
+if [ "${1:-}" = build ]; then
+  g++ -O3 -fopenmp -std=c++17 $OMK/omk_qad/llama_topk/llama_topk.cpp -I$LC/include -I$LC/ggml/include -L$LC/build/bin \
+    -lllama -lggml -lggml-base -Wl,-rpath,$LC/build/bin -o $BIN.new > $S/build.log 2>&1 && mv $BIN.new $BIN \
+    && say "SCORE_BUILD_OK $BIN engine $(git -C $LC log --oneline -1 | cut -c1-9)" || { say "SCORE_BUILD_FAIL $(tail -n 3 $S/build.log | tr '\n' ' ' | cut -c1-240)"; exit 1; }
+  exit 0
+fi
+DEV=${1:?cpu or cuda:N}; STRIDE=${2:?stride}; shift 2
+[ -x $BIN ] || { say "SCORE_FAIL no $BIN (run: bs2_score_gguf.sh build)"; exit 1; }
+if [ "$DEV" = cpu ]; then export CUDA_VISIBLE_DEVICES=; NGL=0; else export CUDA_DEVICE_ORDER=PCI_BUS_ID; NGL=999; fi
+export PYTHONPATH=$OMK TMPDIR=/mnt/sdc/envs/tmp XDG_CACHE_HOME=/mnt/sdc/envs/xdg_cache HF_HUB_OFFLINE=1 OMP_NUM_THREADS=$THREADS
+say "SCORE_START dev $DEV stride $STRIDE threads $THREADS omk $(cat $OMK/COMMIT 2> /dev/null): $*"
+for pair in "$@"; do
+  n=${pair%%=*}; f=${pair#*=}; out=$S/$n.s$STRIDE.json
+  [ -s $out ] && { say "SCORE_SKIP $n (result exists)"; continue; }
+  [ -s "$f" ] || { say "SCORE_FAIL $n no file $f"; continue; }
+  if nice -n 5 taskset -c $CORES $PY -W ignore -m omk_qad.gguf_score --gguf "$f" --eval $EVAL --bin $BIN --n-vocab 248320 \
+       --device "$DEV" --ngl $NGL --threads $THREADS --stride $STRIDE --out $out > $S/$n.s$STRIDE.log 2>&1; then
+    say "SCORE_RESULT $n $($PY -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('klk %.4f top1 %.4f miss %.4f scored %d rows %d/%d %.0fs' % (d['klk'], d['top1'], d['miss_mass'], d['scored'], d['rows'], d['rows_total'], d['seconds']))" $out)"
+  else say "SCORE_FAIL $n $(tail -n 2 $S/$n.s$STRIDE.log | tr '\n' ' ' | cut -c1-240)"; fi
+done
+say "SCORE_ALL_DONE"
