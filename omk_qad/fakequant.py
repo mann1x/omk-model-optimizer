@@ -691,8 +691,8 @@ class Latent:
         Only a payload that was current stays current; a stale one gets a version no write reaches, so the
         refresh window alone decides when it is re-encoded, as it did before the checkpoint.
         """
-        dev = self.param.device
-        self._cache = {k: (self.version if cur else -1, s, p.to(dev) if isinstance(p, torch.Tensor) else p)
+        dev = self.param.device  # copy=True: on a CPU latent `.to` would keep the checkpoint's (maybe mapped) tensor
+        self._cache = {k: (self.version if cur else -1, s, p.to(dev, copy=True) if isinstance(p, torch.Tensor) else p)
                        for k, (s, p, cur) in state.items()}
 
     # ---------------------------------------------------------------- gradient delivery + update
@@ -964,7 +964,7 @@ def load_adafactor_state(latents: dict[str, Latent], state: dict) -> None:
         lat.c.copy_(c)
         lat.t.copy_(t)
         if m:
-            lat.m = m[0].to(lat.param.device)
+            lat.m = m[0].to(lat.param.device, copy=True)  # never the checkpoint's own (maybe mapped) tensor
 
 
 def cosine_lr(step: int, total: int, lr: float, min_lr: float, warmup: int, decay_start: int = 0) -> float:

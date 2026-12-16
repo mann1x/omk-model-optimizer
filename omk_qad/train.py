@@ -22,6 +22,7 @@ python -m omk_qad.train --phase export --model M --layout L.pt [--load O/state.p
 import argparse
 import collections
 import copy
+import gc
 import hashlib
 import json
 import math
@@ -2274,12 +2275,34 @@ def apply_freeze(a, layout: dict, student, latents: dict, fp_params: list, say) 
     return trainable
 
 
+HEAVY_STATE = ("latents", "payloads", "fp", "adafactor", "adamw")  # checkpoint entries load_state restores in place
+
+
+def _owned(x):
+    """A copy of a (small) checkpoint entry that shares no memory with the file it was loaded from."""
+    if isinstance(x, torch.Tensor):
+        return x.clone()
+    if isinstance(x, dict):
+        return {k: _owned(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_owned(v) for v in x]
+    if isinstance(x, tuple):
+        return tuple(_owned(v) for v in x)
+    return x
+
+
 def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False, device: str | None = None,
                mmap: bool = False) -> dict:
     """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh.
 
     ``device``: where the CUDA RNG goes (a data-parallel rank's own device). ``mmap``: every rank of a data-parallel
     run reads the same file, the page cache holds it once.
+
+    Returns the checkpoint's small entries (step, args, results, guard ...) as copies of their own, WITHOUT the
+    ``HEAVY_STATE`` ones, so nothing the caller keeps references the file: a resume used to keep the whole loaded dict
+    for the rest of the run, and with ``mmap`` every tensor in it pinned the mapping of ``last.pt``. The next save
+    replaced that file, but its 63 GB stayed allocated until the workers exited (2026-12-16: /mnt/sdc one checkpoint
+    short for hours; also the v6 ternary runs).
     """
     ck = torch.load(path, map_location="cpu", weights_only=False, mmap=mmap)
     if set(ck["latents"]) != set(latents):
@@ -2315,7 +2338,10 @@ def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = 
         if ctl is not None and ck.get("stats"):
             ctl.stats.update(ck["stats"])
     say(f"loaded {path} (step {ck['step']}{', weights only' if weights_only else ''})")
-    return ck
+    light = {k: _owned(v) for k, v in ck.items() if k not in HEAVY_STATE}
+    del ck
+    gc.collect()  # the mapped storages die here, not at some later collection
+    return light
 
 
 def prune_snapshots(run: Path, keep: int) -> list[Path]:

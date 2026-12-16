@@ -57,6 +57,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_seed_latents.py": ("kfac", "qad"),
     "test_mtp_per_expert_cpu.py": ("qad", "mtp"),
     "test_snapshot_cpu.py": ("qad", "runctl"),
+    "test_resume_unmap_cpu.py": ("qad", "runctl"),  # bm-930: a resume keeps no mapping of the checkpoint
     "test_ternary.py": ("ternary",),
     "test_ternary_fold_chunk.py": ("ternary",),
     "test_ternary_serve_batch_cpu.py": ("ternary",),

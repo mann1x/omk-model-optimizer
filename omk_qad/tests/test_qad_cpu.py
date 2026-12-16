@@ -309,6 +309,11 @@ def test_train_export_verify_load(setup):
     student, lats, _, _, _ = T.build_student(_args(model, latent_dtype="fp16", imatrix=imat),
                                              torch.load(lay, weights_only=False))
     T.load_state(str(s1 / "final.pt"), lats, student, None)
+    # a resume maps the checkpoint (data parallel); after the load nothing may keep that mapping, or the file's space
+    # is not returned when the next save replaces it (bm-930: the workers pinned a replaced 63 GB last.pt)
+    ck = T.load_state(str(s1 / "final.pt"), lats, student, None, mmap=True)
+    assert not set(ck) & set(T.HEAVY_STATE) and ck["step"] == 2 and ck["results"]
+    assert "final.pt" not in Path("/proc/self/maps").read_text(), "the loaded checkpoint is still mapped"
     tensors = {t.name: t for t in gguf.GGUFReader(out).tensors}
     checked = 0
     for lat in lats.values():
