@@ -42,6 +42,8 @@ DEV=${1:?cpu or cuda:N}; STRIDE=${2:?stride}; shift 2
 [ -x $BIN ] || { say "SCORE_FAIL no $BIN (run: bs2_score_gguf.sh build)"; exit 1; }
 if [ "$DEV" = cpu ]; then export CUDA_VISIBLE_DEVICES=; NGL=0; else export CUDA_DEVICE_ORDER=PCI_BUS_ID; NGL=999; fi
 export PYTHONPATH=$OMK TMPDIR=/mnt/sdc/envs/tmp XDG_CACHE_HOME=/mnt/sdc/envs/xdg_cache HF_HUB_OFFLINE=1 OMP_NUM_THREADS=$THREADS
+cd $OMK  # python -m puts the working directory first on sys.path: it must be THIS tree (2026-12-16: a merge
+         # started from the training tree imported its older gguf_score and failed on the new arguments)
 say "SCORE_START dev $DEV stride $STRIDE order ${ORDER:-index} threads $THREADS cores $CORES omk $(cat $OMK/COMMIT 2> /dev/null): $*"
 for pair in "$@"; do
   n=${pair%%=*}; f=${pair#*=}; tag=$n; [ -n "${SHARD:-}" ] && tag=$n.shard${SHARD%%/*}; out=$S/$tag.s$STRIDE.json
