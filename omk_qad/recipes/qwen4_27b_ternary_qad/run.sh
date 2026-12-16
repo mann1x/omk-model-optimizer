@@ -1,0 +1,92 @@
+#!/bin/bash
+# omk_qad recipe: Qwen4-27B-A3B-Coder (pruned, 192 experts/layer) full QAD to ternary (bm-926). Everything ternary:
+# experts, attention, embedding, head, MTP head, and the n-gram table (ternarized once, not trained). Teacher = the
+# pruned BF16 model itself, on its own on-policy corpus (omnimergekit recipes/qwen4_35b_a3b_prune/qad_corpus_27b).
+#
+#   run.sh windows                     training + eval windows from the corpus (loop cuts applied)
+#   run.sh layout                      plan the GGUF layout (with the MTP head)
+#   run.sh table                       ternarize the n-gram table once (the student's table file)
+#   run.sh cache                       teacher cache + eval set + imatrix; RESUME = the same command again
+#   run.sh train                       launch; RESUME = the same command again (omk_qad continues from last.pt)
+#   run.sh drain                       checkpoint at the next step and exit (= stop); returns when the process is gone
+#   run.sh pause | run.sh continue     checkpoint and park with the model loaded / go on
+#   run.sh snapshot [label]            pin this step's checkpoint (+ an export request) and keep training
+#   run.sh status
+#   run.sh export CKPT OUT.gguf TYPE   GGUF of a checkpoint, TYPE = PTQ1_0 | PQ2_0
+#   run.sh export-seed OUT.gguf TYPE   GGUF of the untrained step-0 student (PTQ of the teacher)
+#
+# Everything host-specific is in the template below; the rest is the omk_qad command line of the recipe.
+set -euo pipefail
+
+# ---------------------------------------------------------------- template (paths of this host) --
+OMK=/mnt/sdc/omk-model-optimizer/code/omk-qwen4qad                # git checkout of omk-model-optimizer
+PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python                       # transformers with qwen4_moe (5.27)
+PYW=/srv/ml/envs/envs/omk-modelopt/bin/python                     # windows: no model, any omk env
+MODEL=/mnt/sdc/ml/qwen4/release/Qwen4-27B-A3B-Coder               # HF ManniX-ITA/Qwen4-27B-A3B-Coder (BF16)
+LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386                            # llama.cpp with qwen4exp + its MTP head, built
+CORPUS=/mnt/sdc/ml/qwen4/corpus_27b_v1                            # seqs.<part>_{train,eval}.jsonl + qad_cuts.json
+RUN=/mnt/sdc/ml/qwen4/ternary_v1
+WINDOWS=$RUN/windows_27b_v1_16384
+TABLE=$RUN/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors      # sha256 03cd6673...
+LAYOUT=$RUN/layout/layout_ptq1_full_mtp.pt
+CACHE=$RUN/cache_27b_v1
+OUT=$RUN/run1                                                      # run dir (stage1/ inside)
+LOG=$RUN/run1.train.log
+WANDB_PROJECT=omk-qad-qwen4-27b-ternary                           # W&B key: WANDB_API_KEY in the environment
+WANDB_NAME=q4tern_run1
+HOST_ENV=(CUDA_DEVICE_ORDER=PCI_BUS_ID TMPDIR=/mnt/sdc/envs/tmp XDG_CACHE_HOME=/mnt/sdc/envs/xdg_cache HF_HUB_OFFLINE=1
+          PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
+CACHE_ENV=("${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8)
+TRAIN_ENV=("${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=16)
+EXPORT_ENV=("${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=20 OMK_GGML_THREADS=20)
+EXPORT_DEVICE=cpu
+EXPORT_PREFIX=(nice -n 10 taskset -c 16-31)
+# ------------------------------------------------------------------------------- end of template --
+
+SEQ=16384; N_TRAIN=5475; N_EVAL=316                               # windows (windows: prints the counts and sha256)
+RECIPE=(--mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --llama-cpp "$LLAMA_CPP" --seq "$SEQ" --topk 64
+        --mtp train)
+# --export-only "": the embedding is trained through its ternary encoding. --gate 0.03: the unquantized student of
+# this model carries the ternary table, its KL to the teacher is 0.008-0.010 (teacher run-to-run floor 0.011).
+STUDENT=(--imatrix "$CACHE/imatrix.gguf" --imatrix-convention msq --ternary-method top:86 --latent-dtype fp16
+         --export-only "" --ple-table "$TABLE" --gate 0.03)
+TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 --bs 1 --data-order cache --n-seq "$N_TRAIN"
+       --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5 --min-lr 1e-7 --warmup 100 --beta1 0
+       --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4 --ggml-refresh 4 --no-track-move
+       --eval-every 100 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep 2 --background-save
+       --log-every 1 --allow-change accum dp --wandb-project "$WANDB_PROJECT" --wandb-name "$WANDB_NAME" --out "$OUT")
+CTL=("$PY" -m omk_qad.runctl)
+export PYTHONPATH=$OMK
+cd "$OMK"
+
+seqs() { local x=(); for p in p1 p3 p3py pimg p2; do [ -s "$CORPUS/seqs.${p}_$1.jsonl" ] && x+=(--seqs "$CORPUS/seqs.${p}_$1.jsonl"); done; echo "${x[@]}"; }
+
+case "${1:-}" in
+  windows)  mkdir -p "$WINDOWS"
+            for sp in train eval; do
+              # shellcheck disable=SC2046
+              env TMPDIR=/mnt/sdc/envs/tmp "$PYW" -m omk_qad.ids_windows $(seqs $sp) --out "$WINDOWS/$sp.roles.jsonl" \
+                --seq "$SEQ" --cuts "$CORPUS/qad_cuts.json"
+            done ;;
+  layout)   env "${EXPORT_ENV[@]}" "$PY" -m omk_qad.layout --model "$MODEL" --llama-cpp "$LLAMA_CPP" --out "$LAYOUT" \
+              --rest Q8_0 --mtp-type trunk --fixed routed_experts=PTQ1_0,shared_experts=PTQ1_0,dense_mlp=PTQ1_0 \
+              --override attention=PTQ1_0,linear_attn=PTQ1_0,embedding=PTQ1_0,lm_head=PTQ1_0 ;;
+  table)    env "${EXPORT_ENV[@]}" "$PY" -m omk_qad.ple_table build --model "$MODEL" --out "$TABLE" ;;
+  cache)    env "${CACHE_ENV[@]}" taskset -c 0-7 "$PY" -W ignore -m omk_qad.train --phase cache "${RECIPE[@]}" \
+              --device cuda:0 --data "$WINDOWS/train.roles.jsonl" --eval-data "$WINDOWS/eval.roles.jsonl" --eval-roles \
+              --n-seq "$N_TRAIN" --n-eval "$N_EVAL" --shard 64 --imatrix-seqs 256 --ple-table host \
+              >> "$RUN/cache_27b_v1.log" 2>&1 < /dev/null ;;
+  train)    env "${TRAIN_ENV[@]}" "$PY" -W ignore -m omk_qad.train "${TRAIN[@]}" >> "$LOG" 2>&1 < /dev/null ;;
+  drain)    "${CTL[@]}" drain "$OUT" --wait ;;
+  pause)    "${CTL[@]}" pause "$OUT" ;;
+  continue) "${CTL[@]}" run "$OUT" ;;
+  snapshot) "${CTL[@]}" snapshot "$OUT" --label "${2:-}" ;;
+  status)   "${CTL[@]}" status "$OUT" ;;
+  export)   env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export "${RECIPE[@]}" \
+              "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --gguf "$3" \
+              --ternary-type "$4" --file-type "$4" --out "$3.export" ;;
+  export-seed) env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export \
+              "${RECIPE[@]}" "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --gguf "$2" \
+              --ternary-type "$3" --file-type "$3" --out "$2.export" ;;
+  *)        sed -n 6,17p "$0"; exit 2 ;;
+esac
