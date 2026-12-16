@@ -33,8 +33,9 @@ watch() { local i=0 f0=$2
     [ "$(steps)" -gt "$1" ] && return 0
     [ "$(grep -a -c Q4TERN_FAIL $DLOG)" -gt "$f0" ] && return 1
     i=$((i + 1)); sleep 10; done; return 2; }
-# mapped: how many trainer processes still map a checkpoint of the run (a resume must leave none)
-mapped() { n=0; for q in $(ps -eo pid,args | awk '/[o]mk_qad/{print $1}'); do grep -q "$T/run1/stage1/.*\.pt" /proc/$q/maps 2>/dev/null && n=$((n + 1)); done; echo $n; }
+# mapped: how many processes still map a checkpoint of the run (a resume must leave none). Every process is looked at:
+# the data-parallel ranks are multiprocessing spawn children, their command line does not name omk_qad.
+mapped() { n=0; for m in /proc/[0-9]*/maps; do grep -q "$T/run1/stage1/.*\.pt" $m 2>/dev/null && n=$((n + 1)); done; echo $n; }
 
 for f in $FILES; do [ -s $SRC/$f ] || { say "SWAP_ABORT no $SRC/$f"; exit 1; }; done
 TAG=${TAG:-$(date -u +%Y%m%dT%H%M%SZ)}
