@@ -2,6 +2,14 @@
 # (Qwen4-35B-A3B and its prunes). Applied AFTER requirements.txt:
 #   pip install -r requirements-qwen4.txt "torch==2.10.0" "numpy==1.26.4"     (PyPI; never -c requirements-torch.txt: it carries the torch index)
 # Same versions as the bs2 env the Qwen4 expert maps and prunes were made with (2026-12).
+# solidpc: conda env omk-modelopt-q4 (a clone of omk-modelopt + this file).
+# bs2 (no conda binary; nothing may be written to the root filesystem): an overlay venv on the data disk that sees
+# the omk-modelopt env (torch, fla, causal-conv1d, modelopt) and overrides only these pins:
+#   export PIP_CACHE_DIR=/mnt/sdc/envs/pip_cache TMPDIR=/mnt/sdc/envs/tmp XDG_CACHE_HOME=/mnt/sdc/envs/xdg_cache
+#   /srv/ml/envs/envs/omk-modelopt/bin/python -m venv --system-site-packages /mnt/sdc/envs/omk-modelopt-q4
+#   /mnt/sdc/envs/omk-modelopt-q4/bin/python -m pip install -r requirements-qwen4.txt "torch==2.10.0" "numpy==1.26.4"
+# CPU tests of the Qwen4 path need a built llama.cpp that knows `qwen4exp` (OMK_LLAMA_CPP; solidpc:
+# /shared/dev/llama.cpp-q4test, bs2: /mnt/sdc/ml/llama.cpp-b12386).
 transformers==5.27.0
 tokenizers==0.23.3
 huggingface_hub==2.7.0
