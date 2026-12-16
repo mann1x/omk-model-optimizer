@@ -76,6 +76,45 @@ def sdpa_without_gqa() -> None:
     sdpa.use_gqa_in_sdpa = lambda *args, **kwargs: False  # (mask, key) up to 5.9, (mask, key, value) in 5.27
 
 
+QWEN4_INDEXER_SCORES = "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))"
+QWEN4_INDEXER_SCORES_LEAN = (
+    "scores = torch.bmm(q.float().flatten(1, 2), k.transpose(-1, -2).float()).unflatten(1, q.shape[1:3])")
+
+
+def qwen4_lean_indexer() -> bool:
+    """Make Qwen4's sparse-attention indexer score its key groups without a quadratic temporary; False = no Qwen4.
+
+    transformers 5.27 scores queries [B, T, H, d] against pooled keys [B, d, T/4] with a broadcast ``torch.matmul``,
+    which materializes the keys once per query: [B*T, d, T/4] float32, 128 GiB at 16,384 tokens (the teacher forward
+    of the pruned 27B died asking for it, 2026-12-16). The same product as one ``bmm`` over the batch needs the
+    result only, [B, T*H, T/4] = 1 GiB. The vendor's forward is re-compiled with that one statement replaced, so
+    everything else stays the installed version's; a transformers without that exact statement is refused.
+    Process-wide and idempotent.
+    """
+    try:
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as mod
+    except ImportError:
+        return False
+    import inspect
+    import textwrap
+
+    cls = mod.Qwen4MoeTextQSAIndexer
+    if getattr(cls, "_omk_lean_scores", False):
+        return True
+    src = textwrap.dedent(inspect.getsource(cls.forward))
+    if src.count(QWEN4_INDEXER_SCORES) != 1:
+        raise SystemExit("qwen4_lean_indexer: this transformers scores the indexer differently; check "
+                         "Qwen4MoeTextQSAIndexer.forward and update omk_qad.ptq")
+    scope: dict = {}
+    # the vendor's own code with one statement changed
+    exec(compile(src.replace(QWEN4_INDEXER_SCORES, QWEN4_INDEXER_SCORES_LEAN),
+                 f"<omk_qad lean {cls.__name__}.forward>", "exec"), mod.__dict__, scope)
+    cls._omk_vendor_forward = cls.forward
+    cls.forward = scope["forward"]
+    cls._omk_lean_scores = True
+    return True
+
+
 def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.bfloat16, ple_table: str = "dense"):
     """The text causal LM of ``model_dir`` (vision tower / MTP head not loaded) and its tokenizer.
 
@@ -87,6 +126,8 @@ def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     config = AutoConfig.from_pretrained(model_dir).get_text_config()
+    if getattr(config, "indexer_budget", None):
+        qwen4_lean_indexer()
     # A multimodal checkpoint (e.g. Gemma4ForConditionalGeneration) nests the text model under
     # model.language_model.*; the text-only class wants model.*. transformers remaps this for some families
     # (Qwen3.5) but not all (Gemma-4, 5.5.0): there every weight came up MISSING and silently random.

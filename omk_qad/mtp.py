@@ -278,7 +278,7 @@ def save_random_weights(model: nn.Module, out_dir: Path, std: float = 0.05, seed
 
 
 def check(model_dir: Path, seqs: Path, n_seq: int = 4, tokens: int = 4096, device: str = "cpu",
-          ple_table: str = "tern", first_row: bool = False) -> dict:
+          ple_table: str = "tern", first_row: bool = False, hnorm: str = "streams") -> dict:
     """Score the head, run as this module runs it, as a draft head on real token sequences (no runtime needed).
 
     Loads the model and its ``mtp.*`` tensors and forwards the first ``n_seq`` rows of a ``seqs.<part>.jsonl`` file
@@ -288,6 +288,8 @@ def check(model_dir: Path, seqs: Path, n_seq: int = 4, tokens: int = 4096, devic
     the trunk itself is not reproducible across float formats (Qwen4-27B: KL 0.34 between a CPU fp32 and a GPU bf16
     run, 2026-12-16), so only ``gen`` says whether the port is right. A wrong port gives chance level.
     ``first_row``: with the drafter's row 0 (first token, zero hidden) in the head's attention context.
+    ``hnorm="whole"`` (diagnostic, Qwen4): the hidden's RMS norm taken over all streams at once instead of per
+    stream, same weights: which of the two the vendor's head was trained with shows in the agreement.
     """
     from .ids_windows import seq_roles
     from .ptq import load_text_causal_lm
@@ -296,6 +298,10 @@ def check(model_dir: Path, seqs: Path, n_seq: int = 4, tokens: int = 4096, devic
     model, _ = load_text_causal_lm(str(model_dir), device, dtype, ple_table)
     attach(model)
     n_loaded = load_weights(model, Path(model_dir))
+    if hnorm == "whole":
+        model.mtp.pre_fc_norm_hidden.group_size = None  # one RMS over hc * hidden
+    elif hnorm != "streams":
+        raise ValueError(f"hnorm {hnorm!r}: streams | whole")
     body, head = model.get_decoder(), model.get_output_embeddings()
     tot = {k: [0, 0, 0, 0] for k in ("gen", "ctx")}  # head = trunk, head = token, trunk = token, positions
     done = 0
@@ -321,7 +327,7 @@ def check(model_dir: Path, seqs: Path, n_seq: int = 4, tokens: int = 4096, devic
             done += 1
             if done == n_seq:
                 break
-    out: dict = {"mtp_tensors": n_loaded, "sequences": done, "first_row": first_row}
+    out: dict = {"mtp_tensors": n_loaded, "sequences": done, "first_row": first_row, "hnorm": hnorm}
     for key, (agree, hit, trunk_hit, n) in tot.items():
         out[key] = {"positions": n, "mtp_top1_vs_trunk": round(agree / max(n, 1), 4),
                     "mtp_top1_vs_token": round(hit / max(n, 1), 4),
@@ -342,8 +348,11 @@ def main() -> None:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--ple-table", default="tern", help="tern | host | a table file (omk_qad.ple_table build)")
     ap.add_argument("--first-row", action="store_true", help="the drafter's row 0 (zero hidden) is in the context")
+    ap.add_argument("--hnorm", default="streams", choices=["streams", "whole"],
+                    help="diagnostic: the hidden's RMS norm per stream (the model) or over all streams at once")
     a = ap.parse_args()
-    print("MTP_CHECK", json.dumps(check(a.model, a.seqs, a.n_seq, a.tokens, a.device, a.ple_table, a.first_row)))
+    print("MTP_CHECK", json.dumps(check(a.model, a.seqs, a.n_seq, a.tokens, a.device, a.ple_table, a.first_row,
+                                        a.hnorm)))
 
 
 if __name__ == "__main__":

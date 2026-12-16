@@ -204,3 +204,28 @@ def test_table_policies(tiny, tmp_path):
     rows = torch.tensor([0, 5, 16000])
     err = (table(rows) - dense[rows]).norm() / dense[rows].norm()
     assert abs(float(err) - stats["rel_err"]) < 0.05
+
+
+def test_lean_indexer_scores_are_the_vendors(tiny):
+    """The re-compiled indexer forward (one bmm, no per-query copy of the keys) selects what the vendor's does."""
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as mod
+
+    from omk_qad import ptq
+
+    cls = mod.Qwen4MoeTextQSAIndexer
+    model, _ = load_text_causal_lm(str(tiny), "cpu", torch.float32, "tern")
+    assert cls._omk_lean_scores and ptq.qwen4_lean_indexer()
+    lean = cls.forward
+    x = torch.randint(1000, 200000, (2, 300), generator=torch.Generator().manual_seed(11))  # > budget 64: it selects
+    picked = []
+    hook = model.model.layers[3].self_attn.indexer.register_forward_hook(lambda _m, _a, out: picked.append(out))
+    with torch.no_grad():
+        got = model(input_ids=x).logits
+        cls.forward = cls._omk_vendor_forward
+        try:
+            want = model(input_ids=x).logits
+        finally:
+            cls.forward = lean
+    hook.remove()
+    assert torch.equal(picked[0], picked[1]) and picked[0].shape[-1] < 300
+    assert torch.allclose(got, want, atol=1e-5, rtol=1e-5), float((got - want).abs().max())

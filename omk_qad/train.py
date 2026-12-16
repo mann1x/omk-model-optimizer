@@ -924,7 +924,8 @@ def build_student(a, layout: dict):
     say(f"student: {len(latents)} latents ({sum(lat.param.numel() for lat in latents.values()) / 1e9:.3f}B as "
         f"{a.latent_dtype}; {n_q / 1e9:.3f}B fake-quantized), fp params {sum(p.numel() for p in fp_params) / 1e6:.2f}M,"
         f" head {head_name} ({'tied' if tied else 'untied'}); ternary {n_t / 1e9:.3f}B"
-        f" ({getattr(a, 'ternary_method', 'top:86') if n_t else '-'})")
+        f" ({getattr(a, 'ternary_method', 'top:86') if n_t else '-'})"
+        + (f"; on {a.device}: {torch.cuda.memory_allocated(a.device) / 2**30:.2f} GiB" if cuda else ""))
     return student, latents, fp_params, ctl, head_name
 
 
