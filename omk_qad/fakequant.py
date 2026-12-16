@@ -417,6 +417,7 @@ class Latent:
         self.msq: torch.Tensor | None = None  # imatrix E[x^2] per expert [E, C] (set_imatrix)
         self._imp: dict = {}
         self._imp_ready: dict = {}  # (segment, expert, rows) -> ternary.clamped_importance of that chunk
+        self._kernel_args: tuple | None = None  # (signs, colperm) on the serving device, for omk_qad.tern_cuda
 
     def _init_folded(self) -> None:
         """Ternary weight: every row is in a ternary segment sharing one column order; store the folded latent."""
@@ -502,22 +503,42 @@ class Latent:
         A batch is a run of chunks with equal row counts, adjoining row slices and the same cache state (all to
         encode, or all current), of at most SERVE_BATCH_ELEMS values.
         """
+        from . import tern_cuda
+
         dev, k, cap = self.dev, 0, max(1, SERVE_BATCH_ELEMS // self.cols)
+        kernel = tern_cuda.usable(dev, self.codec.ternary_method)  # CUDA: two kernels, the torch path's bits
+        if kernel and self._kernel_args is None:
+            self._kernel_args = (self.basis.signs.to(dev), None if self.colperm is None else self.colperm.to(dev))
 
         def flush(seg: Segment, pend: list) -> None:
             n, b = pend[0][2], len(pend)
             rows = pend[0][1] if b == 1 else slice(pend[0][1].start, pend[-1][1].stop)
+            d = None
             if pend[0][4] is None:
                 imps = [self._ready_importance(seg, e, n) for _, _, _, e, _ in pend]
                 ready = None if imps[0] is None else torch.stack(imps)[:, None]
-                payload, d = self.codec.encode_decode_ternary(w[rows].to(dev), ready, b)
+                if kernel:
+                    payload = tern_cuda.encode(w[rows].to(dev).float(), self.codec.ternary_method, ready, b)
+                    if tern_cuda.verifying():
+                        tern_cuda.check(f"encode {self.name}",
+                                        self.codec.encode_decode_ternary(w[rows].to(dev), ready, b)[0], payload)
+                else:
+                    payload, d = self.codec.encode_decode_ternary(w[rows].to(dev), ready, b)
                 for i, item in enumerate(pend):
                     self._cache[item[0]] = (self.version, self.ctl.step, payload[i * n : (i + 1) * n])
                 self.ctl.stats["encodes"] += b
             else:
-                packed = pend[0][4] if b == 1 else torch.cat([item[4] for item in pend])
-                d = self.codec.decode(seg.qtype, packed, b * n, self.cols, dev)
-            out[rows] = self._to_model(d).to(dtype)
+                payload = pend[0][4] if b == 1 else torch.cat([item[4] for item in pend])
+                if not kernel:
+                    d = self.codec.decode(seg.qtype, payload, b * n, self.cols, dev)
+            if kernel:
+                u = tern_cuda.unfold(payload, b * n, self.cols, self.basis.block, *self._kernel_args)
+                if tern_cuda.verifying():
+                    tern_cuda.check(f"unfold {self.name}",
+                                    self._to_model(self.codec.decode(seg.qtype, payload, b * n, self.cols, dev)), u)
+                out[rows] = u.to(dtype)
+            else:
+                out[rows] = self._to_model(d).to(dtype)
 
         for seg in self.segments:
             pend: list = []

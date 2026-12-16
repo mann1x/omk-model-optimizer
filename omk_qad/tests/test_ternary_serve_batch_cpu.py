@@ -5,7 +5,8 @@
 Experts of one tensor are encoded + unfolded in one call. Checked against the previous path (SERVE_BATCH_ELEMS = 0):
 served weight, cached payloads and the encode count, with and without an imatrix, with a column permutation, for a
 fresh encode and for a cache hit, at several batch sizes (one chunk, part of the segment, the whole segment).
-Device: OMK_TEST_DEVICE (default cpu), so the same test runs on a GPU.
+Device: OMK_TEST_DEVICE (default cpu), so the same test runs on a GPU -- where the batched path uses the CUDA kernels
+of omk_qad.tern_cuda, so both it and the torch batched path (kernels off) are held to the chunk path's bits.
 """
 
 import os
@@ -14,7 +15,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from omk_qad import fakequant
+from omk_qad import fakequant, tern_cuda
 from omk_qad.fakequant import Codec, Control, Latent, Segment, expert_chunks
 from omk_qad.ternary import G, clamped_importance, ternarize
 
@@ -62,11 +63,16 @@ def test_batched_serving_is_the_chunk_path_bit_for_bit(weighted, permuted, monke
     assert len(lat.segments[0].chunks) == E
     ref = _serve(lat, 0, monkeypatch)
     assert ref[3] == E and torch.equal(ref[0], ref[2])
-    for elems in (R * C, 2 * R * C, 4 * R * C + 1, 1 << 25):  # 1, 2, 4 chunks a call, the whole segment
-        got = _serve(lat, elems, monkeypatch)
-        assert got[3] == E, elems
-        for a, b in zip(ref[:3], got[:3], strict=True):
-            assert a.dtype == b.dtype and torch.equal(a, b), elems
+    monkeypatch.setattr(tern_cuda, "_checked", {"calls": 0, "values": 0})
+    monkeypatch.setattr(tern_cuda, "VERIFY", 5)  # the in-process cross-check runs on the first kernel calls
+    for kernel in (True, False):
+        monkeypatch.setattr(tern_cuda, "ENABLED", kernel)
+        for elems in (R * C, 2 * R * C, 4 * R * C + 1, 1 << 25):  # 1, 2, 4 chunks a call, the whole segment
+            got = _serve(lat, elems, monkeypatch)
+            assert got[3] == E, (kernel, elems)
+            for a, b in zip(ref[:3], got[:3], strict=True):
+                assert a.dtype == b.dtype and torch.equal(a.view(torch.int32) if a.is_floating_point() else a,
+                                                          b.view(torch.int32) if b.is_floating_point() else b), elems
 
 
 def test_ternarize_blocks_equal_their_separate_results():
