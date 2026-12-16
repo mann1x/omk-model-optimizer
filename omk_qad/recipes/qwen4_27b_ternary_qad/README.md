@@ -20,8 +20,9 @@ What Qwen4 needed in the trainer (all in `omk_qad`, tests `tests/test_qwen4_*`):
   checkpointing keeps every layer's input).
 - The indexer's `index_qk_proj` weights are fixed at the teacher's values: a top-k selection passes no gradient, and
   a latent that never delivers one blocks the ordered all-reduce of `--dp`.
-- `--gate 0.03`: the "unquantized" student carries the ternary table, so its KL to the teacher is 0.008-0.010, at the
-  teacher's own run-to-run floor (0.011 on generated positions; context positions are not reproducible, 0.20).
+- `--gate 0.1`: the "unquantized" student is not the teacher here. On 62,998 scored positions (16 windows) its KL to
+  the teacher cache is 0.040 with the ternary table and 0.017 with the dense one; 0.017 is this model's run-to-run
+  floor (context positions are not reproducible at all, 0.20). The table's 0.023 is a floor training works against.
 - `--export-only ""`: the embedding trains through its ternary encoding.
 
 Early curve of the smoke (lr 1e-5): PTQ init klk 3.56, top-1 0.32 -> 1.19, 0.70 after 6 two-row steps.

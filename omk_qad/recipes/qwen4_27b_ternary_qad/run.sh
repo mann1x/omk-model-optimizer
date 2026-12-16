@@ -46,10 +46,11 @@ EXPORT_PREFIX=(nice -n 10 taskset -c 16-31)
 SEQ=16384; N_TRAIN=5475; N_EVAL=316                               # windows (windows: prints the counts and sha256)
 RECIPE=(--mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --llama-cpp "$LLAMA_CPP" --seq "$SEQ" --topk 64
         --mtp train)
-# --export-only "": the embedding is trained through its ternary encoding. --gate 0.03: the unquantized student of
-# this model carries the ternary table, its KL to the teacher is 0.008-0.010 (teacher run-to-run floor 0.011).
+# --export-only "": the embedding is trained through its ternary encoding. --gate 0.1: the "unquantized" student of
+# this model is not the teacher: it carries the ternary table (klk 0.040 on 62,998 scored positions of 16 windows,
+# 0.017 with the dense table = this model's run-to-run floor). 0.1 still stops a wrong model or cache (klk > 1).
 STUDENT=(--imatrix "$CACHE/imatrix.gguf" --imatrix-convention msq --ternary-method top:86 --latent-dtype fp16
-         --export-only "" --ple-table "$TABLE" --gate 0.03)
+         --export-only "" --ple-table "$TABLE" --gate 0.1)
 TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 --bs 1 --data-order cache --n-seq "$N_TRAIN"
        --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5 --min-lr 1e-7 --warmup 100 --beta1 0
        --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4 --ggml-refresh 4 --no-track-move
