@@ -74,3 +74,22 @@ def test_cli_writes_shuffled_windows_and_stats(tmp_path):
         assert stats["sha256"] == hashlib.sha256(data).hexdigest()
         outs.append(data)
     assert outs[0] == outs[1]
+
+
+def test_cuts_drop_the_loop_of_an_answered_prompt(tmp_path):
+    """``cuts`` keeps a turn's generated tokens up to the cut: the rest is neither scored nor context."""
+    import pytest
+
+    src = tmp_path / "seqs.jsonl"
+    src.write_text("".join(json.dumps(r) + "\n" for r in _rows()))
+    got = []
+    stats = build([str(src)], lambda g, n, x, r: got.append((n, x, r)), 64, 32, 0, 0, {248056}, {"p3/c/1": 4})
+    assert stats["cut"] == 1 and stats["cut_tokens"] == 26
+    ids = [t for _, x, _ in got for t in x]
+    assert {200, 201, 202, 203} <= set(ids) and not set(range(204, 230)) & set(ids)
+    assert sum(int(r.sum()) for _, _, r in got) == 2 + 3 + 4 + 7  # a/1, a/2, the cut c/1, the trajectory
+    stats = build([str(src)], lambda *_: None, 64, 32, 0, 0, {248056}, {"p3/c/1": 4, "p9_eval/x/1": 7})
+    assert stats["cut"] == 1  # an id of a part that is not being built is not this build's business
+    for bad in ({"p3/c/9": 4}, {"p3/c/1": 31}, {"p2/r/0": 2}):  # unknown id, beyond the turn, a trajectory
+        with pytest.raises(ValueError, match="--cuts"):
+            build([str(src)], lambda *_: None, 64, 32, 0, 0, {248056}, bad)

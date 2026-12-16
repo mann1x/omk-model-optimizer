@@ -919,6 +919,28 @@ def build_student(a, layout: dict):
     a.softcap = softcap_of(student)
     student.config.use_cache = False
     student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    # Qwen4's sparse-attention indexer only SELECTS keys (a top-k): no gradient reaches its weights, so a latent of it
+    # would wait for one at every step ("undelivered": 11 per step on the pruned 27B). Fixed at the teacher's values.
+    selectors = {f"{mn}.{pn}" for mn, m in student.named_modules() if type(m).__name__ == "Qwen4MoeTextQSAIndexer"
+                 for pn, _ in m.named_parameters()}
+    held_sel = [n for n in sorted(selectors & set(latents)) if not latents[n].frozen]
+    for n in held_sel:
+        latents[n].freeze()
+    if held_sel:
+        say(f"INDEXER {len(held_sel)} latents fixed (selection only: no gradient reaches them), e.g. {held_sel[0]}")
+    from .mtp import has_streams
+
+    if cuda and has_streams(student.config):
+        # Qwen4 carries hc_count residual streams between layers; with float32 norm / mixer parameters they come out
+        # of every layer as float32, and gradient checkpointing keeps each layer's input: 0.5 GiB per layer at 16,384
+        # tokens, 20 GiB for the pruned 27B, which did not leave room for the step on a 95 GiB card. Handed on in
+        # the compute dtype (what the bf16 teacher's streams are) they are half that.
+        def half(_module, _args, out):
+            return out.to(ctl.compute_dtype) if torch.is_tensor(out) else out
+
+        for layer in student.get_decoder().layers:
+            layer.register_forward_hook(half)
+        say(f"STREAMS between layers handed on as {ctl.compute_dtype} ({student.config.hc_count} per token)")
     n_q = sum(lat.param.numel() for lat in latents.values() if lat.segments)
     n_t = sum(lat.param.numel() for lat in latents.values() if lat.basis is not None)
     say(f"student: {len(latents)} latents ({sum(lat.param.numel() for lat in latents.values()) / 1e9:.3f}B as "
@@ -1500,6 +1522,8 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
                 tot += loss.item()
         z.backward(zd.grad)
     if not frozen:
+        if wh.grad is None:  # role data: every chunk was skipped (omk_qad.ids_windows drops such windows)
+            raise RuntimeError("train_step: no scored position in this batch (every row is context only)")
         head.on_grad(wh.grad)
     lb = probe.pop_lb() if probe is not None else None  # router load-balance term of this forward (router_telemetry)
     if lb is not None and info is not None:

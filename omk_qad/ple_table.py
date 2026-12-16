@@ -224,9 +224,14 @@ def install(model: nn.Module, policy: str, dtype: torch.dtype, log=print) -> dic
 
 
 def to_device(model: nn.Module, device: str | torch.device) -> nn.Module:
-    """``model.to(device)`` that leaves a :class:`FrozenRows` table where it is (the host)."""
+    """``model.to(device)`` that leaves a frozen table (:class:`FrozenRows`, :class:`TernaryRows`) on the host.
+
+    The table is system-RAM data: a lookup reads a few rows per token there and the model moves the result (the
+    vendor's own ``ngram_embedding(ids.to(table device)).to(ids.device)``). On the GPU the packed ternary table of
+    the pruned 27B would hold 5 GiB a 16,384-token training step needs (bm-926, owner 2026-12-16).
+    """
     held = {n: (p, a, getattr(p, a)) for n, (p, a) in table_modules(model).items()
-            if isinstance(getattr(p, a), FrozenRows)}
+            if isinstance(getattr(p, a), (FrozenRows, TernaryRows))}
     for parent, attr, _ in held.values():
         setattr(parent, attr, nn.Identity())
     model.to(device)

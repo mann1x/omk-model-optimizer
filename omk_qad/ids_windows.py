@@ -18,6 +18,11 @@ does not cost a ``--seq``-long forward of padding. A sequence that holds a ``--d
 and video placeholders stand for embeddings a text-only forward does not have. Window order is shuffled with
 ``--seed`` (the trainer reads a cache in file order).
 
+``--cuts FILE`` (JSON ``{"part/id": generated tokens to keep}``, e.g. from the recipe's ``loop_cuts.py``): an answered
+prompt whose turn ends in a degenerate loop keeps its generated tokens up to the cut, so the loop is neither scored
+nor context. An id of the file that no row of its part carries is an error (a part that is not among ``--seqs``,
+e.g. the eval split's ids while building the train windows, is ignored).
+
 Writes ``OUT`` (``{id, ids, role}``, every row exactly ``--seq`` long) and ``OUT``'s ``.stats.json`` (windows, sha256,
 windows per group, tokens by role, dropped sequences), data first, like ``rollouts``.
 """
@@ -92,10 +97,12 @@ class GroupPacker:
         return out
 
 
-def build(paths: list[str], sink, seq: int, stride: int, pad: int, sep: int | None, drop: set[int]) -> dict:
+def build(paths: list[str], sink, seq: int, stride: int, pad: int, sep: int | None, drop: set[int],
+          cuts: dict[str, int] | None = None) -> dict:
     """Stream every row of ``paths`` into windows; ``sink(group, name, ids, roles)`` takes each finished window."""
     stats = {"sequences": 0, "dropped": Counter(), "windowed": 0, "packed": 0, "tokens_by_role": [0] * N_ROLES,
-             "groups": Counter(), "tokens": 0}
+             "groups": Counter(), "tokens": 0, "cut": 0, "cut_tokens": 0}
+    cuts, seen, parts = dict(cuts or {}), set(), set()
     packers: dict[str, GroupPacker] = {}
 
     def emit(group, done):
@@ -113,6 +120,15 @@ def build(paths: list[str], sink, seq: int, stride: int, pad: int, sep: int | No
                 if not line.strip():
                     continue
                 row = json.loads(line)
+                parts.add(str(row.get("part", "?")))
+                key = f"{row.get('part', '?')}/{row.get('id')}"
+                if key in cuts:
+                    if "gen_ids" not in row or not 0 < cuts[key] <= len(row["gen_ids"]):
+                        raise ValueError(f"--cuts {key}: not an answered prompt with more than {cuts[key]} tokens")
+                    seen.add(key)
+                    stats["cut"] += 1
+                    stats["cut_tokens"] += len(row["gen_ids"]) - cuts[key]
+                    row["gen_ids"] = row["gen_ids"][: cuts[key]]
                 ids, roles = seq_roles(row)
                 group, name = group_of(row), str(row.get("id", stats["sequences"]))
                 if not (roles > 0).any():
@@ -132,6 +148,9 @@ def build(paths: list[str], sink, seq: int, stride: int, pad: int, sep: int | No
                     emit(group, packers.setdefault(group, GroupPacker(seq, pad, sep)).add(name, ids, roles))
     for group, packer in packers.items():
         emit(group, packer.flush())
+    missing = sorted(k for k in set(cuts) - seen if k.split("/", 1)[0] in parts)
+    if missing:
+        raise ValueError(f"--cuts: no row for {missing[:5]} ({len(missing)} ids)")
     stats["dropped"], stats["groups"] = dict(stats["dropped"]), dict(sorted(stats["groups"].items()))
     return stats
 
@@ -148,6 +167,7 @@ def main() -> None:
     ap.add_argument("--drop-tokens", default=",".join(map(str, QWEN_MEDIA)),
                     help="leave out a sequence that holds one of these ids (default: image / video placeholders)")
     ap.add_argument("--seed", type=int, default=0, help="window order (-1: keep the build order)")
+    ap.add_argument("--cuts", default="", help='JSON {"part/id": generated tokens to keep} (turns that end in a loop)')
     a = ap.parse_args()
     from .runctl import atomic_json
 
@@ -163,7 +183,8 @@ def main() -> None:
             spans.append((tmp.tell(), len(data)))
             tmp.write(data)
 
-        stats = build(a.seqs, sink, a.seq, a.stride or a.seq // 2, a.pad, sep, drop)
+        cuts = json.loads(Path(a.cuts).read_text()) if a.cuts else None
+        stats = build(a.seqs, sink, a.seq, a.stride or a.seq // 2, a.pad, sep, drop, cuts)
         if not spans:
             raise SystemExit("no windows: every sequence was dropped or nothing was generated")
         order = list(range(len(spans)))
