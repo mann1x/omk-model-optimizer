@@ -74,7 +74,10 @@ def score(gguf: str, eval_pt: str, binary: str, topk: int = 256, n_vocab: int = 
                 f["klk"] += kl
                 f["miss"] += float((pt * miss).sum())
             done = sum(v["n"] for v in acc)
-            log(f"row {r + 1}/{n_rows} ({k + 1}/{len(rows)}) {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s")
+            run_klk = sum(v["klk"] for v in acc) / max(done, 1)
+            run_top1 = sum(v["top1"] for v in acc) / max(done, 1)
+            log(f"row {r + 1}/{n_rows} ({k + 1}/{len(rows)}) {fams[fam_of[r]]} scored {done} {time.time() - t0:.0f}s"
+                f" running klk {run_klk:.4f} top1 {run_top1:.4f}")
     finally:
         g.close()
     n = sum(v["n"] for v in acc)
