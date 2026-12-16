@@ -109,7 +109,11 @@ def load_text_causal_lm(model_dir: str, device: str, dtype: torch.dtype = torch.
     else:
         sdpa_without_gqa()
     model.eval()
-    return model, AutoTokenizer.from_pretrained(model_dir)
+    # Qwen4: the root holds the vendor's own tokenizer (remote code + tiktoken.model); the standard files the trainer
+    # and the GGUF converter read are in tokenizer-compat/.
+    compat = Path(model_dir) / "tokenizer-compat"
+    use_compat = (compat / "tokenizer.json").exists() and not (Path(model_dir) / "tokenizer.json").exists()
+    return model, AutoTokenizer.from_pretrained(str(compat if use_compat else model_dir))
 
 
 def calib_batches(tokenizer, path: str, n_seqs: int, seq: int, seed: int = 0) -> list[torch.Tensor]:

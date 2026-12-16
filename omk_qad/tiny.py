@@ -11,6 +11,10 @@ of 256 (the GGML super-block).
   python -m omk_qad.tiny --kind dense_tied --out DIR   # Qwen3.5-4B shape (qwen3_5_text, tied embeddings)
   python -m omk_qad.tiny --kind gemma4_moe --out DIR   # Gemma-4 26B-A4B shape (gemma4_text: sliding + full
                                                        # attention, k=v on full layers, router.proj, softcap)
+  python -m omk_qad.tiny --kind qwen4_moe --out DIR    # Qwen4-35B-A3B shape (qwen4_moe: hyper-connections, indexed
+                                                       # attention, PLE block with a sharded n-gram table), saved
+                                                       # as the multimodal class with a 1-block vision tower and the
+                                                       # tokenizer under tokenizer-compat/, like the real checkpoint
 """
 
 import argparse
@@ -26,6 +30,7 @@ REFERENCE = {
     "dense": "Qwen/Qwen3.6-27B",
     "dense_tied": "Qwen/Qwen3.5-4B",  # the smoke target: one tensor is both the lookup table and the head
     "gemma4_moe": "google/gemma-4-26B-A4B-it",  # bf16 recovery target (tied embeddings, final-logit softcap)
+    "qwen4_moe": "Qwen/Qwen4-35B-A3B",  # ternary QAD target (bm-926): its prunes share the architecture
 }
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja")
 
@@ -64,6 +69,109 @@ SHRINK_GEMMA4 = {  # 5 sliding + 1 full layer, as the 26B-A4B's period; head dim
 }
 
 
+SHRINK_QWEN4 = {  # 3 linear + 1 indexed layer (the model's period), PLE on layer 2 (one-indexed) as in the 35B
+    "hidden_size": 256,
+    "num_hidden_layers": 4,
+    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 128,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 4,
+    "max_position_embeddings": 4096,
+    "num_experts": 8,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 256,
+    "shared_expert_intermediate_size": 256,
+    "hc_lowrank": 256,  # 4 residual streams of 256 stay (hc_count)
+    "ngram_vocab_size_base": 1000,  # 16 hash heads of ~1,000 rows; the row width stays 128 (ple_embed_dim 2048 / 16)
+    "make_ngram_vocab_size_divisible_by": 64,
+    "split_ngram_parts": 4,  # the checkpoint stores the table as shard_0..3, the model as one tensor
+    "indexer_n_heads": 2,
+    "indexer_head_dim": 64,
+    "indexer_budget": 64,
+}
+SHRINK_QWEN4_VISION = {
+    "depth": 1,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_heads": 2,
+    "out_hidden_size": 256,
+    "num_position_embeddings": 64,
+}
+
+
+def _fuse_experts_on_disk(path: Path) -> None:
+    """Rewrite a saved checkpoint with the vendor's fused expert layout.
+
+    One ``experts.gate_up_proj`` [E, 2I, H] and one ``experts.down_proj`` [E, H, I] per block. ``save_pretrained``
+    (transformers 5.27) writes ``experts.<e>.gate_proj / up_proj / down_proj .weight`` instead; Qwen4-35B-A3B and its
+    prunes ship the fused tensors.
+    """
+    import re
+
+    from safetensors.torch import load_file, save_file
+
+    sd = load_file(str(path))
+    pat = re.compile(r"^(.*\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+    groups: dict[str, dict[tuple[int, str], torch.Tensor]] = {}
+    for key in list(sd):
+        m = pat.match(key)
+        if m:
+            groups.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = sd.pop(key)
+    for prefix, parts in groups.items():
+        n = 1 + max(e for e, _ in parts)
+        sd[f"{prefix}.gate_up_proj"] = torch.stack(
+            [torch.cat([parts[(e, "gate_proj")], parts[(e, "up_proj")]], dim=0) for e in range(n)]
+        )
+        sd[f"{prefix}.down_proj"] = torch.stack([parts[(e, "down_proj")] for e in range(n)])
+    if groups:
+        save_file(sd, str(path), metadata={"format": "pt"})
+
+
+def make_tiny_qwen4(out: Path, seed: int = 0, std: float = 0.05) -> Path:
+    """Save a tiny ``Qwen4MoeForConditionalGeneration`` checkpoint laid out like Qwen4-35B-A3B.
+
+    No MTP head: transformers' classes do not carry it (the real checkpoint's ``mtp.*`` tensors are ignored on load).
+    """
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+
+    cfg = json.loads(Path(hf_hub_download(REFERENCE["qwen4_moe"], "config.json")).read_text())
+    text, vision = dict(cfg["text_config"]), dict(cfg["vision_config"])
+    text.update(SHRINK_QWEN4)
+    vision.update(SHRINK_QWEN4_VISION)
+    for key in (
+        "mtp",
+        "mtp_num_hidden_layers",
+        "mtp_use_dedicated_embeddings",
+        "full_attention_interval",
+        "dtype",
+    ):
+        text.pop(key, None)
+    vision.pop("dtype", None)
+    top = {k: v for k, v in cfg.items() if k.endswith("_token_id") or k == "tie_word_embeddings"}
+    config = Qwen4MoeConfig(text_config=text, vision_config=vision, **top)
+    config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    torch.manual_seed(seed)
+    model = Qwen4MoeForConditionalGeneration(config)
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.ndim >= 2:
+                param.normal_(0.0, std)
+    model = model.to(torch.bfloat16)
+    out.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(out)
+    _fuse_experts_on_disk(out / "model.safetensors")
+    compat = out / "tokenizer-compat"
+    compat.mkdir(exist_ok=True)
+    for fname in TOKENIZER_FILES:
+        shutil.copy(
+            hf_hub_download(REFERENCE["qwen4_moe"], fname, subfolder="tokenizer-compat"),
+            compat / fname,
+        )
+    return out
+
+
 def tiny_text_config(kind: str, mtp: bool = False) -> dict:
     """The reference text config with sizes shrunk (no weights downloaded); ``mtp`` keeps one MTP layer."""
     cfg = json.loads(Path(hf_hub_download(REFERENCE[kind], "config.json")).read_text())
@@ -98,6 +206,12 @@ def make_tiny(kind: str, out: Path, seed: int = 0, std: float = 0.05, mtp: bool 
 
     if mtp and kind == "gemma4_moe":
         raise ValueError("gemma4_moe has no MTP layer (its drafter is a separate assistant model)")
+    if kind == "qwen4_moe":
+        if mtp:
+            raise ValueError(
+                "qwen4_moe: the MTP head is not part of transformers' classes (see omk_qad.mtp)"
+            )
+        return make_tiny_qwen4(out, seed, std)
     text = tiny_text_config(kind, mtp)
     config_cls, model_cls = {
         "moe": (Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM),

@@ -1,0 +1,7 @@
+# omk-modelopt-q4: the pins that differ from requirements.txt for models that need transformers' `qwen4_moe`
+# (Qwen4-35B-A3B and its prunes). Applied AFTER requirements.txt:
+#   pip install -r requirements-qwen4.txt "torch==2.10.0" "numpy==1.26.4"     (PyPI; never -c requirements-torch.txt: it carries the torch index)
+# Same versions as the bs2 env the Qwen4 expert maps and prunes were made with (2026-12).
+transformers==5.27.0
+tokenizers==0.23.3
+huggingface_hub==2.7.0
