@@ -112,7 +112,7 @@ case "${1:-}" in
               >> "$RUN/evalckpt/$3.log" 2>&1 < /dev/null ;;
   ref)      env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export "${RECIPE[@]}" \
               "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --ternary-type "${TYPE:-PTQ1_0}" \
-              --ref-ids "$3" --ref-logits "$4" ${REF_FLOAT32:+--ref-float32} ${REF_Q8_ACT:+--ref-q8-act} ${PROTECT:+--protect "$PROTECT"} ${PROTECT_TYPES:+--protect-types "$PROTECT_TYPES"} ;;
+              --ref-ids "$3" --ref-logits "$4" ${REF_FLOAT32:+--ref-float32} ${REF_Q8_ACT:+--ref-q8-act} ${REF_DUMP:+--ref-dump "$REF_DUMP"} ${PROTECT:+--protect "$PROTECT"} ${PROTECT_TYPES:+--protect-types "$PROTECT_TYPES"} ;;
   export-seed) env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export \
               "${RECIPE[@]}" "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --gguf "$2" \
               --ternary-type "$3" --file-type "$3" --out "$2.export" ;;

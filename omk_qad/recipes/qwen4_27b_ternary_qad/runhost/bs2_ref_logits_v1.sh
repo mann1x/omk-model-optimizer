@@ -18,7 +18,7 @@ IDS=$T/ref_ids_oc2901.txt
 echo "760 3841 13477 37550 33075 888 279 15217 5388 13 733 220 16 24 21 24 11 33986 220 16 16 25286 383 279 16820 26 279 13234 5743 383 5589 220 17 19 13 687 15336 1393 1590 460 307 413 307 361 220 17 745 15336 1393 12 16 8 478 15336 1393 12 17 8" > $IDS
 n=$(wc -w < $IDS); [ "$n" = 58 ] || { say "REF1_ABORT $n ids, expected 58"; exit 1; }; say "REF1_IDS $n tokens from $IDS"
 # VARIANTS: ptq1_0 (bf16 autocast, as trained), prot (the -prot GGUF's layout), ptq1_0-f32 (float32 body, opencoti #2957),
-# ptq1_0-f32q8act (float32 + q8_0-rounded ternary matmul inputs, #2960).
+# ptq1_0-f32q8act (float32 + q8_0-rounded ternary matmul inputs, #2960), ptq1_0-f32q8act-dump (the same + per-block dumps, #2963).
 # Each variant holds $out.running (mkdir) while it runs, so a second instance of this script skips it and waits.
 for v in ${VARIANTS:-ptq1_0 prot ptq1_0-f32 ptq1_0-f32q8act}; do
   out=$O/backup_models-$v-cpu.npy
@@ -29,11 +29,15 @@ for v in ${VARIANTS:-ptq1_0 prot ptq1_0-f32 ptq1_0-f32q8act}; do
     [ $v = prot ] && { P=attention=teacher,embedding=teacher,linear_attn=teacher,lm_head=teacher,shared_experts=teacher; PT=Q6_K,shared_experts=Q8_0; }
     [ $v = ptq1_0-f32 ] && F=1
     Q8=; [ $v = ptq1_0-f32q8act ] && { F=1; Q8=1; }   # opencoti #2960: q8_0 activations at every ternary matmul
-    MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT REF_FLOAT32=$F REF_Q8_ACT=$Q8 bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
+    D=; [ $v = ptq1_0-f32q8act-dump ] && { F=1; Q8=1; D=$O/backup_models-ptq1_0-f32q8act.ref_dump; }   # #2963: per block
+    MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT REF_FLOAT32=$F REF_Q8_ACT=$Q8 REF_DUMP=$D bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
     rmdir $out.running
     [ -s $out ] || { say "REF1_FAIL $v: $(tail -n 2 $T/ref_logits_v1.$v.log | tr '\n' ' ' | cut -c1-240)"; continue; }
   fi
   /mnt/sdc/envs/omk-modelopt-q4/bin/python -c "import numpy as n,sys; a=n.load(sys.argv[1]).astype(n.float32); a.tofile(sys.argv[2]); print(a.shape)" $out ${out%.npy}.f32 >> $L 2>&1
+  if [ -n "${D:-}" ] && [ -d "$D" ]; then  # the runtime's dumps are raw float32: a .f32 beside every .npy
+    /mnt/sdc/envs/omk-modelopt-q4/bin/python -c "import numpy as n,sys,pathlib; fs=sorted(pathlib.Path(sys.argv[1]).glob('*.npy')); [n.load(f).astype(n.float32).tofile(f.with_suffix('.f32')) for f in fs]; print(len(fs), 'dump tensors')" "$D" >> $L 2>&1
+  fi
   say "REF1_OK $v $(grep -a REF_LOGITS $T/ref_logits_v1.$v.log | tail -n 1 | cut -c1-200) -> ${out%.npy}.f32"
 done
 # the temporary model goes only when every variant is written and none is still running (another instance)
