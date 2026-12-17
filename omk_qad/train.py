@@ -3702,8 +3702,15 @@ def write_ref_logits(student, head, a) -> None:
     hooks = ref_dump_hooks(student, Path(a.ref_dump)) if a.ref_dump else []
     # on CPU the same bf16 autocast the student trained under (CUDA: hidden_of's own); without it the bf16 rows of the
     # n-gram table meet float32 projections and the forward fails (Qwen4 PLE)
+    f32 = getattr(a, "ref_float32", False) and not cuda
+    if f32:  # a float32 body: on CPU only the n-gram table rows (Qwen4 PLE) are bf16, upcast where they leave
+        tables = [m for n, m in student.named_modules() if n.endswith("ple_embedding")]
+        hooks += [m.register_forward_hook(lambda _m, _i, out: out.float() if torch.is_tensor(out) else out)
+                  for m in tables]
+        say(f"REF_FLOAT32 body in float32, no autocast ({len(tables)} n-gram table outputs upcast)")
     with torch.no_grad():
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not cuda):  # the body only: the head stays float32
+        # default on CPU: the bf16 autocast the student trained under (CUDA: hidden_of's own); the head stays float32
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not cuda and not f32):
             h = hidden_of(student, torch.tensor([ids], device=a.device), cuda)
         logits = softcap(F.linear(h[0].float(), head.served().float()), getattr(a, "softcap", None))
         mtp_logits = None
@@ -3717,7 +3724,7 @@ def write_ref_logits(student, head, a) -> None:
             mtp_logits = softcap(F.linear(z[0].float(), head.served().float()), getattr(a, "softcap", None))
     for hook in hooks:
         hook.remove()
-    if hooks:
+    if a.ref_dump:
         say(f"REF_DUMP {a.ref_dump}: {len(list(Path(a.ref_dump).glob('*.npy')))} tensors")
     if mtp_logits is not None:
         Path(a.ref_mtp_logits).parent.mkdir(parents=True, exist_ok=True)
@@ -3892,6 +3899,8 @@ def main(argv=None) -> None:
     ap.add_argument("--ref-ids", default="", help="export: token ids (text, or a file of them) to write the student's "
                     "logits for, instead of a GGUF (the reference of a runtime gate)")
     ap.add_argument("--ref-logits", default="", help="export --ref-ids: output .npy, float32 [tokens, vocab]")
+    ap.add_argument("--ref-float32", action="store_true", help="export --ref-ids on CPU: the decoder body in float32 "
+                    "instead of the training's bf16 autocast (separates bf16 rounding from a runtime's own error)")
     ap.add_argument("--ref-mtp-logits", default="", help="export --ref-ids: also the MTP head's logits, one row per "
                     "token as a runtime's drafter pairs them (token k with the trunk hidden of k-1; zero for k = 0)")
     ap.add_argument("--ref-dump", default="", help="export --ref-ids: also save each block's outputs for those ids "

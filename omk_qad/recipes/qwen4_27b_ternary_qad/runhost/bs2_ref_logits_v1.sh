@@ -17,14 +17,25 @@ MIN_FREE_G=100 bash $OMNI/recipes/qwen4_35b_a3b_prune/runhost/release_build.sh U
 IDS=$T/ref_ids_oc2901.txt
 echo "760 3841 13477 37550 33075 888 279 15217 5388 13 733 220 16 24 21 24 11 33986 220 16 16 25286 383 279 16820 26 279 13234 5743 383 5589 220 17 19 13 687 15336 1393 1590 460 307 413 307 361 220 17 745 15336 1393 12 16 8 478 15336 1393 12 17 8" > $IDS
 n=$(wc -w < $IDS); [ "$n" = 58 ] || { say "REF1_ABORT $n ids, expected 58"; exit 1; }; say "REF1_IDS $n tokens from $IDS"
-for v in ptq1_0 prot; do
-  out=$O/backup_models-$v-cpu.npy; [ -s $out ] && { say "REF1_SKIP $v exists"; continue; }
-  if [ $v = prot ]; then P=attention=teacher,embedding=teacher,linear_attn=teacher,lm_head=teacher,shared_experts=teacher; PT=Q6_K,shared_experts=Q8_0; else P=; PT=; fi
-  MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
-  [ -s $out ] || { say "REF1_FAIL $v: $(tail -n 2 $T/ref_logits_v1.$v.log | tr '\n' ' ' | cut -c1-240)"; continue; }
+# VARIANTS: ptq1_0 (bf16 autocast, as trained), prot (the -prot GGUF's layout), ptq1_0-f32 (float32 body, opencoti #2957).
+# Each variant holds $out.running (mkdir) while it runs, so a second instance of this script skips it and waits.
+for v in ${VARIANTS:-ptq1_0 prot ptq1_0-f32}; do
+  out=$O/backup_models-$v-cpu.npy
+  [ -s $out ] && [ -s ${out%.npy}.f32 ] && { say "REF1_SKIP $v exists"; continue; }
+  if [ ! -s $out ]; then
+    mkdir $out.running 2>/dev/null || { say "REF1_SKIP $v running elsewhere"; continue; }
+    P=; PT=; F=
+    [ $v = prot ] && { P=attention=teacher,embedding=teacher,linear_attn=teacher,lm_head=teacher,shared_experts=teacher; PT=Q6_K,shared_experts=Q8_0; }
+    [ $v = ptq1_0-f32 ] && F=1
+    MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT REF_FLOAT32=$F bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
+    rmdir $out.running
+    [ -s $out ] || { say "REF1_FAIL $v: $(tail -n 2 $T/ref_logits_v1.$v.log | tr '\n' ' ' | cut -c1-240)"; continue; }
+  fi
   /mnt/sdc/envs/omk-modelopt-q4/bin/python -c "import numpy as n,sys; a=n.load(sys.argv[1]).astype(n.float32); a.tofile(sys.argv[2]); print(a.shape)" $out ${out%.npy}.f32 >> $L 2>&1
   say "REF1_OK $v $(grep -a REF_LOGITS $T/ref_logits_v1.$v.log | tail -n 1 | cut -c1-200) -> ${out%.npy}.f32"
 done
-[ -s $O/backup_models-ptq1_0-cpu.f32 ] && [ -s $O/backup_models-prot-cpu.f32 ] || { say "REF1_KEPT $M (a pass failed; fix and rerun, it is reused)"; exit 1; }
+# the temporary model goes only when every variant is written and none is still running (another instance)
+n=0; while ls -d $O/backup_models-*-cpu.npy.running > /dev/null 2>&1 && [ $n -lt 720 ]; do sleep 10; n=$((n+1)); done
+for v in ${VARIANTS:-ptq1_0 prot ptq1_0-f32}; do [ -s $O/backup_models-$v-cpu.f32 ] || { say "REF1_KEPT $M ($v missing; fix and rerun, it is reused)"; exit 1; }; done
 rm -rf "${M:?}" && echo "$(date -u +%FT%TZ) removed $M (temporary rebuild of the Uw4_ml20_ws 27B for the v1 ref logits; reproducible with release_build.sh Uw4_ml20_ws)" >> /mnt/sdc/omk-model-optimizer/DELETED.log
 say "REF1_DONE temp rebuild removed"
