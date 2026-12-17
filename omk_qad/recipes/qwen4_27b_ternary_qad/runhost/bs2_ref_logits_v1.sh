@@ -25,5 +25,6 @@ for v in ptq1_0 prot; do
   /mnt/sdc/envs/omk-modelopt-q4/bin/python -c "import numpy as n,sys; a=n.load(sys.argv[1]).astype(n.float32); a.tofile(sys.argv[2]); print(a.shape)" $out ${out%.npy}.f32 >> $L 2>&1
   say "REF1_OK $v $(grep -a REF_LOGITS $T/ref_logits_v1.$v.log | tail -n 1 | cut -c1-200) -> ${out%.npy}.f32"
 done
+[ -s $O/backup_models-ptq1_0-cpu.f32 ] && [ -s $O/backup_models-prot-cpu.f32 ] || { say "REF1_KEPT $M (a pass failed; fix and rerun, it is reused)"; exit 1; }
 rm -rf "${M:?}" && echo "$(date -u +%FT%TZ) removed $M (temporary rebuild of the Uw4_ml20_ws 27B for the v1 ref logits; reproducible with release_build.sh Uw4_ml20_ws)" >> /mnt/sdc/omk-model-optimizer/DELETED.log
 say "REF1_DONE temp rebuild removed"

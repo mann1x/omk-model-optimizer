@@ -3700,8 +3700,11 @@ def write_ref_logits(student, head, a) -> None:
     cuda = a.device != "cpu"
     student.eval()
     hooks = ref_dump_hooks(student, Path(a.ref_dump)) if a.ref_dump else []
+    # on CPU the same bf16 autocast the student trained under (CUDA: hidden_of's own); without it the bf16 rows of the
+    # n-gram table meet float32 projections and the forward fails (Qwen4 PLE)
     with torch.no_grad():
-        h = hidden_of(student, torch.tensor([ids], device=a.device), cuda)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not cuda):  # the body only: the head stays float32
+            h = hidden_of(student, torch.tensor([ids], device=a.device), cuda)
         logits = softcap(F.linear(h[0].float(), head.served().float()), getattr(a, "softcap", None))
         mtp_logits = None
         if a.ref_mtp_logits:  # the head's rows as a runtime's drafter computes them, teacher-forced
