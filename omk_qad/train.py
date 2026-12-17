@@ -3698,7 +3698,10 @@ def q8_act_hooks(student, latents: dict, head_name: str, say) -> tuple[list, dic
         if lat.basis is None or name == head_name or name.startswith("mtp."):
             continue
         mod_name, attr = name.rsplit(".", 1)
-        owners.setdefault(student.get_submodule(mod_name), []).append((attr, lat))
+        mod = student.get_submodule(mod_name)
+        if isinstance(mod, torch.nn.Embedding):  # a row lookup, not a matmul: the runtime rounds no activation there
+            continue
+        owners.setdefault(mod, []).append((attr, lat))
     live: dict[int, object] = {}
     hits: dict[str, int] = {}
 
@@ -3755,13 +3758,47 @@ def q8_act_hooks(student, latents: dict, head_name: str, say) -> tuple[list, dic
         return orig(x, w, bias)
 
     tf.linear = linear
+
+    # fused MoE experts: the loop indexes the 3D weights with a tensor (a copy, not a view of the served weight), so
+    # F.linear cannot tell which latent it multiplies; their forward is replaced by the same loop with the rounding
+    import types
+
+    def experts_forward(self, hidden_states, top_k_index, top_k_weights):
+        lat_gu, lat_dn = self._q8_lats
+        out = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
+        for e in hit:
+            e = int(e[0])
+            if e == self.num_experts:
+                continue
+            pos, tok = torch.where(mask[e])
+            gate, up = orig(q8(hidden_states[tok], lat_gu), self.gate_up_proj[e]).chunk(2, dim=-1)
+            h = orig(q8(self.act_fn(gate) * up, lat_dn), self.down_proj[e]) * top_k_weights[tok, pos, None]
+            out.index_add_(0, tok, h.to(out.dtype))
+        for lat in (lat_gu, lat_dn):
+            hits[lat.name] = hits.get(lat.name, 0) + 1
+        return out
+
+    swapped = []
+    for m, items in owners.items():
+        by = dict(items)
+        if "gate_up_proj" in by and "down_proj" in by and getattr(m, "gate_up_proj").dim() == 3:
+            m._q8_lats = (by["gate_up_proj"], by["down_proj"])
+            swapped.append((m, m.forward))
+            m.forward = types.MethodType(experts_forward, m)
     for cfg in {id(c): c for c in (student.config, getattr(student.config, "text_config", None),
                                    student.get_decoder().config) if c is not None}.values():
         cfg._experts_implementation = "eager"  # the per-expert F.linear loop (the one this patch sees)
-    say(f"REF_Q8_ACT q8_0 activations at {sum(len(v) for v in owners.values())} ternary weights (head excluded)")
+    say(f"REF_Q8_ACT q8_0 activations at {sum(len(v) for v in owners.values())} ternary weights (head and embedding "
+        f"excluded; {len(swapped)} experts modules with their own loop)")
 
     def restore():
         tf.linear = orig
+        for m, fwd in swapped:
+            m.forward = fwd
+            del m._q8_lats
 
     return hooks, hits, restore
 
@@ -3816,7 +3853,8 @@ def write_ref_logits(student, head, a, latents: dict | None = None) -> None:
     if q8_restore is not None:
         q8_restore()
         tern = [n for n, lat in latents.items()
-                if lat.basis is not None and n != head.name and not n.startswith("mtp.")]
+                if lat.basis is not None and n != head.name and not n.startswith("mtp.")
+                and not isinstance(student.get_submodule(n.rsplit(".", 1)[0]), torch.nn.Embedding)]
         n_t = len(tern)
         say(f"REF_Q8_ACT rounded inputs of {len(q8_hits)} of {n_t} ternary weights ({sum(q8_hits.values())} matmuls)")
         if len(q8_hits) < n_t:
