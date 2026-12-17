@@ -13,13 +13,19 @@
 #   run.sh snapshot [label]            pin this step's checkpoint (+ an export request) and keep training
 #   run.sh status
 #   run.sh export CKPT OUT.gguf TYPE   GGUF of a checkpoint, TYPE = PTQ1_0 | PQ2_0
+#   run.sh evalckpt CKPT NAME [PROTECT]   one eval of a checkpoint on the cache's eval set, no training (omk_qad.train
+#                                      --eval-ckpt); PROTECT = layout classes served at full precision instead of ternary,
+#                                      CLS[=teacher],... (latent = as trained, teacher = the BF16 model's weight): what a
+#                                      mixed layout of this student would score (owner 2026-12-17: "test with the protected
+#                                      recipe there too"). One GPU: EVAL_GPU (0). EVAL_TABLE=host: the dense n-gram table.
+#                                      Result $RUN/evalckpt/NAME/stage1/eval_ckpt.json, log $RUN/evalckpt/NAME.log
 #   run.sh export-seed OUT.gguf TYPE   GGUF of the untrained step-0 student (PTQ of the teacher)
 #
 # Everything host-specific is in the template below; the rest is the omk_qad command line of the recipe.
 set -euo pipefail
 
 # ---------------------------------------------------------------- template (paths of this host) --
-OMK=/mnt/sdc/omk-model-optimizer/code/omk-qwen4qad                # git checkout of omk-model-optimizer
+OMK=${OMK:-/mnt/sdc/omk-model-optimizer/code/omk-qwen4qad}        # git checkout of omk-model-optimizer
 PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python                       # transformers with qwen4_moe (5.27)
 PYW=/srv/ml/envs/envs/omk-modelopt/bin/python                     # windows: no model, any omk env
 MODEL=/mnt/sdc/ml/qwen4/release/Qwen4-27B-A3B-Coder               # HF ManniX-ITA/Qwen4-27B-A3B-Coder (BF16)
@@ -56,9 +62,10 @@ STUDENT=(--imatrix "$CACHE/imatrix.gguf" --imatrix-convention msq --ternary-meth
          --export-only "" --ple-table "$TABLE" --gate 0.1)
 # --eval-every 200 (owner 2026-12-16; run1 started at 100 and was drained + resumed at step ~105): one eval of the 316
 # held-out windows takes ~14 min on two GPUs, 27 of them were ~6 h on top of the steps. Snapshots stay every 100.
-TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 --bs 1 --data-order cache --n-seq "$N_TRAIN"
-       --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5 --min-lr 1e-7 --warmup 100 --beta1 0
-       --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4 --ggml-refresh 4 --no-track-move
+OPTIM=(--bs 1 --data-order cache --n-seq "$N_TRAIN" --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5
+       --min-lr 1e-7 --warmup 100 --beta1 0 --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4
+       --ggml-refresh 4 --no-track-move)
+TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 "${OPTIM[@]}"
        --eval-every 200 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep "$SNAPSHOT_KEEP" --background-save
        --log-every 1 --allow-change accum dp --wandb-project "$WANDB_PROJECT" --wandb-name "$WANDB_NAME" --out "$OUT")
 CTL=("$PY" -m omk_qad.runctl)
@@ -91,6 +98,12 @@ case "${1:-}" in
   export)   env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export "${RECIPE[@]}" \
               "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --gguf "$3" \
               --ternary-type "$4" --file-type "$4" --out "$3.export" ;;
+  evalckpt) mkdir -p "$RUN/evalckpt"
+            # the run's student and optimizer arguments (the eval reads --loss / --mtp-weight), one process, no W&B
+            env "${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES="${EVAL_GPU:-0}" OMP_NUM_THREADS=8 "$PY" -W ignore -m omk_qad.train \
+              --phase train "${RECIPE[@]}" "${STUDENT[@]}" ${EVAL_TABLE:+--ple-table "$EVAL_TABLE"} --device cuda:0 \
+              "${OPTIM[@]}" --no-wandb --out "$RUN/evalckpt/$3" --eval-ckpt "$2" ${4:+--protect "$4"} \
+              >> "$RUN/evalckpt/$3.log" 2>&1 < /dev/null ;;
   export-seed) env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export \
               "${RECIPE[@]}" "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --gguf "$2" \
               --ternary-type "$3" --file-type "$3" --out "$2.export" ;;

@@ -1110,6 +1110,79 @@ def test_ternary_train_export_ships_the_trained_trits(setup):
     assert proc.returncode == 0 and "Final estimate" in proc.stdout + proc.stderr, proc.stderr[-2000:]
 
 
+def test_eval_ckpt_reads_a_mixed_layout_without_training(setup):
+    """--eval-ckpt repeats a checkpoint's eval without training; --protect serves named classes unquantized (bm-926).
+
+    The question it answers on the real run: what would the ternary student score with its always-on tensors at
+    6-8 bits. Protecting every class with the teacher's weights must land near the teacher (only the trained fp
+    params differ), far below the ternary student.
+    """
+    import shutil
+
+    from omk_qad import train as T
+
+    model, lay = setup["dense_tied"]
+    tl = _ternary_layout(lay, WORK / "layout_tied_ternary.pt")
+    layout = torch.load(tl, weights_only=False)
+    run = WORK / "run_evalckpt_src"
+    for d in (run, *(WORK / f"run_evalckpt_{k}" for k in ("plain", "latent", "teacher"))):
+        if d.exists():
+            shutil.rmtree(d)  # this test's own scratch
+    base = ("omk_qad.train", *TRAIN, "--model", str(model), "--layout", str(tl), "--cache", str(setup["cache_tied"]),
+            "--steps", "2", "--eval-every", "2", "--save-every", "2", "--lr", "6e-5", "--loss", "kl")
+    _run(*base, "--out", str(run))
+    final = run / "stage1" / "final.pt"
+    trained = json.loads((run / "stage1" / "summary.json").read_text())["results"][-1]
+    assert trained["tag"] == "step2"
+    # unset, the two options leave a training run's identity as it was before they existed: a run started on the
+    # older code resumes under this one
+    ident = json.loads((run / "stage1" / "identity.json").read_text())["identity"]
+    assert "eval_ckpt" not in ident and "protect" not in ident and "lr" in ident
+    classes = sorted({t["cls"] for t in layout["targets"].values() if t["cls"]})
+    got = {}
+    for key, protect in (("plain", ""), ("latent", ",".join(TERNARY_CLASSES)),
+                         ("teacher", ",".join(f"{c}=teacher" for c in classes))):
+        out = WORK / f"run_evalckpt_{key}"
+        log = _run(*base, "--out", str(out), "--eval-ckpt", str(final), *(("--protect", protect) if protect else ()))
+        rep = json.loads((out / "stage1" / "eval_ckpt.json").read_text())
+        assert rep["step"] == 2 and rep["protect"] == protect and rep["result"]["tag"] == "ckpt"
+        assert not (out / "stage1" / "last.pt").exists()
+        assert "EVAL_CKPT step 2" in log + (out / "stage1" / "log.txt").read_text()
+        got[key] = rep
+    assert got["plain"]["result"]["klk"] == pytest.approx(trained["klk"], rel=1e-4, abs=1e-6)  # the same student
+    assert got["plain"]["protected_params"] == {}
+    assert 0 < sum(got["latent"]["protected_params"].values()) < got["latent"]["latent_params"]
+    assert set(got["latent"]["protected_params"]) <= {f"{c}=latent" for c in TERNARY_CLASSES}
+    assert got["latent"]["result"]["klk"] != got["plain"]["result"]["klk"]
+    assert sum(got["teacher"]["protected_params"].values()) == got["teacher"]["latent_params"]
+    assert got["teacher"]["result"]["klk"] < 0.2 * got["plain"]["result"]["klk"]
+
+    # the switch itself: a protected latent serves its unfolded latent, or the given weight, not its encoding
+    a = _args(model, latent_dtype="fp16")
+    from omk_qad.ternary import install_layout_signs
+
+    install_layout_signs(layout, print)
+    _, latents, _, _, head_name = T.build_student(a, layout)
+    lat = next(v for n, v in latents.items() if v.basis is not None and n != head_name)
+    plain = lat.served(torch.float32)
+    assert not torch.allclose(plain, lat.model_weight().reshape(lat.shape), atol=1e-4)  # ternary is not the weight
+    lat.protect = True
+    assert torch.equal(lat.served(torch.float32), lat.model_weight().reshape(lat.shape))
+    other = torch.randn(lat.shape)
+    lat.protect = other
+    lat._protected = None
+    assert torch.equal(lat.served(torch.float32), other)
+
+    plan = T.protect_plan("attention=teacher,lm_head", latents, layout)
+    assert set(plan.values()) <= {"teacher", "latent"} and plan and plan[head_name] == "latent"
+    for bad in ("no_such_class", "attention=fp32"):
+        with pytest.raises(SystemExit):
+            T.protect_plan(bad, latents, layout)
+    proc = subprocess.run([sys.executable, "-m", *base, "--out", str(WORK / "run_evalckpt_plain"), "--protect",
+                           "attention"], capture_output=True, text=True, env=CPU_ENV, check=False)
+    assert proc.returncode != 0 and "--protect is read only with --eval-ckpt" in proc.stdout + proc.stderr
+
+
 def test_ternary_stage2_branch_from_iq2_stage1(setup):
     """A model-basis stage-1 checkpoint seeds a ternary stage-2 branch by folding; a basis mix is refused."""
     import shutil

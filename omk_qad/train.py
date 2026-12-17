@@ -2346,6 +2346,61 @@ def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = 
     return light
 
 
+def protect_plan(spec: str, latents, layout: dict) -> dict[str, str]:
+    """``--protect CLS[=teacher],...`` -> {latent name: "latent" | "teacher"} for every latent of a named layout class.
+
+    A weight whose targets span a named and an unnamed class is refused: it is served whole or not at all.
+    """
+    want = {}
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        cls, _, src = item.partition("=")
+        if src not in ("", "latent", "teacher"):
+            raise SystemExit(f"--protect {item}: the source is `latent` (default) or `teacher`")
+        want[cls] = src or "latent"
+    known = {t["cls"] for t in layout["targets"].values() if t["cls"]}
+    if set(want) - known:
+        raise SystemExit(f"--protect: no layout class {sorted(set(want) - known)} (classes: {sorted(known)})")
+    plan = {}
+    for n in latents:
+        cs = {layout["targets"][g]["cls"] for g in layout["by_param"].get(n, [])}
+        hit = cs & set(want)
+        if hit and len(cs) != 1:
+            raise SystemExit(f"--protect: {n} holds targets of {sorted(cs)}, protected only in part")
+        if hit:
+            plan[n] = want[hit.pop()]
+    return plan
+
+
+def eval_checkpoint(a, run: Path, latents, student, layout: dict, run_eval) -> dict:
+    """``--eval-ckpt``: one eval of a checkpoint's weights, no training; with ``--protect`` a mixed layout of it.
+
+    The latents of the protected classes are served at full precision instead of through their quantizer: as trained
+    (the checkpoint's latent, unfolded) or as the teacher holds them (the weight of ``--model``, read off the freshly
+    built student before the checkpoint is loaded). That is the reading of "this class at 6-8 bits, the rest as
+    trained" before such a file is exported or such a layout is trained (bm-926, owner 2026-12-17: the plain GGUF
+    tiers gained most from keeping the always-on tensors high).
+    """
+    plan = protect_plan(getattr(a, "protect", ""), latents, layout)
+    teacher = {n: latents[n].model_weight().to(torch.bfloat16).cpu() for n, src in plan.items() if src == "teacher"}
+    ck = load_state(a.eval_ckpt, latents, student, None, weights_only=True, mmap=True)
+    by_cls: dict = collections.Counter()
+    for n, src in plan.items():
+        latents[n].protect = teacher[n] if src == "teacher" else True
+        cls = layout["targets"][layout["by_param"][n][0]]["cls"]
+        by_cls[f"{cls}={src}"] += latents[n].param.numel()
+    total = sum(lat.param.numel() for lat in latents.values())
+    say(f"PROTECT {len(plan)} of {len(latents)} latents served unquantized, {sum(by_cls.values())} of {total} "
+        f"parameters: {json.dumps(dict(sorted(by_cls.items())))}")
+    r = run_eval("ckpt")
+    out = {"ckpt": str(a.eval_ckpt), "step": int(ck["step"]), "protect": getattr(a, "protect", ""),
+           "protected_params": dict(by_cls), "latent_params": total, "ple_table": getattr(a, "ple_table", ""),
+           "result": r}
+    atomic_json(run / "eval_ckpt.json", out)
+    say(f"EVAL_CKPT step {out['step']} protect [{out['protect']}] klk {r['klk']:.4f} top1 {r['top1']:.4f} "
+        f"-> {run / 'eval_ckpt.json'}")
+    return out
+
+
 def prune_snapshots(run: Path, keep: int) -> list[Path]:
     """Delete all but the ``keep`` newest numbered ``ckpt_stepN.pt`` of ``run`` (0 = keep all); returns the deleted."""
     snaps = sorted(run.glob("ckpt_step*.pt"), key=lambda p: int(p.stem.removeprefix("ckpt_step")))
@@ -2447,6 +2502,9 @@ def train_identity(a) -> dict:
             ident.pop(k, None)
     if ident.get("loop_weight") == 1.0:  # likewise every run before --loop-weight
         ident.pop("loop_weight", None)
+    for k in ("eval_ckpt", "protect"):  # likewise every run before --eval-ckpt (a training run never sets them)
+        if not ident.get(k):
+            ident.pop(k, None)
     if ident.get("cache_epochs") == 1:  # likewise every run before --cache-epochs
         ident.pop("cache_epochs", None)
     if ident.get("dp", 1) <= 1:  # one process: what every run before --dp was (a change of world size is refused)
@@ -2895,6 +2953,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     ctx = _dp.current()  # data parallel (omk_qad.dp); None: one process
     world, rank = (ctx.world, ctx.rank) if ctx is not None else (1, 0)
     main = rank == 0  # rank 0 alone writes the run's files (checkpoints, state, summary, snapshots, identity)
+    if getattr(a, "protect", "") and not getattr(a, "eval_ckpt", ""):
+        raise SystemExit("--protect is read only with --eval-ckpt: a protected latent has no gradient path")
 
     def on_main(fn):  # rank 0 runs fn, every rank gets its result (or its refusal)
         return fn() if ctx is None else ctx.on_main(fn)
@@ -3051,6 +3111,11 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     from .fakequant import preload_modelopt
 
     preload_modelopt()  # bm-903: never first inside a forward (its frames stay pinned): before init eval / resume
+    if getattr(a, "eval_ckpt", ""):  # no training, nothing of a run written but eval_ckpt.json
+        if bf16 or ctx is not None or last_ck.exists() or a.load:
+            raise SystemExit("--eval-ckpt: a qad student, one process (no --dp), a new --out and no --load")
+        eval_checkpoint(a, run, latents, student, layout, run_eval)
+        return
     if a.load and last_ck.exists() and Path(a.load).resolve() != last_ck.resolve() and "load" not in allow:
         raise SystemExit(f"RUN_REFUSED --load {a.load}: {last_ck} exists and would be overwritten by a resume from "
                          "another checkpoint (use a new --branch, or --allow-change load)")
@@ -3913,6 +3978,12 @@ def main(argv=None) -> None:
                     help="train: run-critical settings allowed to differ from the run's identity.json / checkpoint")
     ap.add_argument("--load", default="", help="train: resume from this full checkpoint (default: <run>/last.pt "
                     "if present); export: checkpoint whose weights to export")
+    ap.add_argument("--eval-ckpt", default="", help="train, a new --out, one process: no training. Load this "
+                    "checkpoint's weights, run one eval of the cache's eval set (tag ckpt), write <out>/eval_ckpt.json")
+    ap.add_argument("--protect", default="", help="with --eval-ckpt: layout classes served at full precision instead "
+                    "of through their quantizer, CLS[=latent|teacher],...: latent = as trained (default), teacher = "
+                    "the weight of --model. Reads a mixed layout (e.g. ternary experts, attention at 6-8 bits) "
+                    "before it is exported or trained")
     ap.add_argument("--dp", type=int, default=1,
                     help="train: data parallel over N GPUs (cuda:0..N-1; --device cpu: N gloo processes), one full "
                          "replica each, gradients all-reduced inside backward (omk_qad.dp). An update is N x --accum "

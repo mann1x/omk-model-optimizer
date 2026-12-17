@@ -418,6 +418,10 @@ class Latent:
         self._imp: dict = {}
         self._imp_ready: dict = {}  # (segment, expert, rows) -> ternary.clamped_importance of that chunk
         self._kernel_args: tuple | None = None  # (signs, colperm) on the serving device, for omk_qad.tern_cuda
+        # --eval-ckpt --protect (bm-926): served unquantized. True = the latent itself, a tensor = that model-basis
+        # weight (the teacher's). Never set in a training run: no gradient reaches a protected latent's encoding.
+        self.protect: bool | torch.Tensor | None = None
+        self._protected: tuple | None = None  # (latent version, dtype, weight)
 
     def _init_folded(self) -> None:
         """Ternary weight: every row is in a ternary segment sharing one column order; store the folded latent."""
@@ -614,6 +618,12 @@ class Latent:
     def served(self, dtype: torch.dtype | None = None) -> torch.Tensor:
         """The weight the model runs with: latent with every quantized segment encoded/decoded."""
         dtype = dtype or self.ctl.compute_dtype
+        if self.protect is not None:
+            hit = self._protected
+            if hit is None or hit[0] != self.version or hit[1] != dtype:
+                w = self.model_weight() if self.protect is True else self.protect.to(self.param.device)
+                hit = self._protected = (self.version, dtype, w.reshape(self.shape).to(dtype))
+            return hit[2]
         if self.basis is not None:
             out = self._served_folded(dtype)
             if self.frozen and not self.ctl.bypass:
