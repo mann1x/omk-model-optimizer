@@ -3683,7 +3683,72 @@ def serve_export_only(latents: dict, layout: dict, a) -> list[str]:
     return done
 
 
-def write_ref_logits(student, head, a) -> None:
+def q8_act_hooks(student, latents: dict, head_name: str, say) -> tuple[list, dict, object]:
+    """--ref-q8-act: round the input of every ternary matmul the way a CPU runtime does (opencoti #2960).
+
+    The runtime multiplies the folded weight W' = fold(W[:, colperm]) by fold(x[colperm]) quantised to q8_0 (blocks
+    of 32 along K, d = max|x| / 127, q = round(x / d) in [-127, 127], dequantised with d rounded to fp16). Here each
+    ternary weight's F.linear input becomes unfold(q8(fold(x[colperm])))[inv], which is that product in the model
+    basis. The head (served as the reference's float32 matmul) is left alone. Returns (hooks, hit counts, restore).
+    """
+    import torch.nn.functional as tf
+
+    owners: dict = {}
+    for name, lat in latents.items():
+        if lat.basis is None or name == head_name or name.startswith("mtp."):
+            continue
+        mod_name, attr = name.rsplit(".", 1)
+        owners.setdefault(student.get_submodule(mod_name), []).append((attr, lat))
+    live: dict[int, object] = {}
+    hits: dict[str, int] = {}
+
+    def pre(module, args, items):  # after install()'s own pre-hook: the served tensors are in place
+        del args
+        for attr, lat in items:
+            live[id(module._parameters[attr])] = lat
+
+    hooks = [m.register_forward_pre_hook(lambda mod, args, items=items: pre(mod, args, items))
+             for m, items in owners.items()]
+
+    def q8(x: torch.Tensor, lat) -> torch.Tensor:
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1]).float()
+        if lat.colperm is not None:
+            x2 = x2[:, lat.colperm.to(x2.device)]
+        f = lat.basis.fold(x2)
+        b = f.reshape(f.shape[0], -1, 32)
+        d = b.abs().amax(-1, keepdim=True) / 127
+        q = torch.where(d > 0, torch.round(b / torch.where(d > 0, d, torch.ones_like(d))), torch.zeros_like(b))
+        f = (q.clamp(-127, 127) * d.half().float()).reshape(f.shape)
+        u = lat.basis.unfold(f)
+        if lat.inv is not None:
+            u = u[:, lat.inv.to(u.device)]
+        return u.reshape(shape).to(x.dtype)
+
+    orig = tf.linear
+
+    def linear(x, w, bias=None):
+        lat = live.get(id(w))
+        if lat is None and getattr(w, "_base", None) is not None:
+            lat = live.get(id(w._base))
+        if lat is not None:
+            hits[lat.name] = hits.get(lat.name, 0) + 1
+            x = q8(x, lat)
+        return orig(x, w, bias)
+
+    tf.linear = linear
+    for cfg in {id(c): c for c in (student.config, getattr(student.config, "text_config", None),
+                                   student.get_decoder().config) if c is not None}.values():
+        cfg._experts_implementation = "eager"  # the per-expert F.linear loop (the one this patch sees)
+    say(f"REF_Q8_ACT q8_0 activations at {sum(len(v) for v in owners.values())} ternary weights (head excluded)")
+
+    def restore():
+        tf.linear = orig
+
+    return hooks, hits, restore
+
+
+def write_ref_logits(student, head, a, latents: dict | None = None) -> None:
     """``--ref-ids``: float32 logits [T, V] of the student for one token id sequence (``--ref-logits`` .npy).
 
     The reference a runtime's logits for the exported GGUF are compared with: the student as export sees it, with
@@ -3708,6 +3773,12 @@ def write_ref_logits(student, head, a) -> None:
         hooks += [m.register_forward_hook(lambda _m, _i, out: out.float() if torch.is_tensor(out) else out)
                   for m in tables]
         say(f"REF_FLOAT32 body in float32, no autocast ({len(tables)} n-gram table outputs upcast)")
+    q8_hits, q8_restore = None, None
+    if getattr(a, "ref_q8_act", False):
+        if not f32 or latents is None:
+            raise SystemExit("--ref-q8-act needs --ref-float32 on CPU (and the latents)")
+        q8_hooks, q8_hits, q8_restore = q8_act_hooks(student, latents, head.name, say)
+        hooks += q8_hooks
     with torch.no_grad():
         # default on CPU: the bf16 autocast the student trained under (CUDA: hidden_of's own); the head stays float32
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not cuda and not f32):
@@ -3724,6 +3795,16 @@ def write_ref_logits(student, head, a) -> None:
             mtp_logits = softcap(F.linear(z[0].float(), head.served().float()), getattr(a, "softcap", None))
     for hook in hooks:
         hook.remove()
+    if q8_restore is not None:
+        q8_restore()
+        tern = [n for n, lat in latents.items()
+                if lat.basis is not None and n != head.name and not n.startswith("mtp.")]
+        n_t = len(tern)
+        say(f"REF_Q8_ACT rounded inputs of {len(q8_hits)} of {n_t} ternary weights ({sum(q8_hits.values())} matmuls)")
+        if len(q8_hits) < n_t:
+            missed = sorted(n for n in tern if n not in q8_hits)
+            say(f"REF_Q8_ACT not reached: {missed[:6]}{' ...' if len(missed) > 6 else ''}")
+            raise SystemExit("--ref-q8-act: some ternary matmuls bypassed F.linear; no reference written")
     if a.ref_dump:
         say(f"REF_DUMP {a.ref_dump}: {len(list(Path(a.ref_dump).glob('*.npy')))} tensors")
     if mtp_logits is not None:
@@ -3797,7 +3878,7 @@ def phase_export(a) -> None:
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say, exact=False)
     if a.ref_ids:
         say(f"REF_EXPORT_ONLY served as exported: {serve_export_only(latents, layout, a)}")
-        write_ref_logits(student, latents[head_name], a)
+        write_ref_logits(student, latents[head_name], a, latents)
         return
     if a.out_hf:  # bm-920: the student as a plain HF checkpoint (served weights), instead of a GGUF
         from .recovery import export_dense
@@ -3901,6 +3982,8 @@ def main(argv=None) -> None:
     ap.add_argument("--ref-logits", default="", help="export --ref-ids: output .npy, float32 [tokens, vocab]")
     ap.add_argument("--ref-float32", action="store_true", help="export --ref-ids on CPU: the decoder body in float32 "
                     "instead of the training's bf16 autocast (separates bf16 rounding from a runtime's own error)")
+    ap.add_argument("--ref-q8-act", action="store_true", help="export --ref-ids --ref-float32: q8_0-round the input "
+                    "of every ternary matmul in the folded basis, as a CPU runtime does (opencoti #2960)")
     ap.add_argument("--ref-mtp-logits", default="", help="export --ref-ids: also the MTP head's logits, one row per "
                     "token as a runtime's drafter pairs them (token k with the trunk hidden of k-1; zero for k = 0)")
     ap.add_argument("--ref-dump", default="", help="export --ref-ids: also save each block's outputs for those ids "
