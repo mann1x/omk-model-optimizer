@@ -3803,6 +3803,78 @@ def q8_act_hooks(student, latents: dict, head_name: str, say) -> tuple[list, dic
     return hooks, hits, restore
 
 
+def q8_small_hooks(student, export_json: str, say) -> tuple[dict, object]:
+    """--ref-gguf-small: serve the small non-ternary tensors as the GGUF stores them (opencoti #2975).
+
+    The all-ternary export keeps the hyper-connection mixers (hc_{attn,ffn}_{down,up,inject}, output_hc_down), the
+    linear-attention a / b projections and the n-gram module's key / value projections as Q8_0 and its conv1d as F16;
+    a runtime multiplies the Q8_0 ones with q8_0-rounded activations. Here each such weight becomes its Q8_0 value
+    (blocks of 32 along K, d = max|w| / 127, q = round(w / d), times d rounded to fp16), its F.linear input is
+    q8_0-rounded the same way, and the conv1d weight is rounded to fp16. The count of Q8_0 weights must equal the
+    export manifest's (MTP block excluded), every one must be reached, else no reference. Returns (hits, restore).
+    """
+    import json
+
+    import torch.nn.functional as tf
+
+    def q8(t: torch.Tensor) -> torch.Tensor:
+        shape = t.shape
+        b = t.float().reshape(-1, shape[-1] // 32, 32)
+        d = b.abs().amax(-1, keepdim=True) / 127
+        q = torch.where(d > 0, torch.round(b / torch.where(d > 0, d, torch.ones_like(d))), torch.zeros_like(b))
+        return (q.clamp(-127, 127) * d.half().float()).reshape(shape).to(t.dtype)
+
+    types = json.loads(Path(export_json).read_text())["tensors"]
+    n_layers = student.get_decoder().config.num_hidden_layers
+    want = sum(1 for k, v in types.items() if (v.get("type") if isinstance(v, dict) else v) == "Q8_0"
+               and "nextn" not in k and not k.startswith(f"blk.{n_layers}."))
+    q8w, f16w = {}, {}
+    for name, mod in student.named_modules():
+        if "mtp" in name.split("."):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        parent = student.get_submodule(name.rsplit(".", 1)[0]) if "." in name else None
+        ple = parent is not None and hasattr(parent, "norm_key") and hasattr(parent, "norm_conv")
+        if isinstance(mod, torch.nn.Linear) and (
+                leaf in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight", "in_proj_a",
+                         "in_proj_b") or (ple and leaf in ("key_proj", "value_proj"))):
+            q8w[name] = mod
+        elif isinstance(mod, torch.nn.Conv1d) and ple:
+            f16w[name] = mod
+    say(f"REF_GGUF_SMALL {len(q8w)} Q8_0 weights in the model, {want} in the export manifest; {len(f16w)} F16 conv")
+    if len(q8w) != want:
+        raise SystemExit(f"--ref-gguf-small: {len(q8w)} Q8_0 weights matched, the export holds {want}")
+    saved = {}
+    with torch.no_grad():
+        for name, mod in {**q8w, **f16w}.items():
+            saved[name] = mod.weight.detach().clone()
+            mod.weight.copy_(q8(mod.weight) if name in q8w else mod.weight.half().to(mod.weight.dtype))
+    ids = {id(m.weight): n for n, m in q8w.items()}
+    hits: dict[str, int] = {}
+    prev = tf.linear  # the --ref-q8-act patch when it is on (the two sets of weights are disjoint)
+
+    def linear(x, w, bias=None):
+        n = ids.get(id(w))
+        if n is not None:
+            hits[n] = hits.get(n, 0) + 1
+            x = q8(x)
+        return prev(x, w, bias)
+
+    tf.linear = linear
+
+    def restore():
+        tf.linear = prev
+        with torch.no_grad():
+            for name, w in saved.items():
+                student.get_submodule(name).weight.copy_(w)
+        missed = sorted(n for n in q8w if n not in hits)
+        say(f"REF_GGUF_SMALL q8_0 inputs at {len(hits)} of {len(q8w)} Q8_0 weights ({sum(hits.values())} matmuls)")
+        if missed:
+            raise SystemExit(f"--ref-gguf-small: not reached {missed[:6]}; no reference written")
+
+    return hits, restore
+
+
 def write_ref_logits(student, head, a, latents: dict | None = None) -> None:
     """``--ref-ids``: float32 logits [T, V] of the student for one token id sequence (``--ref-logits`` .npy).
 
@@ -3834,6 +3906,11 @@ def write_ref_logits(student, head, a, latents: dict | None = None) -> None:
             raise SystemExit("--ref-q8-act needs --ref-float32 on CPU (and the latents)")
         q8_hooks, q8_hits, q8_restore = q8_act_hooks(student, latents, head.name, say)
         hooks += q8_hooks
+    small_restore = None
+    if getattr(a, "ref_gguf_small", ""):
+        if not getattr(a, "ref_q8_act", False):
+            raise SystemExit("--ref-gguf-small needs --ref-q8-act (the ternary matmuls rounded the same way)")
+        _, small_restore = q8_small_hooks(student, a.ref_gguf_small, say)
     with torch.no_grad():
         # default on CPU: the bf16 autocast the student trained under (CUDA: hidden_of's own); the head stays float32
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=not cuda and not f32):
@@ -3850,6 +3927,8 @@ def write_ref_logits(student, head, a, latents: dict | None = None) -> None:
             mtp_logits = softcap(F.linear(z[0].float(), head.served().float()), getattr(a, "softcap", None))
     for hook in hooks:
         hook.remove()
+    if small_restore is not None:  # first: it wraps the --ref-q8-act patch
+        small_restore()
     if q8_restore is not None:
         q8_restore()
         tern = [n for n, lat in latents.items()
@@ -4040,6 +4119,8 @@ def main(argv=None) -> None:
                     "instead of the training's bf16 autocast (separates bf16 rounding from a runtime's own error)")
     ap.add_argument("--ref-q8-act", action="store_true", help="export --ref-ids --ref-float32: q8_0-round the input "
                     "of every ternary matmul in the folded basis, as a CPU runtime does (opencoti #2960)")
+    ap.add_argument("--ref-gguf-small", default="", help="export --ref-ids --ref-q8-act: this export manifest's "
+                    "Q8_0 / F16 non-ternary tensors served as the GGUF stores them, Q8_0 ones with q8_0 inputs (#2975)")
     ap.add_argument("--ref-mtp-logits", default="", help="export --ref-ids: also the MTP head's logits, one row per "
                     "token as a runtime's drafter pairs them (token k with the trunk hidden of k-1; zero for k = 0)")
     ap.add_argument("--ref-dump", default="", help="export --ref-ids: also save each block's outputs for those ids "

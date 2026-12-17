@@ -19,7 +19,8 @@ echo "760 3841 13477 37550 33075 888 279 15217 5388 13 733 220 16 24 21 24 11 33
 n=$(wc -w < $IDS); [ "$n" = 58 ] || { say "REF1_ABORT $n ids, expected 58"; exit 1; }; say "REF1_IDS $n tokens from $IDS"
 # VARIANTS: ptq1_0 (bf16 autocast, as trained), prot (the -prot GGUF's layout), ptq1_0-f32 (float32 body, opencoti #2957),
 # ptq1_0-f32q8act (float32 + q8_0-rounded ternary matmul inputs, #2960), ptq1_0-f32q8act-dump (the same + per-block dumps, #2963),
-# ptq1_0-f32-dump (the plain float32 pass with per-block dumps, #2967).
+# ptq1_0-f32-dump (the plain float32 pass with per-block dumps, #2967), ptq1_0-f32q8gguf-dump (q8act + the
+# small Q8_0 / F16 tensors served as the GGUF stores them, Q8_0 ones with q8_0 inputs, #2975).
 # Each variant holds $out.running (mkdir) while it runs, so a second instance of this script skips it and waits.
 for v in ${VARIANTS:-ptq1_0 prot ptq1_0-f32 ptq1_0-f32q8act}; do
   out=$O/backup_models-$v-cpu.npy
@@ -32,7 +33,9 @@ for v in ${VARIANTS:-ptq1_0 prot ptq1_0-f32 ptq1_0-f32q8act}; do
     Q8=; [ $v = ptq1_0-f32q8act ] && { F=1; Q8=1; }   # opencoti #2960: q8_0 activations at every ternary matmul
     D=; [ $v = ptq1_0-f32q8act-dump ] && { F=1; Q8=1; D=$O/backup_models-ptq1_0-f32q8act.ref_dump; }   # #2963: per block
     [ $v = ptq1_0-f32-dump ] && { F=1; D=$O/backup_models-ptq1_0-f32.ref_dump; }   # #2967: the same dump without q8
-    MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT REF_FLOAT32=$F REF_Q8_ACT=$Q8 REF_DUMP=$D bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
+    GS=; [ $v = ptq1_0-f32q8gguf-dump ] && { F=1; Q8=1; D=$O/backup_models-ptq1_0-f32q8gguf.ref_dump   # #2975: + the
+      GS=$T/export/Qwen4-27B-A3B-Coder-Ternary-PTQ1_0.export.json; }   # GGUF's Q8_0 / F16 small tensors as stored
+    MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT REF_FLOAT32=$F REF_Q8_ACT=$Q8 REF_GGUF_SMALL=$GS REF_DUMP=$D bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
     rmdir $out.running
     [ -s $out ] || { say "REF1_FAIL $v: $(tail -n 2 $T/ref_logits_v1.$v.log | tr '\n' ' ' | cut -c1-240)"; continue; }
   fi
