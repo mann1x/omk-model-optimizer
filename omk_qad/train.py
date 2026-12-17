@@ -3845,7 +3845,8 @@ def q8_small_hooks(student, export_json: str, say) -> tuple[dict, object]:
     linear-attention a / b projections and the n-gram module's key / value projections as Q8_0 and its conv1d as F16;
     a runtime multiplies the Q8_0 ones with q8_0-rounded activations. Those weights are trained latents, already
     served at their Q8_0 value (#2978); here their F.linear input is q8_0-rounded (blocks of 32 along K,
-    d = max|x| / 127, q = round(x / d), times d rounded to fp16), and the conv1d weight is rounded to fp16. The count of Q8_0 weights must equal the
+    d = max|x| / 127, q = round(x / d), times d rounded to fp16), and the conv1d weight is rounded to fp16.
+    The count of Q8_0 weights must equal the
     export manifest's (MTP block excluded), every one must be reached, else no reference. Returns (hits, restore).
     """
     import json
