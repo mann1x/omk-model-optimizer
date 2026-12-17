@@ -3702,13 +3702,25 @@ def q8_act_hooks(student, latents: dict, head_name: str, say) -> tuple[list, dic
     live: dict[int, object] = {}
     hits: dict[str, int] = {}
 
+    current: dict[int, list[int]] = {}
+
     def pre(module, args, items):  # after install()'s own pre-hook: the served tensors are in place
         del args
+        current[id(module)] = []
         for attr, lat in items:
-            live[id(module._parameters[attr])] = lat
+            t = module._parameters[attr]
+            live[id(t)] = (t, lat)
+            current[id(module)].append(id(t))
+
+    def post(module, args, output):  # a served tensor lives for its module's forward only: once freed its id is
+        del args                     # reused by later tensors, so the entries go with the forward
+        for k in current.pop(id(module), []):
+            live.pop(k, None)
+        return output
 
     hooks = [m.register_forward_pre_hook(lambda mod, args, items=items: pre(mod, args, items))
              for m, items in owners.items()]
+    hooks += [m.register_forward_hook(post, prepend=True) for m in owners]  # before install() restores the latent
 
     def q8(x: torch.Tensor, lat) -> torch.Tensor:
         shape = x.shape
@@ -3728,10 +3740,16 @@ def q8_act_hooks(student, latents: dict, head_name: str, say) -> tuple[list, dic
     orig = tf.linear
 
     def linear(x, w, bias=None):
-        lat = live.get(id(w))
-        if lat is None and getattr(w, "_base", None) is not None:
-            lat = live.get(id(w._base))
+        hit = live.get(id(w))
+        if (hit is None or hit[0] is not w) and getattr(w, "_base", None) is not None:
+            hit = live.get(id(w._base))
+            hit = hit if hit is not None and hit[0] is w._base else None
+        elif hit is not None and hit[0] is not w:
+            hit = None
+        lat = hit[1] if hit is not None else None
         if lat is not None:
+            if x.shape[-1] != lat.cols:
+                raise SystemExit(f"--ref-q8-act: {lat.name} matched an input of width {x.shape[-1]}, not {lat.cols}")
             hits[lat.name] = hits.get(lat.name, 0) + 1
             x = q8(x, lat)
         return orig(x, w, bias)
