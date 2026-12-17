@@ -3695,6 +3695,8 @@ def write_ref_logits(student, head, a) -> None:
 
     src = Path(a.ref_ids)
     ids = [int(t) for t in (src.read_text() if src.is_file() else a.ref_ids).replace(",", " ").split()]
+    if not ids:  # an empty list becomes a float tensor and fails deep inside the embedding
+        raise SystemExit(f"--ref-ids {a.ref_ids}: no token ids")
     cuda = a.device != "cpu"
     student.eval()
     hooks = ref_dump_hooks(student, Path(a.ref_dump)) if a.ref_dump else []

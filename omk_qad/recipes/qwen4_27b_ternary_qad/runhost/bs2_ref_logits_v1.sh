@@ -13,11 +13,14 @@ MIN_FREE_G=100 bash $OMNI/recipes/qwen4_35b_a3b_prune/runhost/release_build.sh U
 # the rebuild must be the published checkpoint: every shard's sha256 against the SHA256SUMS of the 12-16 upload
 ( cd $M && grep 'model-.*safetensors' $Q/publish_uw4/Qwen4-27B-A3B-Coder/SHA256SUMS | sha256sum -c --quiet ) >> $L 2>&1 \
   && say "REF1_MODEL rebuild == published shards (sha256)" || { say "REF1_ABORT the rebuild differs from the published shards"; exit 1; }
-tr ' ' '\n' < $O/ids.txt | grep -c . | xargs -I{} say "REF1_IDS {} tokens from $O/ids.txt"
+# the 58 ids of opencoti's mail #2901 (no BOS): "The quick brown fox ... fib(n-2)"
+IDS=$T/ref_ids_oc2901.txt
+echo "760 3841 13477 37550 33075 888 279 15217 5388 13 733 220 16 24 21 24 11 33986 220 16 16 25286 383 279 16820 26 279 13234 5743 383 5589 220 17 19 13 687 15336 1393 1590 460 307 413 307 361 220 17 745 15336 1393 12 16 8 478 15336 1393 12 17 8" > $IDS
+n=$(wc -w < $IDS); [ "$n" = 58 ] || { say "REF1_ABORT $n ids, expected 58"; exit 1; }; say "REF1_IDS $n tokens from $IDS"
 for v in ptq1_0 prot; do
   out=$O/backup_models-$v-cpu.npy; [ -s $out ] && { say "REF1_SKIP $v exists"; continue; }
   if [ $v = prot ]; then P=attention=teacher,embedding=teacher,linear_attn=teacher,lm_head=teacher,shared_experts=teacher; PT=Q6_K,shared_experts=Q8_0; else P=; PT=; fi
-  MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT bash $R ref $T/run1/stage1/final.pt $O/ids.txt $out >> $T/ref_logits_v1.$v.log 2>&1
+  MODEL=$M OMK=$OMK PROTECT=$P PROTECT_TYPES=$PT bash $R ref $T/run1/stage1/final.pt $IDS $out >> $T/ref_logits_v1.$v.log 2>&1
   [ -s $out ] || { say "REF1_FAIL $v: $(tail -n 2 $T/ref_logits_v1.$v.log | tr '\n' ' ' | cut -c1-240)"; continue; }
   /mnt/sdc/envs/omk-modelopt-q4/bin/python -c "import numpy as n,sys; a=n.load(sys.argv[1]).astype(n.float32); a.tofile(sys.argv[2]); print(a.shape)" $out ${out%.npy}.f32 >> $L 2>&1
   say "REF1_OK $v $(grep -a REF_LOGITS $T/ref_logits_v1.$v.log | tail -n 1 | cut -c1-200) -> ${out%.npy}.f32"
