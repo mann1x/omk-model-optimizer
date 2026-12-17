@@ -21,6 +21,8 @@
 #                                      recipe there too"). One GPU: EVAL_GPU (0). EVAL_TABLE=host: the dense n-gram table.
 #                                      Result $RUN/evalckpt/NAME/stage1/eval_ckpt.json, log $RUN/evalckpt/NAME.log
 #   run.sh export-seed OUT.gguf TYPE   GGUF of the untrained step-0 student (PTQ of the teacher)
+#   run.sh ref CKPT IDS OUT.npy        the student's logits for token ids (text or file), float32 [tokens, vocab], as the
+#                                      export serves it (TYPE, PROTECT/PROTECT_TYPES as for export): a runtime's reference
 #
 # Everything host-specific is in the template below; the rest is the omk_qad command line of the recipe.
 set -euo pipefail
@@ -29,7 +31,9 @@ set -euo pipefail
 OMK=${OMK:-/mnt/sdc/omk-model-optimizer/code/omk-qwen4qad}        # git checkout of omk-model-optimizer
 PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python                       # transformers with qwen4_moe (5.27)
 PYW=/srv/ml/envs/envs/omk-modelopt/bin/python                     # windows: no model, any omk env
-MODEL=/mnt/sdc/ml/qwen4/release/Qwen4-27B-A3B-Coder               # HF ManniX-ITA/Qwen4-27B-A3B-Coder (BF16)
+# MODEL: the BF16 27B this run was trained on (the published map Uw4_ml20_ws of 2026-12-16). Since 2026-12-17 the
+# release dir holds the Razor-map 27B, so a v1 export / ref pass sets MODEL to a rebuild of the old map (runhost/bs2_ref_logits_v1.sh).
+MODEL=${MODEL:-/mnt/sdc/ml/qwen4/release/Qwen4-27B-A3B-Coder}     # HF ManniX-ITA/Qwen4-27B-A3B-Coder (BF16)
 LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386                            # llama.cpp with qwen4exp + its MTP head, built
 CORPUS=/mnt/sdc/ml/qwen4/corpus_27b_v1                            # seqs.<part>_{train,eval}.jsonl + qad_cuts.json
 RUN=/mnt/sdc/ml/qwen4/ternary_v1
@@ -106,6 +110,9 @@ case "${1:-}" in
               --phase train "${RECIPE[@]}" "${STUDENT[@]}" ${EVAL_TABLE:+--ple-table "$EVAL_TABLE"} --device cuda:0 \
               "${OPTIM[@]}" --no-wandb --out "$RUN/evalckpt/$3" --eval-ckpt "$2" ${4:+--protect "$4"} \
               >> "$RUN/evalckpt/$3.log" 2>&1 < /dev/null ;;
+  ref)      env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export "${RECIPE[@]}" \
+              "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --ternary-type "${TYPE:-PTQ1_0}" \
+              --ref-ids "$3" --ref-logits "$4" ${PROTECT:+--protect "$PROTECT"} ${PROTECT_TYPES:+--protect-types "$PROTECT_TYPES"} ;;
   export-seed) env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export \
               "${RECIPE[@]}" "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --gguf "$2" \
               --ternary-type "$3" --file-type "$3" --out "$2.export" ;;
