@@ -1253,6 +1253,59 @@ def test_export_protect_writes_a_mixed_gguf(setup):
         assert proc.returncode != 0 and "a protected class takes a block type" in proc.stdout + proc.stderr
 
 
+def test_seed_latents_takes_a_folded_ternary_seed_exactly(setup, tmp_path):
+    """bm-926 v2: a ternary K-FAC seed (kfac_round --ternary-layout) is folded already and lands in the latent as is.
+
+    A model-basis seed for a ternary latent is refused (its fp16 round trip through the fold would move trits), and
+    so is a folded seed from another basis.
+    """
+    import re
+
+    from omk_qad import train as T
+    from omk_qad.ternary import install_layout_signs, sign_basis_tag
+
+    model, lay = setup["dense_tied"]
+    tl = _ternary_layout(lay, WORK / "layout_tied_ternary.pt")
+    layout = torch.load(tl, weights_only=False)
+    install_layout_signs(layout, print)
+    a = _args(model, latent_dtype="fp16")
+    _, lats, _, _, _ = T.build_student(a, layout)
+    stem = "ffn_up"
+    tg = {g: t for g, t in layout["targets"].items()  # the trunk's (the MTP block's ffn_up is not ternary here)
+          if re.fullmatch(rf"blk\.\d+\.{stem}\.weight", g) and t["type"] in ("PQ2_0", "PTQ1_0")}
+    assert tg and all(t["mapping"] == "direct" for t in tg.values())
+    want = {}
+    for g, t in tg.items():
+        j = int(g.split(".")[1])
+        lat = lats[t["src"]]
+        cur = lat.param.data.float().reshape(-1, lat.cols)[t["rows"].long()]
+        seed = (cur + 0.01 * torch.randn_like(cur)).half()
+        want[t["src"]] = (t["rows"].long(), seed.float())
+        torch.save({"stem": stem, "layer": j, "qtype": t["type"], "method": "gptq", "ref": None, "latent": seed[None],
+                    "basis": "folded", "sign_tag": sign_basis_tag(), "block": lat.basis.block}, tmp_path /
+                   f"layer_{j:02d}.{stem}.pt")
+    what = T.seed_latents(str(tmp_path), lats, print, layout)
+    assert f"{len(want)} folded" in what
+    for n, (rows, seed) in want.items():
+        got = lats[n].param.data.float().reshape(-1, lats[n].cols)[rows]
+        assert torch.equal(got, seed), n  # bit-exact: no unfold / fold on the way
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    for f in tmp_path.glob("layer_*.pt"):
+        ck = torch.load(f, weights_only=False)
+        ck["sign_tag"] = "other"
+        torch.save(ck, bad / f.name)
+    with pytest.raises(SystemExit, match="folded seed"):
+        T.seed_latents(str(bad), lats, print, layout)
+    for f in bad.glob("layer_*.pt"):
+        ck = torch.load(f, weights_only=False)
+        for k in ("basis", "sign_tag", "block"):
+            ck.pop(k)
+        torch.save(ck, f)
+    with pytest.raises(SystemExit, match="model-basis seed for the ternary latent"):
+        T.seed_latents(str(bad), lats, print, layout)
+
+
 def test_ternary_stage2_branch_from_iq2_stage1(setup):
     """A model-basis stage-1 checkpoint seeds a ternary stage-2 branch by folding; a basis mix is refused."""
     import shutil

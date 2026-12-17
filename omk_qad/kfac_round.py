@@ -107,6 +107,7 @@ HF_SOURCES = {"attn_qkv_gate": ("rows", ["linear_attn.in_proj_qkv", "linear_attn
               "attn_q": ("rows", ["self_attn.q_proj"]), "attn_k": ("rows", ["self_attn.k_proj"]),
               "attn_v": ("rows", ["self_attn.v_proj"]), "attn_output": ("cols", ["self_attn.o_proj"])}
 STEM_SETS = {"gate_up": ["ffn_gate_up_exps"], "routed": ["ffn_gate_up_exps", "ffn_down_exps"],
+             "qwen_routed": ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"],  # Qwen3.5 / Qwen4 MoE (bm-926 v2)
              "all": [st for st in STEMS if st not in QWEN_MOE_STEMS],  # Gemma-4 / dense names (as before bm-909)
              "down_dense": ["ffn_down_exps", "ffn_gate", "ffn_up", "ffn_down"],  # on top of a gate_up-rounded --ref
              "dense": ["ffn_gate", "ffn_up", "ffn_down"],  # a dense / hybrid model (Qwen3.5-3.8 qwen35): no experts
@@ -123,9 +124,42 @@ METHODS = ("rtn", "gptq")
 GGML_TYPES = ("IQ1_S", "IQ1_M")
 KERNEL_TYPES = ("IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q8_0",
                 "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1")  # project kernels
-QTYPES = (*KERNEL_TYPES, *GGML_TYPES)
+TERNARY_TYPES = ("PTQ1_0", "PQ2_0")  # bm-926 v2: rounded in the folded (Hadamard) basis, see TernaryNative
+QTYPES = (*KERNEL_TYPES, *GGML_TYPES, *TERNARY_TYPES)
 AUTO = "auto"  # --qtype auto: each layer takes the type its --ref gate_up tensor carries (a mixed ladder tier)
 _GGML: dict[str, GgmlNative | None] = {"mod": None}
+_TERN: dict = {"method": "top:86"}  # --ternary-method: the trainer's (identity ternary_method)
+
+
+class TernaryNative:
+    """PTQ1_0 / PQ2_0 with the ``encode`` / ``decode`` contract, for a weight ALREADY in the folded basis.
+
+    The trits and scales are :func:`omk_qad.ternary.ternarize` -- the trainer's and the exporter's own rounding (method
+    ``--ternary-method``, the importance a folded statistic) -- so ``rtn`` is the ternary student's step-0 weight. Every
+    128-column group is solved alone, so a 256-column GPTQ group encodes to the bytes the whole row would.
+    """
+
+    @staticmethod
+    def encode(qtype: str, x: torch.Tensor, importance: torch.Tensor | None = None) -> torch.Tensor:
+        """uint8 [rows, cols / 128, block bytes] of float32 ``x`` [rows, cols] (folded basis)."""
+        from .ternary import G, pack, ternarize
+
+        t, d = ternarize(x.float(), _TERN["method"], importance)
+        return pack(qtype, t, d).reshape(x.shape[0], x.shape[1] // G, -1)
+
+    @staticmethod
+    def decode(qtype: str, packed: torch.Tensor, rows: int, cols: int,
+               dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """[rows, cols] served values (folded basis) of a payload."""
+        from .ternary import decode, unpack
+
+        t, d = unpack(qtype, packed.reshape(rows, -1), cols)
+        return decode(t, d).to(dtype)
+
+
+def fold_factor(a: torch.Tensor, basis) -> torch.Tensor:
+    """Tᵀ A T for the folded basis y = x T (``basis.fold`` maps each row x to x T; T orthogonal)."""
+    return basis.fold(basis.fold(a).T.contiguous())
 
 
 class GgmlNative:
@@ -189,6 +223,8 @@ def native(qtype: str):
         from . import iq2 as m
     elif qtype in ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1"):
         from . import kquant as m
+    elif qtype in TERNARY_TYPES:
+        return TernaryNative
     elif qtype in GGML_TYPES:
         if _GGML["mod"] is None:
             raise ValueError(f"{qtype} is encoded by libggml: pass --llama-cpp <llama.cpp tree with "
@@ -202,9 +238,12 @@ def native(qtype: str):
 def layer_qtypes(qtype: str, ref: Gguf | None, layers: list[int], stems: list[str] | None = None) -> dict:
     """The type each (layer, stem) is rounded to: ``--qtype`` for all, or with ``auto`` the ``--ref`` tensor's own.
 
-    A single named type only makes sense for one stem (the gate_up); several stems need ``auto``.
+    A single named type only makes sense for one stem (the gate_up); several stems need ``auto`` -- except a ternary
+    type, which is one type for every routed stem (the student layout is checked per tensor).
     """
     stems = stems or [STEM]
+    if qtype in TERNARY_TYPES:  # one ternary type for every stem; --ternary-layout confirms each tensor is ternary
+        return {(j, st): qtype for j in layers for st in stems}
     if qtype != AUTO:
         if stems != [STEM]:
             raise SystemExit("KFACR_FAIL rounding more than the gate_up needs --qtype auto (each tensor's --ref type)")
@@ -430,9 +469,12 @@ def loss_terms(delta: torch.Tensor, a: torch.Tensor, g: torch.Tensor) -> tuple[f
 
 def ste_refine(latent: torch.Tensor, w0: torch.Tensor, a: torch.Tensor, g: torch.Tensor, imp: torch.Tensor,
                qtype: str, steps: int, lr: float):
-    """Straight-through descent of ½ tr(Δ A Δᵀ G) on the latent; returns the best (payload, Q, loss, step)."""
+    """Straight-through descent of ½ tr(Δ A Δᵀ G) on the latent; returns the best (payload, Q, loss, step, latent).
+
+    The latent returned encodes to the payload returned (it is the iterate that produced it).
+    """
     p, q = encode_decode(qtype, latent, imp)
-    best = (p, q, loss_terms(q - w0, a, g)[0], 0)
+    best = (p, q, loss_terms(q - w0, a, g)[0], 0, latent.clone())
     rms_q = (q - w0).square().mean().sqrt().clamp_min(1e-12)  # the quantisation error scale sets the step
     x = latent.clone()
     for it in range(1, steps + 1):
@@ -442,8 +484,39 @@ def ste_refine(latent: torch.Tensor, w0: torch.Tensor, a: torch.Tensor, g: torch
         p, q = encode_decode(qtype, x, imp)
         full = loss_terms(q - w0, a, g)[0]
         if full < best[2]:
-            best = (p, q, full, it)
+            best = (p, q, full, it, x.clone())
     return best
+
+
+class HfExperts(HfWeights):
+    """``--base-hf``: a Qwen MoE's routed expert tensors from the HF checkpoint, in GGUF row order (bm-926 v2)."""
+
+    def get_fused(self, layer: int, name: str) -> torch.Tensor:
+        """float32 ``…layers.<layer>.mlp.experts.<name>`` (a parameter without ``.weight``)."""
+        from safetensors import safe_open
+
+        suf = f"layers.{layer}.mlp.experts.{name}"
+        keys = [k for k in self.map if k.endswith(suf) and k[: -len(suf)].endswith(".") and "visual" not in k
+                and "mtp" not in k[: -len(suf)]]
+        if len(keys) != 1:
+            raise SystemExit(f"KFACR_FAIL {self.dir}: {len(keys)} tensors end in {suf}: {keys[:4]}")
+        with safe_open(str(self.dir / self.map[keys[0]]), "pt") as fh:
+            return fh.get_tensor(keys[0]).float()
+
+    def dequant(self, layer: int, stem: str) -> np.ndarray:
+        """[E, R, C] float32 of ``blk.<layer>.<stem>`` for the three routed stems."""
+        if stem == "ffn_down_exps":
+            return self.get_fused(layer, "down_proj").numpy()
+        if stem not in ("ffn_gate_exps", "ffn_up_exps"):
+            raise SystemExit(f"KFACR_FAIL --base-hf holds only the routed experts, not {stem} (use --base)")
+        gu = self.get_fused(layer, "gate_up_proj")
+        half = gu.shape[1] // 2
+        return (gu[:, :half] if stem == "ffn_gate_exps" else gu[:, half:]).contiguous().numpy()
+
+    @property
+    def t(self) -> dict:
+        """No merged GGUF names: merged_rows reads every routed stem through :meth:`dequant`."""
+        return {}
 
 
 def merged_rows(base: Gguf, layer: int, stem: str) -> np.ndarray:
@@ -452,7 +525,7 @@ def merged_rows(base: Gguf, layer: int, stem: str) -> np.ndarray:
     A merged stem the file stores as its split halves (a GGUF converted with the split names, e.g. the Qwen3.5-MoE
     releases) is rebuilt as the halves' rows, first half first (bm-909).
     """
-    if f"blk.{layer}.{stem}.weight" in base.t or stem not in SPLIT_HALVES:
+    if isinstance(base, HfExperts) or f"blk.{layer}.{stem}.weight" in base.t or stem not in SPLIT_HALVES:
         return base.dequant(layer, stem)
     return np.concatenate([base.dequant(layer, h) for h in SPLIT_HALVES[stem]], axis=0)
 
@@ -531,7 +604,8 @@ def cache_scope(a, fdir: Path) -> tuple[str, dict]:
     """
     ident = {"v": CACHE_VERSION, "factors_meta": _file_id(str(fdir / "meta.json"), True),
              "factors_dir": str(fdir.resolve()),
-             "base": _file_id(a.base), "imatrix": _file_id(a.imatrix, True), "method": a.method, "damp": a.damp,
+             "base": _file_id(a.base) if a.base else str(a.base_hf),
+             "imatrix": _file_id(a.imatrix, True), "method": a.method, "damp": a.damp,
              "ste": a.ste, "lr": a.lr, "llama_cpp": str(a.llama_cpp)}
     return hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16], ident
 
@@ -568,6 +642,59 @@ def cache_put(cdir: Path | None, j: int, stem: str, qt: str, fdir: Path, payload
     os.replace(tj, cdir / f"{key}.json")
 
 
+def ternary_setup(a) -> dict:
+    """The folded basis of a ternary rounding: the student layout's block and signs, the folded importance."""
+    from .imatrix import mean_sq
+    from .imatrix import set_convention as _conv
+    from .ternary import install_layout_signs, sign_basis_tag
+
+    if not a.ternary_layout:
+        raise SystemExit("KFACR_FAIL a ternary --qtype needs --ternary-layout (the student's layout .pt)")
+    if a.method == "gptq" and not a.save_latents and not a.report:
+        raise SystemExit("KFACR_FAIL a ternary rounding writes nothing without --save-latents or --report")
+    _TERN["method"] = a.ternary_method
+    layout = torch.load(a.ternary_layout, weights_only=False)
+    install_layout_signs(layout, lambda m: print(m, flush=True))
+    msq = {}
+    if a.imatrix_folded:
+        rec = torch.load(a.imatrix_folded, map_location="cpu", weights_only=False)
+        if rec.get("basis") != sign_basis_tag():
+            raise SystemExit(f"KFACR_FAIL {a.imatrix_folded}: folded in basis {rec.get('basis')!r}, the layout folds "
+                             f"with {sign_basis_tag()!r}")
+        for n, e in rec["entries"].items():
+            if e["block"] != layout["hadamard_block"]:
+                raise SystemExit(f"KFACR_FAIL {a.imatrix_folded}: {n} block {e['block']} != layout "
+                                 f"{layout['hadamard_block']}")
+            msq[n] = mean_sq(e)
+        _conv("msq")  # the trainer's convention for the folded statistic (identity imatrix_convention)
+    print(f"KFACR_TERNARY method {a.ternary_method} block {layout['hadamard_block']} basis {sign_basis_tag()} "
+          f"importance {'folded imatrix ' + a.imatrix_folded if msq else 'diag of the folded A'}", flush=True)
+    return {"layout": layout, "block": layout["hadamard_block"], "msq": msq, "bases": {}}
+
+
+def ternary_expert_inputs(tern: dict, j: int, stem: str, e: int, w0: torch.Tensor, a_e: torch.Tensor):
+    """(W0, A, importance) of expert ``e`` in the folded basis of the student layout (columns in GGUF order)."""
+    from .imatrix import importance_for
+    from .ternary import HadamardBasis
+
+    t = tern["layout"]["targets"].get(f"blk.{j}.{stem}.weight")
+    if t is None or t["colperm"] is not None:
+        raise SystemExit(f"KFACR_FAIL blk.{j}.{stem}: not a ternary layout target without a column permutation")
+    if t["type"] not in TERNARY_TYPES:
+        raise SystemExit(f"KFACR_FAIL blk.{j}.{stem} is {t['type']} in --ternary-layout, not ternary")
+    cols = w0.shape[1]
+    basis = tern["bases"].get(cols)
+    if basis is None:
+        basis = tern["bases"][cols] = HadamardBasis(cols, w0.device, block=tern["block"])
+    a_f = fold_factor(a_e.float(), basis)
+    m = tern["msq"].get(t["src"])
+    if m is not None:
+        imp = importance_for(t["type"], m[e if m.shape[0] > 1 else 0].to(w0.device))
+    else:
+        imp = a_f.diagonal().clamp_min(0).contiguous()
+    return basis.fold(w0), a_f, imp
+
+
 def parse_layers(spec: str, avail: list[int]) -> list[int]:
     """``all`` or ``0,3,15-17`` → the layers to process, restricted to those with a factor file."""
     if spec == "all":
@@ -580,7 +707,10 @@ def main(argv=None) -> None:
     """CLI entry point."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--factors", required=True)
-    ap.add_argument("--base", required=True, help="BF16 GGUF the factors were collected on (W0)")
+    ap.add_argument("--base", default="", help="BF16 GGUF the factors were collected on (W0)")
+    ap.add_argument("--base-hf", default="", help="instead of --base for the routed experts of a Qwen MoE "
+                    "(ffn_gate/up/down_exps): W0 read from the HF checkpoint's fused gate_up_proj / down_proj (the "
+                    "GGUF expert tensors are their rows in the same order)")
     ap.add_argument("--imatrix", required=True, help="llama.cpp imatrix GGUF the PTQ used (E[x²] per expert column)")
     ap.add_argument("--qtype", required=True, choices=(*QTYPES, AUTO),
                     help="gate_up type for every layer, or 'auto' = the type each layer carries in --ref (a ladder "
@@ -604,6 +734,12 @@ def main(argv=None) -> None:
                     "[E, R, C] in GGUF tensor order, layer_NN.pt): the weight each block was encoded from, so "
                     "re-encoding it block by block reproduces the payload -- the seed of a QAD that starts at this "
                     "rounding instead of W0 (bm-892)")
+    ap.add_argument("--ternary-layout", default="", help="PTQ1_0 / PQ2_0: the ternary student's layout (.pt): its "
+                    "Hadamard block and sign table define the folded basis the rounding works in and the latents "
+                    "are saved in (bm-926 v2)")
+    ap.add_argument("--imatrix-folded", default="", help="PTQ1_0 / PQ2_0: the trainer's imatrix.folded.pt (the "
+                    "ternary scales' importance, so rtn == the student's step-0 weight); unset: diag of the folded A")
+    ap.add_argument("--ternary-method", default="top:86", help="PTQ1_0 / PQ2_0 ternarizer (the trainer's)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--cache", default="", help="directory of rounded (layer, stem, type) payloads shared by the "
                     "tiers of a ladder: a tensor already rounded at this type with the same factors / W0 / imatrix / "
@@ -627,12 +763,19 @@ def main(argv=None) -> None:
     layers = parse_layers(a.layers, avail)
     if not layers:
         raise SystemExit(f"KFACR_FAIL no layers in {fdir} match {a.layers}")
-    base = Gguf(a.base)
+    if bool(a.base) == bool(a.base_hf):
+        raise SystemExit("KFACR_FAIL give exactly one of --base (GGUF) / --base-hf (HF checkpoint)")
+    base = Gguf(a.base) if a.base else HfExperts(a.base_hf)
     ref = Gguf(a.ref) if a.ref else None
     stems = STEM_SETS[a.stems]
     qtypes = layer_qtypes(a.qtype, ref, layers, stems)
     for qt in sorted(set(qtypes.values())):
         native(qt)  # fail early on an unsupported type (or a libggml type without --llama-cpp)
+    tern = None  # bm-926 v2: {layout, block, msq by HF param} when any stem is rounded to a ternary type
+    if set(qtypes.values()) & set(TERNARY_TYPES):
+        tern = ternary_setup(a)
+    if a.out and set(qtypes.values()) & set(TERNARY_TYPES):
+        raise SystemExit("KFACR_FAIL a ternary rounding is a trainer seed (--save-latents), not a GGUF payload swap")
     if a.out:
         if not a.ref:
             raise SystemExit("KFACR_FAIL --out needs --ref (the GGUF whose MLP payloads are replaced)")
@@ -657,7 +800,7 @@ def main(argv=None) -> None:
         hfw = HfWeights(json.loads((fdir / "meta.json").read_text())["args"]["model"])
     meta0 = torch.load(fdir / f"layer_{layers[0]:02d}.pt", map_location="cpu", weights_only=False)["meta"]
     n_scored = float(meta0["scored"])
-    rep = {"factors": str(fdir), "base": a.base, "imatrix": a.imatrix, "qtype": a.qtype, "stems": stems,
+    rep = {"factors": str(fdir), "base": a.base or a.base_hf, "imatrix": a.imatrix, "qtype": a.qtype, "stems": stems,
            "method": a.method,
            "damp": a.damp, "ste": a.ste, "lr": a.lr, "n_scored": n_scored, "layers": layers, "per_layer": {}}
     print(f"KFACR_START {a.qtype} {a.method}{f'+ste{a.ste}' if a.ste else ''} stems {stems} layers {layers} "
@@ -763,6 +906,10 @@ def main(argv=None) -> None:
             if w0_all.dim() == 2:
                 w0_all = w0_all[None]
             group = group_of(w0_all.shape[2])
+            if qt in TERNARY_TYPES:  # every 128-column ternary group is solved alone: the finest exact error feedback
+                from .ternary import G as TERN_G
+
+                group = TERN_G
             n_exp = w0_all.shape[0] if not a.experts else min(a.experts, w0_all.shape[0])
             if routed:
                 w_e = (fac["n"] / n_scored).tolist()  # weight of each expert's quadratic in the per-scored-token mean
@@ -792,6 +939,8 @@ def main(argv=None) -> None:
                     if moved:
                         print(f"KFACR_PERM layer {j} {stem}: {moved} rows/cols reordered HF -> GGUF", flush=True)
                 imp = imat[(j, stem)][e].to(device)
+                if qt in TERNARY_TYPES:  # all below in the folded basis; the loss is invariant (T orthogonal)
+                    w0, a_e, imp = ternary_expert_inputs(tern, j, stem, e, w0, a_e)
                 p_rtn, q_rtn, _ = rtn_expert(w0, imp, qt)
                 terms = loss_terms(q_rtn - w0, a_e, g_e)
                 for i in range(3):
@@ -810,11 +959,17 @@ def main(argv=None) -> None:
                         acc[a.method][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
                 p_f, q_f, full_f = p_m, q_m, terms[0]
                 if a.ste:
-                    p_s, q_s, full_s, step = ste_refine(latent, w0, a_e, g_e, imp, qt, a.ste, a.lr)
+                    p_s, q_s, full_s, step, x_s = ste_refine(latent, w0, a_e, g_e, imp, qt, a.ste, a.lr)
                     ste_steps.append(step)
+                    if qt in TERNARY_TYPES and latent_dtype is not None and step:  # the saved seed IS the STE iterate:
+                        x_s = x_s.to(latent_dtype).float()  # stored as the trainer will hold it, then re-encoded
+                        p_s, q_s = encode_decode(qt, x_s, imp)
+                        full_s = loss_terms(q_s - w0, a_e, g_e)[0]
                     if full_s < full_f:
                         ste_gain += (full_f - full_s) * w_e[e]
                         p_f, q_f, full_f = p_s, q_s, full_s
+                        if qt in TERNARY_TYPES:
+                            latent = x_s
                 terms = loss_terms(q_f - w0, a_e, g_e)
                 for i in range(3):
                     acc["final"][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
@@ -848,8 +1003,14 @@ def main(argv=None) -> None:
                 lp = Path(a.save_latents) / (f"layer_{j:02d}.pt" if stem == STEM else f"layer_{j:02d}.{stem}.pt")
                 if lp.exists():
                     raise SystemExit(f"KFACR_FAIL {lp} exists (never overwritten)")
-                torch.save({"stem": stem, "layer": j, "qtype": qt, "method": a.method, "ref": a.ref,
-                            "latent": torch.stack(lat_out)}, lp)  # [E, R, C] fp16, GGUF tensor order
+                rec = {"stem": stem, "layer": j, "qtype": qt, "method": a.method, "ref": a.ref,
+                       "latent": torch.stack(lat_out)}  # [E, R, C] fp16, GGUF tensor order
+                if qt in TERNARY_TYPES:  # the latent as the trainer stores a ternary one: folded (seed_latents checks)
+                    from .ternary import sign_basis_tag
+
+                    rec.update(basis="folded", sign_tag=sign_basis_tag(), block=tern["block"],
+                               ternary_method=a.ternary_method)
+                torch.save(rec, lp)
             r, m, f = out_j["rtn"]["kfac"], out_j[a.method]["kfac"], out_j["final"]["kfac"]
             print(f"KFACR_LAYER {j} {stem} {qt} {time.time() - t0:.0f}s experts {n_exp} kfac rtn {r:.5f} {a.method} "
                   f"{m:.5f} ({m / max(r, 1e-30):.3f}x) final {f:.5f} ({f / max(r, 1e-30):.3f}x) sq rtn "

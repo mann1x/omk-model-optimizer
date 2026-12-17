@@ -1683,6 +1683,7 @@ def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
     stems = collections.defaultdict(set)  # stem -> layers seeded
     cover = {}  # dense param -> rows written
     full_w = {}
+    full_f = {}  # folded (ternary) seeds, written straight into the latent: no fp16 round trip through the model basis
     for f in files:
         ck = torch.load(f, map_location="cpu", weights_only=False)
         j, w, stem = int(ck["layer"]), ck["latent"], ck.get("stem", "ffn_gate_up_exps")
@@ -1709,6 +1710,28 @@ def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
                              f"({None if t is None else t['mapping']})")
         p, lat = t["src"], latents[t["src"]]
         x = w.float().reshape(-1, w.shape[-1])
+        if ck.get("basis") == "folded":  # bm-926 v2: a ternary K-FAC rounding, already in the latent's own basis
+            from .ternary import sign_basis_tag
+
+            if lat.basis is None or ck.get("block") != lat.basis.block or ck.get("sign_tag") != sign_basis_tag():
+                raise SystemExit(f"SEED_FAIL {f.name}: folded seed (block {ck.get('block')}, signs "
+                                 f"{ck.get('sign_tag')}) for {p} (block {getattr(lat.basis, 'block', None)}, signs "
+                                 f"{sign_basis_tag()})")
+            if p not in full_f:
+                full_f[p] = lat.param.data.float().cpu().reshape(-1, x.shape[1]).clone()
+                cover[p] = torch.zeros(full_f[p].shape[0], dtype=torch.bool)
+            rows = t["rows"].long()
+            if x.shape[0] != rows.numel():
+                raise SystemExit(f"SEED_FAIL {f.name}: {x.shape[0]} rows vs layout {rows.numel()} ({g})")
+            mx = max(mx, (x - full_f[p][rows]).abs().max().item())
+            full_f[p][rows] = x  # GGUF column order = the folded latent's order (no permutation to undo)
+            cover[p][rows] = True
+            stems[stem].add(j)
+            del w, ck
+            continue
+        if lat.basis is not None:
+            raise SystemExit(f"SEED_FAIL {f.name}: a model-basis seed for the ternary latent {p} (re-round it with "
+                             "--ternary-layout so it is saved folded)")
         if p not in full_w:
             full_w[p] = lat.model_weight().cpu().reshape(-1, x.shape[1]).clone()
             cover[p] = torch.zeros(full_w[p].shape[0], dtype=torch.bool)
@@ -1726,6 +1749,12 @@ def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
         if not bool(cover[p].all()):
             raise SystemExit(f"SEED_FAIL {p}: seed covers {int(cover[p].sum())}/{cover[p].numel()} rows")
         latents[p].set_model_weight(wf.reshape(latents[p].shape))
+    for p, wf in full_f.items():
+        if not bool(cover[p].all()):
+            raise SystemExit(f"SEED_FAIL {p}: seed covers {int(cover[p].sum())}/{cover[p].numel()} rows")
+        lat = latents[p]
+        lat.param.data.copy_(wf.reshape(lat.shape).to(lat.param.device, lat.param.dtype))
+        lat.touch()
     if seen:
         missing = sorted(set(by_layer) - seen)
         if missing:
@@ -1743,7 +1772,8 @@ def seed_latents(src: str, latents, say, layout: dict | None = None) -> str:
                              + (f" ({len(mtp)} MTP)" if mtp else ""))
         w0 |= mtp
     what = (f"{src}: {len(seen)} gate_up latents + {len(full_w)} dense/attention latents "
-            f"({', '.join(f'{k} x{len(v)}' for k, v in sorted(stems.items()))}) <- K-FAC {','.join(sorted(qt))} W_adj "
+            f"({', '.join(f'{k} x{len(v)}' for k, v in sorted(stems.items()))}; {len(full_f)} folded) "
+            f"<- K-FAC {','.join(sorted(qt))} W_adj "
             f"(max|W_adj-W0| {mx:.4g})" + (f"; MTP layers {sorted(w0)} start from W0 (not K-FAC rounded)" if w0 else "")
             )
     say(f"SEED_LATENTS {what}")

@@ -51,6 +51,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_q8_native.py": ("kernels", "q8", "kfac"),
     "test_kquant_native.py": ("kernels", "kquant", "kfac"),  # Q4_K / Q5_K / Q6_K CUDA encoders (bm-901)
     "test_kfac_round_ggml.py": ("kfac", "kernels"),
+    "test_kfac_round_ternary.py": ("kfac", "ternary"),
     "test_kfac_cpu.py": ("kfac",),
     "test_kfac_dense_cpu.py": ("kfac",),
     "test_kfac_attn_cpu.py": ("kfac",),
@@ -84,6 +85,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_qwen4_tiny_cpu.py": ("qwen4",),  # bm-926 Qwen4 MoE: tiny checkpoint layout + loader (skips without qwen4_moe)
     "test_qwen4_grad_cpu.py": ("qwen4",),  # bm-926 trainer gradients == autograd on a full-ternary Qwen4
     "test_qwen4_mtp_cpu.py": ("qwen4",),  # bm-926 Qwen4 MTP head against the runtime graph (skips without qwen4_moe)
+    "test_qwen4_kfac_ternary_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926 v2: K-FAC ternary seed -> QAD
     "test_qwen4_e2e_cpu.py": ("qwen4",),  # windows -> cache -> QAD steps -> ternary GGUF with the n-gram table
     "test_recovery_cpu.py": ("recovery",),
     "test_ids_corpus_cpu.py": ("recovery", "rollouts"),
