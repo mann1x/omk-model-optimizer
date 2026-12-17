@@ -1183,6 +1183,76 @@ def test_eval_ckpt_reads_a_mixed_layout_without_training(setup):
     assert proc.returncode != 0 and "--protect is read only with --eval-ckpt" in proc.stdout + proc.stderr
 
 
+def test_export_protect_writes_a_mixed_gguf(setup):
+    """--phase export --protect: protected classes at --protect-types from their served weight, the rest as trained.
+
+    bm-926 (owner 2026-12-17, "mixed ternary GGUF as in variant D"): ternary everywhere else, the protected class
+    written from the teacher at a block type, out of the prism.hadamard list; the ternary tensors are byte for byte
+    the plain export's.
+    """
+    import shutil
+
+    sys.path.insert(0, str(LLAMA_CPP / "gguf-py"))
+    import gguf
+
+    from omk_qad.ternary import register_gguf_types
+
+    register_gguf_types(gguf)
+    model, lay = setup["dense_tied"]
+    tl = _ternary_layout(lay, WORK / "layout_tied_ptq1_mixed.pt", "PTQ1_0")
+    layout = torch.load(tl, weights_only=False)
+    run = WORK / "run_export_protect"
+    if run.exists():
+        shutil.rmtree(run)  # this test's own scratch
+    _run("omk_qad.train", *TRAIN, "--model", str(model), "--layout", str(tl), "--cache", str(setup["cache_tied"]),
+         "--out", str(run), "--steps", "2", "--eval-every", "2", "--save-every", "2", "--lr", "6e-5", "--loss", "kl")
+    final = run / "stage1" / "final.pt"
+    exp = ("omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cpu",
+           "--load", str(final), "--latent-dtype", "fp16", "--latent-min", "65536")
+    plain, mixed = WORK / "protect_plain.gguf", WORK / "protect_mixed.gguf"
+    _run(*exp, "--gguf", str(plain))
+    log = _run(*exp, "--gguf", str(mixed), "--protect", "attention=teacher", "--protect-types", "Q8_0")
+    assert "EXPORT_PROTECT" in log
+    rep = json.loads(mixed.with_suffix(".export.json").read_text())
+    assert rep["verify_failures"] == [] and rep["type_mismatches"] == [] and rep["type_counts"]["PTQ1_0"] > 0
+    att = sorted(g for g, t in layout["targets"].items() if t["cls"] == "attention")
+    assert att
+    got = {t.name: t for t in gguf.GGUFReader(mixed).tensors}
+    ref = {t.name: t for t in gguf.GGUFReader(plain).tensors}
+    assert sorted(got) == sorted(ref)
+    for g in att:
+        assert got[g].tensor_type == gguf.GGMLQuantizationType.Q8_0, g
+    for n, t in ref.items():
+        if n not in att and int(t.tensor_type) in (142, 143):  # the ternary rest: unchanged bytes
+            assert got[n].tensor_type == t.tensor_type and np.array_equal(np.asarray(got[n].data),
+                                                                         np.asarray(t.data)), n
+    kv = gguf.GGUFReader(mixed).fields["prism.hadamard.weight_names"].contents()
+    assert not set(att) & set(kv) and set(kv) < {n for n, t in ref.items() if int(t.tensor_type) in (142, 143)}
+    # a protected tensor decodes to the teacher's weight (to Q8_0 precision), not to its trained ternary latent
+    from gguf.quants import dequantize
+
+    a = _args(model, latent_dtype="fp16")
+    from omk_qad import train as T
+    from omk_qad.ternary import install_layout_signs
+
+    install_layout_signs(layout, print)
+    _, lats, _, _, _ = T.build_student(a, layout)
+    by_gguf = {seg.gguf: (n, seg) for n, lat in lats.items() for seg in lat.segments}
+    for g in att[:2]:
+        n, seg = by_gguf[g]
+        w = lats[n].model_weight().reshape(lats[n].rows, lats[n].cols).float()
+        if lats[n].colperm is not None:
+            w = w[:, lats[n].colperm]
+        want = torch.cat([w[rows] for rows, _, _ in seg.chunks]).numpy()
+        dec = dequantize(np.asarray(got[g].data), got[g].tensor_type).reshape(want.shape)
+        assert np.abs(dec - want).max() < 0.02 * np.abs(want).max(), g
+    for bad in ("attention=teacher:PTQ1_0", "attention=F16"):
+        proc = subprocess.run([sys.executable, "-m", *exp, "--gguf", str(WORK / "protect_bad.gguf"), "--protect",
+                               "attention", "--protect-types", bad.split(":")[-1].split("=")[-1]],
+                              capture_output=True, text=True, env=CPU_ENV, check=False)
+        assert proc.returncode != 0 and "a protected class takes a block type" in proc.stdout + proc.stderr
+
+
 def test_ternary_stage2_branch_from_iq2_stage1(setup):
     """A model-basis stage-1 checkpoint seeds a ternary stage-2 branch by folding; a basis mix is refused."""
     import shutil

@@ -12,7 +12,8 @@
 #   run.sh pause | run.sh continue     checkpoint and park with the model loaded / go on
 #   run.sh snapshot [label]            pin this step's checkpoint (+ an export request) and keep training
 #   run.sh status
-#   run.sh export CKPT OUT.gguf TYPE   GGUF of a checkpoint, TYPE = PTQ1_0 | PQ2_0
+#   run.sh export CKPT OUT.gguf TYPE   GGUF of a checkpoint, TYPE = PTQ1_0 | PQ2_0; PROTECT=CLS[=teacher],.. +
+#                                      PROTECT_TYPES=Q6_K,shared_experts=Q8_0: a mixed GGUF (those classes at block types)
 #   run.sh evalckpt CKPT NAME [PROTECT]   one eval of a checkpoint on the cache's eval set, no training (omk_qad.train
 #                                      --eval-ckpt); PROTECT = layout classes served at full precision instead of ternary,
 #                                      CLS[=teacher],... (latent = as trained, teacher = the BF16 model's weight): what a
@@ -97,7 +98,8 @@ case "${1:-}" in
   status)   "${CTL[@]}" status "$OUT" ;;
   export)   env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export "${RECIPE[@]}" \
               "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --gguf "$3" \
-              --ternary-type "$4" --file-type "$4" --out "$3.export" ;;
+              --ternary-type "$4" --file-type "$4" --out "$3.export" \
+              ${PROTECT:+--protect "$PROTECT"} ${PROTECT_TYPES:+--protect-types "$PROTECT_TYPES"} ;;
   evalckpt) mkdir -p "$RUN/evalckpt"
             # the run's student and optimizer arguments (the eval reads --loss / --mtp-weight), one process, no W&B
             env "${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES="${EVAL_GPU:-0}" OMP_NUM_THREADS=8 "$PY" -W ignore -m omk_qad.train \

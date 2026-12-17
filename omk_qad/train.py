@@ -2371,6 +2371,40 @@ def protect_plan(spec: str, latents, layout: dict) -> dict[str, str]:
     return plan
 
 
+def protect_export_layout(a, plan: dict, teacher: dict, latents, layout: dict) -> dict:
+    """``--phase export --protect``: a mixed GGUF, the protected classes written at ``--protect-types`` (bm-926).
+
+    The trained student keeps its own types everywhere else (e.g. ternary routed experts); a protected latent is
+    written from the weight it is served with (the teacher's, ``=teacher``, or its own unfolded latent) at a plain
+    GGUF type, encoded with the run's imatrix like any non-ternary target, and leaves the ``prism.hadamard`` list.
+    Owner 2026-12-17 "mixed ternary GGUF as in variant D": ternary experts, the always-on tensors from the BF16 model
+    at Q6_K / Q8_0. Returns the retyped copy of ``layout``; the checkpoint was loaded with the original.
+    """
+    default, types = "Q6_K", {}
+    for item in filter(None, (x.strip() for x in getattr(a, "protect_types", "").split(","))):
+        cls, eq, ty = item.partition("=")
+        if eq:
+            types[cls] = ty.upper()
+        else:
+            default = cls.upper()
+    from .layout import FLOAT_TYPES, TERNARY_TYPES
+
+    out = copy.deepcopy(layout)
+    by_cls: dict = collections.Counter()
+    for n, src in plan.items():
+        latents[n].protect = teacher[n] if src == "teacher" else True
+        latents[n]._protected = None
+        for g in layout["by_param"][n]:
+            t = out["targets"][g]
+            ty = types.get(t["cls"], default)
+            if ty in TERNARY_TYPES or ty in FLOAT_TYPES:
+                raise SystemExit(f"--protect-types {t['cls']}={ty}: a protected class takes a block type (Q6_K, ...)")
+            by_cls[f"{t['cls']}={src}:{ty}"] += math.prod(t["shape"])
+            t["type"] = ty
+    say(f"EXPORT_PROTECT {dict(sorted(by_cls.items()))} (weights per class=source:type)")
+    return out
+
+
 def eval_checkpoint(a, run: Path, latents, student, layout: dict, run_eval) -> dict:
     """``--eval-ckpt``: one eval of a checkpoint's weights, no training; with ``--protect`` a mixed layout of it.
 
@@ -3703,10 +3737,14 @@ def phase_export(a) -> None:
     if a.ref_ids and not a.ref_logits:
         raise SystemExit("--ref-ids needs --ref-logits OUT.npy")
     student, latents, fp_params, _, head_name = build_student(a, layout)
+    plan = protect_plan(a.protect, latents, layout) if getattr(a, "protect", "") else {}
+    teacher = {n: latents[n].model_weight().to(torch.bfloat16).cpu() for n, src in plan.items() if src == "teacher"}
     if a.load:
         if a.init_from_gguf and a.init_fp_from_gguf:  # bm-905: a --train-classes checkpoint (before the save fix) lacks
             seed_fp_from_ternary_gguf(a.init_from_gguf, student, latents, layout, say, exact=False)  # its FROZEN fp
         load_state(a.load, latents, student, None, weights_only=True, mmap=True)  # 62 GB never held whole
+    if plan:
+        layout = protect_export_layout(a, plan, teacher, latents, layout)
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
         seed_latents(a.init_latents, latents, say, layout)
     elif a.init_from_gguf:  # the untrained PrismML seed: step 0 of a --init-from-gguf run (bm-905)
@@ -3980,10 +4018,13 @@ def main(argv=None) -> None:
                     "if present); export: checkpoint whose weights to export")
     ap.add_argument("--eval-ckpt", default="", help="train, a new --out, one process: no training. Load this "
                     "checkpoint's weights, run one eval of the cache's eval set (tag ckpt), write <out>/eval_ckpt.json")
-    ap.add_argument("--protect", default="", help="with --eval-ckpt: layout classes served at full precision instead "
-                    "of through their quantizer, CLS[=latent|teacher],...: latent = as trained (default), teacher = "
-                    "the weight of --model. Reads a mixed layout (e.g. ternary experts, attention at 6-8 bits) "
-                    "before it is exported or trained")
+    ap.add_argument("--protect", default="", help="layout classes served at full precision instead of "
+                    "through their quantizer, CLS[=latent|teacher],...: latent = as trained (default), teacher = the "
+                    "weight of --model. With --eval-ckpt: reads a mixed layout (e.g. ternary experts, attention at "
+                    "6-8 bits) before it is exported or trained; with --phase export: writes that mixed GGUF "
+                    "(--protect-types)")
+    ap.add_argument("--protect-types", default="", help="with --phase export --protect: GGUF type of the protected "
+                    "classes, a bare default plus CLS=TYPE overrides (default Q6_K), e.g. Q6_K,shared_experts=Q8_0")
     ap.add_argument("--dp", type=int, default=1,
                     help="train: data parallel over N GPUs (cuda:0..N-1; --device cpu: N gloo processes), one full "
                          "replica each, gradients all-reduced inside backward (omk_qad.dp). An update is N x --accum "

@@ -326,6 +326,10 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
         if name in buffers:  # integer buffers keep their type (Qwen4's int64 PLE hash constants are GGUF metadata)
             b = buffers[name].detach().to("cpu")
             return b if not b.is_floating_point() else b.to(torch.float32)
+        lat = (latents or {}).get(name)
+        if lat is not None and lat.protect is not None:  # --protect (mixed GGUF): the weight it is served with
+            w = lat.model_weight() if lat.protect is True else lat.protect
+            return w.detach().to("cpu", torch.float32).reshape(layout["params"][name])
         if name in folded:  # a ternary latent is stored folded: the converter must see the model's basis
             return folded[name].model_weight().to("cpu", torch.float32)
         return named[name].detach().to("cpu", torch.float32)
