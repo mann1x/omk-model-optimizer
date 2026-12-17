@@ -3843,9 +3843,9 @@ def q8_small_hooks(student, export_json: str, say) -> tuple[dict, object]:
 
     The all-ternary export keeps the hyper-connection mixers (hc_{attn,ffn}_{down,up,inject}, output_hc_down), the
     linear-attention a / b projections and the n-gram module's key / value projections as Q8_0 and its conv1d as F16;
-    a runtime multiplies the Q8_0 ones with q8_0-rounded activations. Here each such weight becomes its Q8_0 value
-    (blocks of 32 along K, d = max|w| / 127, q = round(w / d), times d rounded to fp16), its F.linear input is
-    q8_0-rounded the same way, and the conv1d weight is rounded to fp16. The count of Q8_0 weights must equal the
+    a runtime multiplies the Q8_0 ones with q8_0-rounded activations. Those weights are trained latents, already
+    served at their Q8_0 value (#2978); here their F.linear input is q8_0-rounded (blocks of 32 along K,
+    d = max|x| / 127, q = round(x / d), times d rounded to fp16), and the conv1d weight is rounded to fp16. The count of Q8_0 weights must equal the
     export manifest's (MTP block excluded), every one must be reached, else no reference. Returns (hits, restore).
     """
     import json
@@ -3881,15 +3881,30 @@ def q8_small_hooks(student, export_json: str, say) -> tuple[dict, object]:
         raise SystemExit(f"--ref-gguf-small: {len(q8w)} Q8_0 weights matched, the export holds {want}")
     saved = {}
     with torch.no_grad():
-        for name, mod in {**q8w, **f16w}.items():
+        for name, mod in f16w.items():  # the Q8_0 ones are trained latents, served at their Q8_0 value already
             saved[name] = mod.weight.detach().clone()
-            mod.weight.copy_(q8(mod.weight) if name in q8w else mod.weight.half().to(mod.weight.dtype))
-    ids = {id(m.weight): n for n, m in q8w.items()}
+            mod.weight.copy_(mod.weight.half().to(mod.weight.dtype))
     hits: dict[str, int] = {}
+    live: dict[int, tuple] = {}  # these are latents too: the weight F.linear sees is the one served during the forward
+    names = {id(m): n for n, m in q8w.items()}
+
+    def pre(module, args):
+        del args
+        w = module._parameters["weight"]
+        live[id(w)] = (w, names[id(module)])
+
+    def post(module, args, output):
+        del args
+        live.pop(id(module._parameters["weight"]), None)
+        return output
+
+    hooks = [m.register_forward_pre_hook(pre) for m in q8w.values()]  # after install()'s own pre-hook
+    hooks += [m.register_forward_hook(post, prepend=True) for m in q8w.values()]  # before install() restores it
     prev = tf.linear  # the --ref-q8-act patch when it is on (the two sets of weights are disjoint)
 
     def linear(x, w, bias=None):
-        n = ids.get(id(w))
+        hit = live.get(id(w))
+        n = hit[1] if hit is not None and hit[0] is w else None
         if n is not None:
             hits[n] = hits.get(n, 0) + 1
             x = q8(x)
@@ -3899,6 +3914,8 @@ def q8_small_hooks(student, export_json: str, say) -> tuple[dict, object]:
 
     def restore():
         tf.linear = prev
+        for h in hooks:
+            h.remove()
         with torch.no_grad():
             for name, w in saved.items():
                 student.get_submodule(name).weight.copy_(w)
