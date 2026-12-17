@@ -103,7 +103,8 @@ case "${1:-}" in
   export)   env "${EXPORT_ENV[@]}" "${EXPORT_PREFIX[@]}" "$PY" -W ignore -m omk_qad.train --phase export "${RECIPE[@]}" \
               "${STUDENT[@]}" --device cpu --export-device "$EXPORT_DEVICE" --load "$2" --gguf "$3" \
               --ternary-type "$4" --file-type "$4" --out "$3.export" \
-              ${PROTECT:+--protect "$PROTECT"} ${PROTECT_TYPES:+--protect-types "$PROTECT_TYPES"} ;;
+              ${PROTECT:+--protect "$PROTECT"} ${PROTECT_TYPES:+--protect-types "$PROTECT_TYPES"} \
+              ${SMALL_FLOAT:+--small-float "$SMALL_FLOAT"} ;;
   evalckpt) mkdir -p "$RUN/evalckpt"
             # the run's student and optimizer arguments (the eval reads --loss / --mtp-weight), one process, no W&B
             env "${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES="${EVAL_GPU:-0}" OMP_NUM_THREADS=8 "$PY" -W ignore -m omk_qad.train \

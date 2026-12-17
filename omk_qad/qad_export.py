@@ -401,7 +401,13 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
             src = (exact_fp or {}).get(name)
             if src is not None:
                 data, how = _exact_float(name, t["type"], data, src), "seed-exact"
-            if t["type"] == "F16" and data.dtype == np.float32:
+            if t["type"] == "BF16" and data.dtype == np.float32:  # --small-float BF16: raw bf16 bits, round to nearest
+                bf = torch.from_numpy(np.ascontiguousarray(data)).to(torch.bfloat16)
+                data = bf.view(torch.int16).numpy().view(np.uint16)
+                raw_dtype = gguf.GGMLQuantizationType.BF16
+            elif t["type"] == "F32" and data.dtype != np.float32:
+                data = data.astype(np.float32)
+            elif t["type"] == "F16" and data.dtype == np.float32:
                 # planned F16 from a float32 converter pass (llama-quantize's fallback for a row width no block
                 # type takes, e.g. Qwen4's ple_conv1d [1024, 1, 4]): write what the plan says, raw_dtype with it
                 data, raw_dtype = data.astype(np.float16), None
