@@ -656,6 +656,9 @@ def main(argv=None) -> None:
     ap.add_argument("--probe-layers", default="", help="--probe-grow: comma list (default: 7 layers spread evenly)")
     ap.add_argument("--anchor-as-teacher", action="store_true", default=True)
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--ple-table", default="host", choices=["host", "dense"], help="Qwen4's n-gram table (20.48B "
+                    "weights): host = frozen buffer in system RAM, as the cache's teacher (dense would put 41 GB more "
+                    "on the GPU); no effect on a model without one")
     a = ap.parse_args(argv)
 
     from .ptq import load_text_causal_lm
@@ -694,7 +697,7 @@ def main(argv=None) -> None:
         raise SystemExit(f"KFAC_FAIL {what} {need} > {len(rows.rows)} cached rows")
 
     device = torch.device(a.device)
-    model, _ = load_text_causal_lm(a.model, str(device), torch.bfloat16)
+    model, _ = load_text_causal_lm(a.model, str(device), torch.bfloat16, a.ple_table)
     # transformers dispatches Gemma4TextExperts.forward by config._experts_implementation (grouped_mm on CUDA by
     # default); the instrumented path is the eager loop, so the reference must run the eager loop too (the PTQ path
     # does the same), else the self-check compares two different bf16 kernels (max|diff| 17.4 on bs2, 2026-11-15).

@@ -38,13 +38,13 @@ LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386                            # llama.cpp wi
 CORPUS=${CORPUS:-/mnt/sdc/ml/qwen4/corpus_27b_v1}                           # seqs.<part>_{train,eval}.jsonl + qad_cuts.json
 RUN=${RUN:-/mnt/sdc/ml/qwen4/ternary_v1}   # env overrides: a later run on another corpus (bm-926 Razor)
 WINDOWS=${WINDOWS:-$RUN/windows_27b_v1_16384}
-TABLE=$RUN/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors      # sha256 03cd6673...
+TABLE=${TABLE:-$RUN/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors}     # sha256 03cd6673...
 LAYOUT=${LAYOUT:-$RUN/layout/layout_ptq1_full_mtp.pt}
 CACHE=${CACHE:-$RUN/cache_27b_v1}
-OUT=$RUN/run1                                                      # run dir (stage1/ inside)
-LOG=$RUN/run1.train.log
+OUT=${OUT:-$RUN/run1}                                                     # run dir (stage1/ inside)
+LOG=${LOG:-$RUN/run1.train.log}
 WANDB_PROJECT=omk-qad-qwen4-27b-ternary                           # W&B key: WANDB_API_KEY in the environment
-WANDB_NAME=q4tern_run1
+WANDB_NAME=${WANDB_NAME:-q4tern_run1}
 HOST_ENV=(CUDA_DEVICE_ORDER=PCI_BUS_ID TMPDIR=/mnt/sdc/envs/tmp XDG_CACHE_HOME=/mnt/sdc/envs/xdg_cache HF_HUB_OFFLINE=1
           PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 CACHE_ENV=("${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8)
@@ -67,12 +67,14 @@ STUDENT=(--imatrix "$CACHE/imatrix.gguf" --imatrix-convention msq --ternary-meth
          --export-only "" --ple-table "$TABLE" --gate 0.1)
 # --eval-every 200 (owner 2026-12-16; run1 started at 100 and was drained + resumed at step ~105): one eval of the 316
 # held-out windows takes ~14 min on two GPUs, 27 of them were ~6 h on top of the steps. Snapshots stay every 100.
-OPTIM=(--bs 1 --data-order cache --n-seq "$N_TRAIN" --cache-epochs 1 --steps $((N_TRAIN / 2)) --lr 1e-5 --fp-lr 1e-5
+OPTIM=(--bs 1 --data-order cache --n-seq "$N_TRAIN" --cache-epochs "${CACHE_EPOCHS:-1}" --steps "${STEPS:-$((N_TRAIN * ${CACHE_EPOCHS:-1} / 2))}" --lr 1e-5 --fp-lr 1e-5
        --min-lr 1e-7 --warmup 100 --beta1 0 --beta2 0.999 --clip 1.0 --loss kl --mtp-weight 0.3 --refresh 4
        --ggml-refresh 4 --no-track-move)
 TRAIN=(--phase train "${RECIPE[@]}" "${STUDENT[@]}" --device cuda:0 --dp 2 "${OPTIM[@]}"
        --eval-every 200 --save-every 100 --save-minutes 600 --snapshot-every 100 --snapshot-keep "$SNAPSHOT_KEEP" --background-save
        --log-every 1 --allow-change accum dp --wandb-project "$WANDB_PROJECT" --wandb-name "$WANDB_NAME" --out "$OUT")
+# TRAIN_EXTRA: more trainer flags for a later run, word-split (v2: --train-classes routed_experts --init-latents DIR)
+read -r -a _EXTRA <<< "${TRAIN_EXTRA:-}"; TRAIN+=("${_EXTRA[@]}")
 CTL=("$PY" -m omk_qad.runctl)
 export PYTHONPATH=$OMK
 cd "$OMK"
