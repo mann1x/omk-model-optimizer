@@ -287,6 +287,9 @@ class Control:
         return self._read()
 
     def _read(self) -> str:
+        ext = os.environ.get("OMK_DRAIN_FILE")  # a runner's drain request: survives this Control's reset at start
+        if ext and os.path.exists(ext):
+            return "drain"
         try:
             m = self.path.read_text().strip()
         except OSError:

@@ -6,8 +6,9 @@ trainer's regime) is collected four ways, each compared BITWISE with an uninterr
 saved layer files):
   1. drain through the control file (``python -m omk_qad.runctl drain`` writes it) at window 7 -> exit 75 path -> resume
   2. SIGTERM at window 11 (runctl turns it into a drain) -> resume
-  3. crash: periodic snapshot at window 5, the process "dies" at window 9 -> resume from window 5
-  4. merge: an interrupted merge (.partial left behind) is rebuilt; the final dir appears whole
+  3. crash: periodic snapshots, the process dies at window 9 -> resume from the last one
+  3b. torn snapshot (a layer file ahead of the head) -> detected, the pass restarts at window 0
+  4. merge: drained (OMK_DRAIN_FILE) after layer 0, resumed from its .partial: identical to an uninterrupted merge
   python omk_qad/recipes/qwen4_27b_ternary_qad/tiny_kfac_seqa_drain_check.py   (prints SEQA_DRAIN_CHECK OK)
 """
 
@@ -22,6 +23,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+import omk_qad.runctl as rc
 from omk_qad import kfac, kfac_seqa
 from omk_qad.runctl import Control
 
@@ -131,8 +133,8 @@ def main():
         d = root / how
         d.mkdir()
         ok, _, _ = collect(model, d, at, how)
-        assert not ok and (d / kfac_seqa.SNAPSHOT).exists(), f"{how}: no drain"
-        snap_w = torch.load(d / kfac_seqa.SNAPSHOT, weights_only=False)["w"]
+        assert not ok and (d / kfac_seqa.SNAPSHOT / "head.json").exists(), f"{how}: no drain"
+        snap_w = json.loads((d / kfac_seqa.SNAPSHOT / "head.json").read_text())["w"]
         assert snap_w == at, (how, snap_w)
         ok, pos, acc = collect(model, d, start_w=at)  # the relaunch: Control resets the file to run
         assert ok and pos == pos_ref, (how, pos)
@@ -145,12 +147,24 @@ def main():
         raise AssertionError("no crash")
     except RuntimeError:
         pass
-    st = torch.load(d / kfac_seqa.SNAPSHOT, weights_only=False)
+    st = json.loads((d / kfac_seqa.SNAPSHOT / "head.json").read_text())
     assert st["w"] == 9, st["w"]
     ok, pos, acc = collect(model, d, start_w=9)
     assert ok and pos == pos_ref
     same(ref, acc, "crash")
     print("case crash: resumed from the last periodic snapshot (window 9), bitwise equal")
+    # torn: a crash while writing a snapshot leaves one layer file ahead of the head -> the pass restarts at 0
+    d = root / "torn"
+    d.mkdir()
+    ok, _, _ = collect(model, d, 6, "file")
+    ok, _, part = collect(model, d, 10, "file", start_w=6)  # drains again at 10: head + layers at 10
+    torn = torch.load(d / kfac_seqa.SNAPSHOT / "L1.pt", weights_only=False)
+    torn["w"] = 12  # layer 1 already rewritten for a later window, the head not yet
+    torch.save(torn, d / kfac_seqa.SNAPSHOT / "L1.pt")
+    ok, pos, acc_t = collect(model, d, start_w=0)
+    assert ok and pos == pos_ref
+    same(ref, acc_t, "torn")
+    print("case torn snapshot: detected, pass restarted at window 0, bitwise equal")
     # saved files: the same _save_layer output for interrupted and uninterrupted runs
     for name, accs in (("ref", ref), ("resumed", acc)):
         for j, a in accs.items():
@@ -175,14 +189,40 @@ def main():
         kfac._save_layer(a, seq / f"layer_{j:02d}.pt", {"layer": j})
     (base / "meta.json").write_text(json.dumps(meta))
     (seq / "meta.json").write_text(json.dumps(meta))
+    direct = root / "merged_direct"
+    kfac_seqa.main(["merge", "--base", str(base), "--seq-a", str(seq), "--out", str(direct)])
     out = root / "merged"
-    (root / "merged.partial").mkdir()
-    (root / "merged.partial" / "layer_00.pt").write_text("half")
+    drain = root / "drain"
+    os.environ["OMK_DRAIN_FILE"] = str(drain)
+    calls = []
+    orig = rc.atomic_torch_save
+
+    def save_then_drain(obj, path):
+        orig(obj, path)
+        calls.append(path)
+        drain.touch()  # the drain arrives while layer 0 is being written
+
+    rc.atomic_torch_save = save_then_drain
+    code = None
+    try:
+        kfac_seqa.main(["merge", "--base", str(base), "--seq-a", str(seq), "--out", str(out)])
+        raise AssertionError("merge did not drain")
+    except SystemExit as e:
+        code = e.code
+    finally:
+        rc.atomic_torch_save = orig
+    assert code == 75, code
+    assert len(calls) == 1 and not out.exists() and (root / "merged.partial" / "layer_00.pt").exists()
+    drain.unlink()
     kfac_seqa.main(["merge", "--base", str(base), "--seq-a", str(seq), "--out", str(out)])
+    del os.environ["OMK_DRAIN_FILE"]
     assert (out / "meta.json").exists() and not (root / "merged.partial").exists()
-    m = torch.load(out / "layer_00.pt", weights_only=False)
-    assert torch.equal(m["dn_A"], torch.load(seq / "layer_00.pt", weights_only=False)["dn_A"])
-    print("merge: stale .partial removed, final dir complete")
+    for j in (0, 1):
+        x, y = (torch.load(d_ / f"layer_{j:02d}.pt", weights_only=False) for d_ in (direct, out))
+        assert all(torch.equal(x[k], y[k]) for k in ("gu_A", "dn_A", "gu_G", "dn_G", "n")), j
+    mx, my = (json.loads((d_ / "meta.json").read_text())["seq_a"]["merged"] for d_ in (direct, out))
+    assert mx == my, (mx, my)
+    print("merge: drained after layer 0, resumed, identical to an uninterrupted merge")
     print(f"SEQA_DRAIN_CHECK OK ({root})")
 
 

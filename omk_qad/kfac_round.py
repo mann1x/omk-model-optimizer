@@ -786,6 +786,9 @@ def main(argv=None) -> None:
                     "ternary scales' importance, so rtn == the student's step-0 weight); unset: diag of the folded A")
     ap.add_argument("--ternary-method", default="top:86", help="PTQ1_0 / PQ2_0 ternarizer (the trainer's)")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--score-latents", default="", help="no rounding: every expert's payload is the re-encoding of the "
+                    "seed in this --save-latents dir (what train.seed_latents serves), scored as `final` under "
+                    "--factors (and --score-factors). bm-926: the current seeds under the student's sequential A")
     ap.add_argument("--score-factors", default="", help="a second factor dir (same layers, same rows): every expert's "
                     "rtn and final rounding is also scored under ITS A and G (report ``under``, KFACR_UNDER lines). "
                     "bm-926: seeds rounded on the student's sequential A, scored under the BF16 factors, and back")
@@ -840,8 +843,8 @@ def main(argv=None) -> None:
     imat = load_imatrix(a.imatrix, layers, stems)
     cdir = None
     if a.cache:
-        if a.save_latents or a.experts:
-            raise SystemExit("KFACR_FAIL --cache cannot be combined with --save-latents or --experts")
+        if a.save_latents or a.experts or a.score_latents:
+            raise SystemExit("KFACR_FAIL --cache cannot be combined with --save-latents, --score-latents or --experts")
         scope, scope_ident = cache_scope(a, fdir)
         cdir = Path(a.cache) / scope
         cdir.mkdir(parents=True, exist_ok=True)
@@ -855,6 +858,8 @@ def main(argv=None) -> None:
     meta0 = torch.load(fdir / f"layer_{layers[0]:02d}.pt", map_location="cpu", weights_only=False)["meta"]
     n_scored = float(meta0["scored"])
     sdir = Path(a.score_factors) if a.score_factors else None
+    if a.score_latents and (a.save_latents or a.out):
+        raise SystemExit("KFACR_REFUSED --score-latents scores existing seeds: no --save-latents / --out")
     n_scored2 = 0.0
     if sdir is not None:
         if a.cache:
@@ -868,6 +873,8 @@ def main(argv=None) -> None:
     rep = {"factors": str(fdir), "base": a.base or a.base_ckpt or a.base_hf, "imatrix": a.imatrix, "qtype": a.qtype,
            "stems": stems, "method": a.method,
            "damp": a.damp, "ste": a.ste, "lr": a.lr, "n_scored": n_scored, "layers": layers, "per_layer": {}}
+    if a.score_latents:
+        rep["score_latents"] = a.score_latents
     print(f"KFACR_START {a.qtype} {a.method}{f'+ste{a.ste}' if a.ste else ''} stems {stems} layers {layers} "
           f"factors {fdir} "
           f"ref {a.ref} out {a.out}", flush=True)
@@ -1035,6 +1042,17 @@ def main(argv=None) -> None:
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
             save_lat = bool(a.save_latents)  # every rounded stem: train.seed_latents maps it back through the layout
+            lat_src = None
+            if a.score_latents:  # the seed's own payload (re-encoded exactly as the trainer serves it), no rounding
+                sp = Path(a.score_latents) / (f"layer_{j:02d}.pt" if stem == STEM else f"layer_{j:02d}.{stem}.pt")
+                srec = torch.load(sp, map_location="cpu", weights_only=False, mmap=True)
+                if srec.get("qtype") != qt or (qt in TERNARY_TYPES and (srec.get("basis") != "folded"
+                                                                        or srec.get("block") != tern["block"])):
+                    raise SystemExit(f"KFACR_FAIL {sp}: qtype {srec.get('qtype')} basis {srec.get('basis')} block "
+                                     f"{srec.get('block')} vs {qt} folded {tern['block'] if tern else None}")
+                lat_src = srec["latent"]
+                if tuple(lat_src.shape[1:]) != tuple(w0_all.shape[1:]) or lat_src.shape[0] < n_exp:
+                    raise SystemExit(f"KFACR_FAIL {sp}: latent {tuple(lat_src.shape)} vs tensor {tuple(w0_all.shape)}")
             lat_out = [] if save_lat else None
             latent_dtype = torch.float16 if save_lat else None  # a saved seed must re-encode to this very payload
             for e in range(n_exp):
@@ -1067,7 +1085,10 @@ def main(argv=None) -> None:
                 if refp is not None:
                     mine = p_rtn.reshape(-1).cpu().numpy()
                     match += int(np.array_equal(mine, refp[e * per_exp:(e + 1) * per_exp]))
-                if a.method == "gptq":
+                if lat_src is not None:
+                    latent = lat_src[e].to(device).float()
+                    p_m, q_m = encode_decode(qt, latent, imp)
+                elif a.method == "gptq":
                     p_m, q_m, latent, fl = gptq_expert(w0, a_e, imp, qt, a.damp, latent_dtype, group)
                     floored += fl
                 else:
@@ -1077,7 +1098,7 @@ def main(argv=None) -> None:
                     for i in range(3):
                         acc[a.method][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
                 p_f, q_f, full_f = p_m, q_m, terms[0]
-                if a.ste:
+                if a.ste and lat_src is None:
                     p_s, q_s, full_s, step, x_s = ste_refine(latent, w0, a_e, g_e, imp, qt, a.ste, a.lr)
                     ste_steps.append(step)
                     if qt in TERNARY_TYPES and latent_dtype is not None and step:  # the saved seed IS the STE iterate:
