@@ -30,6 +30,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -150,15 +152,80 @@ def check(model, layers, rows, a, device, ref, keys) -> None:
           flush=True)
 
 
+SNAPSHOT = "snapshot.pt"
+
+
+def save_snapshot(path: Path, ident: dict, accs: dict, w: int, pos: int) -> None:
+    """Accumulators of the pass in progress + the next window (the windows are a fixed sequence: the sampler)."""
+    from .runctl import atomic_torch_save
+
+    atomic_torch_save({"ident": ident, "w": w, "pos": pos, "n": {j: acc.n.clone() for j, acc in accs.items()},
+                       "f": {j: {k: t.cpu() for k, t in acc.f.items()} for j, acc in accs.items()}}, path)
+
+
+def run_pass(forward, n_windows: int, accs: dict, snap: Path, ident: dict, ctl, say, snapshot_s: float = 600.0,
+             log=None) -> tuple[bool, int]:
+    """Windows ``0..n_windows-1`` through ``forward(w) -> positions`` into ``accs``; resumable, drainable.
+
+    Starts from ``snap`` when it holds this very pass (``ident``). ``ctl.boundary()`` is asked before every window; a
+    drain snapshots the accumulators and returns (False, positions). A snapshot is also taken every ``snapshot_s``
+    seconds, so a crash or a kill resumes from the last one. Returns (True, positions) when every window is in.
+    """
+    w0, pos = 0, 0
+    if snap.exists():
+        st = torch.load(snap, map_location="cpu", weights_only=False)
+        if st["ident"] != ident:
+            raise SystemExit(f"KSEQ_REFUSED {snap} belongs to another pass: {st['ident']} != {ident}")
+        for j, acc in accs.items():
+            acc.n.copy_(st["n"][j])
+            for k, t in acc.f.items():
+                t.copy_(st["f"][j][k])
+        w0, pos = int(st["w"]), int(st["pos"])
+        del st
+        say(f"KSEQ_RESUME layers {ident['layers']} at window {w0}/{n_windows} ({pos} positions) from {snap}")
+    last = time.time()
+    for w in range(w0, n_windows):
+        if ctl.boundary() == "drain":
+            save_snapshot(snap, ident, accs, w, pos)
+            say(f"KSEQ_SNAPSHOT layers {ident['layers']} at window {w}/{n_windows} -> {snap} (drain)")
+            return False, pos
+        pos += forward(w)
+        if log is not None:
+            log(w, pos)
+        if snapshot_s > 0 and time.time() - last > snapshot_s and w + 1 < n_windows:
+            save_snapshot(snap, ident, accs, w + 1, pos)
+            say(f"KSEQ_SNAPSHOT layers {ident['layers']} at window {w + 1}/{n_windows} -> {snap}")
+            last = time.time()
+    return True, pos
+
+
+def done_marker(out: Path, sel: list[int]) -> dict | None:
+    """``DONE.json`` of a finished collection covering ``sel`` with every layer file as written, else None."""
+    p = out / "DONE.json"
+    if not p.exists():
+        return None
+    d = json.loads(p.read_text())
+    files = d.get("files", {})
+    ok = all(f"layer_{j:02d}.pt" in files for j in sel) and all(
+        (out / f).exists() and (out / f).stat().st_size == sz for f, sz in files.items())
+    return d if ok else None
+
+
 def collect(a) -> None:
-    """Forward the seeded student over the windows; write ``layer_XX.pt`` (A only) per selected layer."""
+    """Forward the seeded student over the windows; write ``layer_XX.pt`` (A only) per selected layer.
+
+    Drain (``python -m omk_qad.runctl drain OUT``, SIGUSR1 or SIGTERM): stops before the next window with a snapshot
+    of the accumulators, exit 75; the same command resumes there. ``DONE.json`` is written last.
+    """
     from .kfac import _save_layer, _window, attach, instrument, moe_of, reference_logits
-    from .runctl import open_run
+    from .runctl import atomic_json, open_run
     from .train import CacheRows
 
     keys = [KEYS[k] for k in a.keys.split(",")]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    say = lambda m: print(m, flush=True)  # noqa: E731
+    _lock, ctl, state = open_run(out, "omk_qad.kfac_seqa", log=say)  # first: one process per dir, drainable at once
     meta = json.loads((Path(a.cache) / "cache.json").read_text())
     want = {k: getattr(a, k) for k in ("model", "cache", "windows", "seq", "seed", "layout", "init_latents", "imatrix",
                                        "imatrix_convention", "ple_table", "ternary_method", "latent_dtype", "keys")}
@@ -180,8 +247,15 @@ def collect(a) -> None:
                              f"({oa} / {other.get('cache_identity')} vs {want} / {meta.get('identity')})")
         print(f"KSEQ_MATCH {a.match_factors}: same model, cache, rows, windows, seq and seed", flush=True)
     device = torch.device(a.device)
-    say = lambda m: print(m, flush=True)  # noqa: E731
+
+    def drained(where: str) -> None:
+        print(f"KSEQ_DRAINED {where}; relaunch the same command to continue", flush=True)
+        state.update(status="drained", where=where)
+        sys.exit(75)
+
     model, seeded = build_seeded_student(a, say)
+    if ctl.boundary() == "drain":
+        drained("after the student build (nothing collected)")
     with amp(device):  # kfac's reference, in the trainer's regime (both sides of the check under the same autocast)
         ref = reference_logits(model, rows, a, device)
     layers = instrument(model)
@@ -191,6 +265,7 @@ def collect(a) -> None:
             raise SystemExit(f"KSEQ_FAIL layer {j} has no routed experts")
     check(model, layers, rows, a, device, ref, keys)
     if a.check_only:
+        state.update(status="checked")
         return
     per = layer_bytes(moe_of(layers[sel[0]]), keys)
     lpp = a.layers_per_pass
@@ -210,39 +285,58 @@ def collect(a) -> None:
                                      "rows": rows.rows[: a.windows], "student": seeded,
                                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1))
     todo = [j for j in sel if not (out / f"layer_{j:02d}.pt").exists()]
-    _lock, ctl, state = open_run(out, "omk_qad.kfac_seqa", log=say)
-    groups = [todo[i : i + lpp] for i in range(0, len(todo), lpp)]
+    snap = out / SNAPSHOT
+    first: list[int] = []
+    if snap.exists():  # the interrupted pass goes first, with its own layers (the pass size may differ now)
+        sl = list(torch.load(snap, map_location="cpu", weights_only=False)["ident"]["layers"])
+        if all(j in todo for j in sl):
+            first = sl
+        else:  # crashed while writing its layer files: the rest of that pass is redone from window 0
+            print(f"KSEQ_SNAPSHOT_STALE {snap}: layers {sl} partly written; the rest are recollected", flush=True)
+            snap.unlink()
+    rest = [j for j in todo if j not in first]
+    groups = ([first] if first else []) + [rest[i : i + lpp] for i in range(0, len(rest), lpp)]
     print(f"KSEQ_START {len(todo)} layers to collect ({len(sel) - len(todo)} already written) in {len(groups)} passes "
           f"x {a.windows} windows x {a.seq} tokens, keys {keys}", flush=True)
     for gi, group in enumerate(groups):
-        if ctl.boundary() == "drain":
-            print(f"KSEQ_DRAINED before pass {gi + 1}/{len(groups)}; relaunch the same command to continue", flush=True)
-            state.update(status="drained", passes_done=gi, passes=len(groups))
-            return
         accs = {j: SeqAcc(moe_of(layers[j]), device, keys) for j in group}
         attach(layers, accs)
-        t0, pos = time.time(), 0
-        for w in range(a.windows):
+        t0, wdone = time.time(), [0]
+
+        def forward(w: int) -> int:
             x, _ = _window(rows, w, a.seq, device)
             with torch.no_grad(), amp(device):
                 model.model(input_ids=x, use_cache=False)
-            pos += x.shape[1]
+            return int(x.shape[1])
+
+        def log(w: int, pos: int, gi=gi, group=group, t0=t0, wdone=wdone) -> None:
+            wdone[0] += 1
             if w % 16 == 15 or w == a.windows - 1:
-                dt = time.time() - t0
                 print(f"KSEQ pass {gi + 1}/{len(groups)} layers {group} window {w + 1}/{a.windows} "
-                      f"{dt / (w + 1):.2f}s/window positions {pos} mem "
+                      f"{(time.time() - t0) / wdone[0]:.2f}s/window positions {pos} mem "
                       f"{(torch.cuda.max_memory_allocated(device) if device.type == 'cuda' else 0) / 2**30:.1f}GiB",
                       flush=True)
+
+        ident = {"layers": group, "keys": keys, "args": want}
+        complete, pos = run_pass(forward, a.windows, accs, snap, ident, ctl, say, a.snapshot_minutes * 60, log)
         attach(layers, {})
+        if not complete:
+            del accs
+            drained(f"pass {gi + 1}/{len(groups)} layers {group} (snapshot {snap})")
         for j, acc in accs.items():
             info = _save_layer(acc, out / f"layer_{j:02d}.pt",
                                {"layer": j, "windows": a.windows, "seq": a.seq, "positions": pos, "seed": a.seed,
                                 "keys": keys, "student": True})
             print(f"KSEQ_LAYER {j} {info}", flush=True)
+        snap.unlink(missing_ok=True)  # only once every layer of the pass is on disk
         state.update(passes_done=gi + 1, passes=len(groups))
-        del accs, acc
+        del accs
         if device.type == "cuda":
             torch.cuda.empty_cache()
+    atomic_json(out / "DONE.json", {"layers": sel, "keys": keys, "args": want,
+                                    "files": {f"layer_{j:02d}.pt": (out / f"layer_{j:02d}.pt").stat().st_size
+                                              for j in sel},
+                                    "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     state.update(status="done")
     print(f"KSEQ_DONE {out}", flush=True)
 
@@ -251,8 +345,14 @@ def merge(a) -> None:
     """BASE's factor files with the student's A per expert (an unrouted expert keeps BASE's); everything else kept."""
     from .runctl import atomic_torch_save
 
-    base, seqd, out = Path(a.base), Path(a.seq_a), Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    base, seqd, final = Path(a.base), Path(a.seq_a), Path(a.out)
+    if (final / "meta.json").exists():
+        raise SystemExit(f"KSEQ_MERGE_REFUSED {final} exists (never overwritten)")
+    out = Path(f"{final}.partial")  # built aside, renamed whole: a crash never leaves a half dir under the final name
+    if out.exists():
+        print(f"KSEQ_MERGE_RESTART {out} left by an interrupted merge: removed", flush=True)
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
     bmeta = json.loads((base / "meta.json").read_text())
     smeta = json.loads((seqd / "meta.json").read_text())
     if bmeta.get("rows") != smeta.get("rows") or bmeta.get("cache_identity") != smeta.get("cache_identity"):
@@ -285,6 +385,8 @@ def merge(a) -> None:
                      "student": smeta.get("student"), "merged": done, "linked_from_base": linked,
                      "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
+    os.replace(out, final)
+    out = final
     print(f"KSEQ_MERGE_DONE {out}: {len(done)} layers with the student's A, {len(linked)} linked from {base}",
           flush=True)
 
@@ -315,6 +417,8 @@ def main(argv=None) -> None:
     c.add_argument("--margin-gib", type=float, default=12.0, help="GPU memory left for the forward (auto pass size)")
     c.add_argument("--match-factors", default="", help="the BF16 factor dir: refuse unless same windows / rows")
     c.add_argument("--check-only", action="store_true")
+    c.add_argument("--snapshot-minutes", type=float, default=10.0,
+                   help="accumulator snapshot every N minutes (a crash resumes there; a drain always snapshots)")
     m = sub.add_parser("merge", help="BASE factors with the student's A")
     m.add_argument("--base", required=True)
     m.add_argument("--seq-a", required=True)
