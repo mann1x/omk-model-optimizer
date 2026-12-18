@@ -471,8 +471,10 @@ def run_files(run: Path) -> tuple[Path, Path, Path]:
     if (run / "control").exists() or (run / "state.json").exists():
         # train / kfac / ... hold run.lock; ``train --phase cache`` holds cache.lock in the cache dir
         lock = run / "run.lock"
-        if not lock.exists() and (run / "cache.lock").exists():
-            lock = run / "cache.lock"
+        if not lock.exists():  # a cache dir: cache.lock, or one cache.lock.wK per worker (--cache-workers)
+            locks = [q for q in [run / "cache.lock", *sorted(run.glob("cache.lock.w*"))] if q.exists()]
+            if locks:
+                lock = next((q for q in locks if _held(q)), locks[0])
         return run / "control", lock, run / "state.json"
     stages = sorted((d for d in run.glob("stage*") if (d / "state.json").exists()),
                     key=lambda d: (d / "state.json").stat().st_mtime)
