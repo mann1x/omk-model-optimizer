@@ -57,6 +57,13 @@ $ENV -m omk_qad.train --phase cache --model MODEL_DIR --layout runs/x/layout.pt 
   an imatrix other than the one training used.
 - A teacher too large for torch on one GPU can run from a GGUF: `--teacher-gguf F.gguf` (libllama via
   `omk_qad/llama_topk`; build line in `omk_qad/gguf_teacher.py`). That path has no imatrix.
+- **Several GPUs:** one process per GPU, each with `--cache-workers N --cache-worker K` and its own
+  `CUDA_VISIBLE_DEVICES`. Worker K computes the shards whose index % N == K; every worker draws every shard's rows,
+  so the cache is the same for any N (checked bit for bit against one process). Worker 0 also builds the eval rows
+  and the imatrix and writes `cache.json` once every shard is in (`CACHE_INCOMPLETE` if a worker died: relaunch,
+  finished shards are kept). Workers log to `cache.wK.log` / `state.wK.json`; one `control` file drains them all; a
+  one-process run and workers refuse to share a cache dir. Example launcher: `CACHE_GPUS="0 1"` in
+  [`recipes/qwen4_27b_ternary_qad/run.sh`](../../omk_qad/recipes/qwen4_27b_ternary_qad/run.sh).
 
 ## 3. Train
 

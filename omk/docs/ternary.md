@@ -54,6 +54,14 @@ What differs from an IQ2 student, from the Qwen3.5-4B run:
 
 Pass the same `--ternary-method` to export as to training (`omk_qad.multi` does it for you).
 
+**Small trained tensors as float (`--small-float BF16`).** Layouts keep some small trained matrices at Q8_0 (on
+Qwen4: the hyper-connection mixers, `ssm_alpha` / `ssm_beta`, the n-gram key / value projections, 312 tensors).
+Their values are trained at Q8_0, but a runtime's Q8_0 matmul also rounds its input activations to 8 bits, which
+training never did. `--small-float BF16` (or `F32`) writes exactly the trained values as float, so the runtime
+multiplies in full precision; on Qwen4-27B v1 that took the engine's logits KL to a float32 reference from 0.0130
+to 0.0079 for +0.36 GB. Use it for every Qwen4 ternary file
+([recipe](../../omk_qad/recipes/qwen4_27b_ternary_qad/README.md)).
+
 ## Engine gate: does the runtime serve what training served?
 
 ```bash

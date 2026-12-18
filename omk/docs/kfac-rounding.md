@@ -927,6 +927,19 @@ latent basis: `fold_colperm` + the layout's Hadamard signs), toward either the t
 end-to-end KL of both is being scored. [`omk_qad/layer_dp.py`](../../omk_qad/layer_dp.py) is the exact budgeted per-layer
 choice (adjacent-pair costs) for a mixed-precision plan from per-layer costs. Not published; results go here when scored.
 
+### 6.7 In progress: ternary routed experts as a QAD seed (Qwen4-27B-A3B-Coder v2, bm-926)
+
+A full-ternary QAD of the 27B (v1) stalled on the routed experts: top-8 of 192 gives each expert ~3.7M of the run's
+89.7M tokens. v2 rounds every expert with its own K-FAC objective first, then trains the experts only.
+`omk_qad.kfac_round --stems qwen_routed --qtype PTQ1_0 --ternary-layout LAYOUT` (or `PQ2_0`) rounds in the layout's
+Hadamard-folded basis (`TernaryNative`: the trainer's own `ternarize`, importance from the cache's
+`imatrix.folded.pt`, A rotated as Tᵀ A T), GPTQ at 128-column groups then STE; `--base-hf` reads W0 from the HF
+checkpoint; `--save-latents` writes folded seeds that `train --init-latents` installs bit-exactly (a model-basis seed
+for a ternary latent is refused). Synthetic check: GPTQ-128 cuts the curvature-weighted error 13 % vs plain
+ternarization (256 columns: 8.5 %). Tests: `test_kfac_round_ternary.py`, `test_qwen4_kfac_ternary_cpu.py` (tiny
+Qwen4: cache -> kfac -> kfac_round ternary -> seeded experts-only QAD). Recipe and status:
+[`recipes/qwen4_27b_ternary_qad`](../../omk_qad/recipes/qwen4_27b_ternary_qad/README.md).
+
 ## 7. Limits and what the probes taught
 
 - **A quadratic in Δ holds while Δ is small.** It is excellent at 4–8 bits, good at 3, and at 2 bits the rounding
