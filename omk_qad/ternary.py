@@ -112,6 +112,37 @@ def ternarize(x: torch.Tensor, method: str = "top:86", importance: torch.Tensor 
     return trits.reshape(rows, n), d.reshape(rows, n // G)
 
 
+def grid_quant(x: torch.Tensor, levels: int, ready: torch.Tensor | None = None, iters: int = 4,
+               return_qd: bool = False):
+    """Fake-quantized ``x`` [rows, n] on the symmetric integer grid {-levels..levels} x d, one d per 128-group.
+
+    bm-926 progressive test (owner 2026-12-18 19:18 CET): a training-only grid that CONTAINS ternary (levels=1 is the
+    ternary grid), in the same folded basis and the same 128-groups as PTQ1_0, so a student trained on it is a nested
+    superset of the ternary one. Scale: importance-weighted least squares by alternation (start d = absmax / levels,
+    then ``iters`` + 1 x [q = clamp(round(x / d)); d = sum(imp q x) / sum(imp q^2)]): d is the least-squares scale of
+    the integers returned, stored as fp16 like PTQ1_0's.
+    ``ready``: :func:`clamped_importance` of the block, [n // 128, 128] (None = unweighted). Returns float32 values
+    [rows, n], or with ``return_qd`` the integers q [rows, n // 128, 128] and the scales d [rows, n // 128].
+    """
+    rows, n = x.shape
+    if n % G:
+        raise ValueError(f"row length {n} is not a multiple of {G}")
+    if levels < 1:
+        raise ValueError(f"grid levels {levels} < 1")
+    w = x.detach().float().reshape(rows, n // G, G)
+    imp = torch.ones_like(w) if ready is None else ready.to(w.device).float().expand_as(w)
+    tiny = torch.finfo(torch.float32).tiny
+    d = (w.abs().amax(-1) / levels).clamp_min(tiny)
+    for _ in range(iters + 1):  # the last pass: d is the least-squares scale of the integers kept
+        q = (w / d[..., None]).round().clamp(-levels, levels)
+        d = ((imp * q * w).sum(-1) / (imp * q * q).sum(-1).clamp_min(tiny)).clamp_min(tiny)
+    d = d.half().float()
+    q[(d == 0)[..., None].expand_as(q)] = 0
+    if return_qd:
+        return q, d
+    return (q * d[..., None]).reshape(rows, n)
+
+
 def decode(trits: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
     """Served values t * d, float32 [rows, n]."""
     rows, n = trits.shape

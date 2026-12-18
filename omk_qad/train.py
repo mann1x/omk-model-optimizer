@@ -938,7 +938,12 @@ def build_student(a, layout: dict):
                   ggml_refresh=a.ggml_refresh, refresh=getattr(a, "refresh", 1),
                   track_move=not getattr(a, "no_track_move", False),
                   dummy=torch.zeros((), requires_grad=True, device=a.device),
-                  hadamard_block=layout.get("hadamard_block"))
+                  hadamard_block=layout.get("hadamard_block"), grid_levels=getattr(a, "grid_levels", 1))
+    if ctl.grid_levels > 1:
+        if a.phase != "train":
+            raise SystemExit("--grid-levels is a training-only grid (no codec, no export): --phase train only")
+        say(f"GRID_LEVELS ternary latents served on the symmetric grid {{-{ctl.grid_levels}..{ctl.grid_levels}}} x d "
+            "per 128-group (folded basis, importance-weighted least-squares d, fp16), not the ternary codec")
     lc = Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"])  # the CLI wins over the layout's record
     if str(lc) != str(layout["llama_cpp"]):
         print(f"codec llama.cpp: {lc} (layout recorded {layout['llama_cpp']})", flush=True)
@@ -3177,9 +3182,11 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
         sft_ev = SftRows(sft_eval_files(a, sft), sft_seq, "cache", a.seed)
         say(f"SFT_EVAL {len(sft_ev)} held-out rows, {int((sft_ev.role[:, 1:] > 0).sum())} scored positions: "
             + json.dumps(collections.Counter(sft_ev.source)))
-    elif meta["n_seq"] * max(1, getattr(a, "cache_epochs", 1)) < last * a.bs * a.accum * world:
+    elif meta["n_seq"] * max(1, getattr(a, "cache_epochs", 1)) < (need := getattr(a, "data_skip", 0)
+                                                                   + last * a.bs * a.accum * world):
         raise SystemExit(f"cache holds {meta['n_seq']} sequences x {max(1, getattr(a, 'cache_epochs', 1))} epoch(s), "
-                         f"the run needs {last * a.bs * a.accum * world} (--cache-epochs)")
+                         f"the run needs {need} "
+                         f"(--cache-epochs, --data-skip)")
     if not sft and sh % a.bs:
         raise SystemExit("--bs must divide the cache shard size")
     final = run / "final.pt"
@@ -3328,6 +3335,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
                 say("ROUTER_REF missing: this run started before the router telemetry; flip rate and gate are off "
                     "until a new run")
     else:
+        if getattr(a, "data_skip", 0):  # a fresh run that starts later in the order (a resume reads rows_done)
+            rows0 = a.data_skip
+            say(f"DATA_SKIP the data cursor starts at row {rows0} of the order")
         if a.stage == 2:  # weights of the finished stage 1; optimizer, schedule and RNG start fresh
             src = a.init_from or str(Path(a.out) / "stage1" / "final.pt")
             if not Path(src).exists():
@@ -4327,6 +4337,12 @@ def build_parser() -> argparse.ArgumentParser:
     # train
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--stop-at", type=int, default=0, help="end after this step, schedule unchanged")
+    ap.add_argument("--grid-levels", type=int, default=1, help="ternary latents trained on the symmetric integer "
+                    "grid {-L..L} x d (same folded basis and 128-groups as PTQ1_0, so ternary is a nested subset; "
+                    "training only, never exported). 1 = the ternary codec. bm-926 progressive test, phase 1")
+    ap.add_argument("--data-skip", type=int, default=0, help="fresh run: start the data cursor this many rows into the "
+                    "order (a resume continues from the checkpoint's rows_done). bm-926 progressive test: phase 3 of "
+                    "a two-phase arm trains on the rows after phase 1's, as one run of the summed steps would")
     ap.add_argument("--bs", type=int, default=8)
     ap.add_argument("--lr", type=float, default=1e-5, help="Bolt QAD peak LR")
     ap.add_argument("--min-lr", type=float, default=1e-7)

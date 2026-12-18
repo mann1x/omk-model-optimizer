@@ -293,6 +293,7 @@ class Control:
     track_move: bool = True  # compare every re-encoded payload with the one it replaces (move_metrics)
     move: dict = field(default_factory=dict)  # per weight class: device sums of served-weight movement (move_metrics)
     dp: object = None  # omk_qad.dp.GradReducer of a data-parallel run: gradients go through it (None: one process)
+    grid_levels: int = 1  # bm-926 --grid-levels: ternary latents served on {-L..L} x d (1 = the ternary codec)
 
 
 def weight_class(name: str) -> str:
@@ -481,6 +482,8 @@ class Latent:
         if self.ctl.bypass:
             return self._to_model(w.to(dev)).to(dtype).reshape(self.shape)
         out = torch.empty(self.rows, self.cols, dtype=dtype, device=dev)
+        if self.ctl.grid_levels > 1:  # bm-926 progressive test: a wider nested grid, recomputed at every serve
+            return self._served_grid(w, out, dtype).reshape(self.shape)
         if SERVE_BATCH_ELEMS and not self.ctl.track_move:
             return self._served_folded_batched(w, out, dtype).reshape(self.shape)
         k = 0
@@ -499,6 +502,41 @@ class Latent:
                 out[rows] = self._to_model(d).to(dtype)
                 k += 1
         return out.reshape(self.shape)
+
+    @torch.no_grad()
+    def _served_grid(self, w: torch.Tensor, out: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """``--grid-levels``: every chunk on {-L..L} x d (:func:`ternary.grid_quant`), adjoining equal chunks batched.
+
+        No payload, no cache: a pure function of the latent, so the served weight always follows the latest update.
+        Each chunk keeps its own importance (the 128-groups are solved alone), so batching changes no value.
+        """
+        from .ternary import grid_quant
+
+        dev, lv = self.dev, self.ctl.grid_levels
+        cap = max(1, SERVE_BATCH_ELEMS // self.cols)
+
+        def flush(seg: Segment, pend: list) -> None:
+            n, b = pend[0][1], len(pend)
+            rows = pend[0][0] if b == 1 else slice(pend[0][0].start, pend[-1][0].stop)
+            imps = [self._ready_importance(seg, e, n) for _, _, e in pend]
+            ready = None if imps[0] is None else torch.stack(imps)[:, None].expand(b, n, *imps[0].shape).reshape(
+                b * n, *imps[0].shape)
+            out[rows] = self._to_model(grid_quant(w[rows].to(dev), lv, ready)).to(dtype)
+
+        for seg in self.segments:
+            pend: list = []
+            for rows, n, expert in seg.chunks:
+                if pend:
+                    last = pend[-1]
+                    joins = (isinstance(rows, slice) and isinstance(last[0], slice) and last[0].stop == rows.start
+                             and last[1] == n and (len(pend) + 1) * n <= cap)
+                    if not joins:
+                        flush(seg, pend)
+                        pend = []
+                pend.append((rows, n, expert))
+            if pend:
+                flush(seg, pend)
+        return out
 
     @torch.no_grad()
     def _served_folded_batched(self, w: torch.Tensor, out: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

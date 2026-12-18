@@ -491,17 +491,22 @@ def ste_refine(latent: torch.Tensor, w0: torch.Tensor, a: torch.Tensor, g: torch
 class HfExperts(HfWeights):
     """``--base-hf``: a Qwen MoE's routed expert tensors from the HF checkpoint, in GGUF row order (bm-926 v2)."""
 
-    def get_fused(self, layer: int, name: str) -> torch.Tensor:
-        """float32 ``…layers.<layer>.mlp.experts.<name>`` (a parameter without ``.weight``)."""
-        from safetensors import safe_open
-
+    def key(self, layer: int, name: str) -> str:
+        """The one name ``…layers.<layer>.mlp.experts.<name>`` of the text model (no vision tower, no MTP head)."""
         suf = f"layers.{layer}.mlp.experts.{name}"
         keys = [k for k in self.map if k.endswith(suf) and k[: -len(suf)].endswith(".") and "visual" not in k
                 and "mtp" not in k[: -len(suf)]]
         if len(keys) != 1:
             raise SystemExit(f"KFACR_FAIL {self.dir}: {len(keys)} tensors end in {suf}: {keys[:4]}")
-        with safe_open(str(self.dir / self.map[keys[0]]), "pt") as fh:
-            return fh.get_tensor(keys[0]).float()
+        return keys[0]
+
+    def get_fused(self, layer: int, name: str) -> torch.Tensor:
+        """float32 ``…layers.<layer>.mlp.experts.<name>`` (a parameter without ``.weight``)."""
+        from safetensors import safe_open
+
+        k = self.key(layer, name)
+        with safe_open(str(self.dir / self.map[k]), "pt") as fh:
+            return fh.get_tensor(k).float()
 
     def dequant(self, layer: int, stem: str) -> np.ndarray:
         """[E, R, C] float32 of ``blk.<layer>.<stem>`` for the three routed stems."""
@@ -517,6 +522,42 @@ class HfExperts(HfWeights):
     def t(self) -> dict:
         """No merged GGUF names: merged_rows reads every routed stem through :meth:`dequant`."""
         return {}
+
+
+class CkptExperts(HfExperts):
+    """``--base-ckpt``: the routed experts of an ``omk_qad.train`` checkpoint (its latents) instead of the HF weights.
+
+    bm-926 progressive test: a student trained on a wider grid (``--grid-levels``) or another type is re-rounded to
+    ternary from what it learned. A model-basis latent is read as it is; a folded (Hadamard) latent is unfolded back to
+    the model basis, which needs the checkpoint's own layout to be ``--ternary-layout`` (same block, same signs: the
+    rounding folds it again). The checkpoint is memory-mapped, so only the experts read are paged in.
+    """
+
+    def __init__(self, path: str, ternary_layout: str = ""):
+        """Map ``path`` (``last.pt`` / ``final.pt`` / ``ckpt_stepN.pt``)."""
+        self.dir = Path(path)
+        ck = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        self.lat, self.step = ck["latents"], ck.get("step")
+        self.map = dict.fromkeys(self.lat, path)
+        self.folded = {k: b for k, b in ck.get("folded", {}).items() if ".experts." in k}
+        if self.folded:
+            mine = (ck.get("args") or {}).get("layout", "")
+            if not ternary_layout or not mine or Path(mine).resolve() != Path(ternary_layout).resolve():
+                raise SystemExit(f"KFACR_FAIL {path}: its expert latents are folded in the basis of layout {mine!r}; "
+                                 f"--ternary-layout must be that file (given {ternary_layout!r})")
+        print(f"KFACR_BASE_CKPT {path}: step {self.step}, {len(self.lat)} latents, "
+              f"{len(self.folded)} expert latents folded (unfolded to the model basis here)", flush=True)
+
+    def get_fused(self, layer: int, name: str) -> torch.Tensor:
+        """float32 model-basis copy of the checkpoint's latent ``…layers.<layer>.mlp.experts.<name>``."""
+        k = self.key(layer, name)
+        t = self.lat[k].float().clone()
+        if k in self.folded:  # the layout's signs are installed by ternary_setup before any layer is read
+            from .ternary import HadamardBasis
+
+            cols = t.shape[-1]
+            t = HadamardBasis(cols, "cpu", block=self.folded[k]).unfold(t.reshape(-1, cols)).reshape(t.shape)
+        return t
 
 
 def merged_rows(base: Gguf, layer: int, stem: str) -> np.ndarray:
@@ -604,7 +645,7 @@ def cache_scope(a, fdir: Path) -> tuple[str, dict]:
     """
     ident = {"v": CACHE_VERSION, "factors_meta": _file_id(str(fdir / "meta.json"), True),
              "factors_dir": str(fdir.resolve()),
-             "base": _file_id(a.base) if a.base else str(a.base_hf),
+             "base": _file_id(a.base) if a.base else (_file_id(a.base_ckpt) if a.base_ckpt else str(a.base_hf)),
              "imatrix": _file_id(a.imatrix, True), "method": a.method, "damp": a.damp,
              "ste": a.ste, "lr": a.lr, "llama_cpp": str(a.llama_cpp)}
     return hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16], ident
@@ -711,6 +752,10 @@ def main(argv=None) -> None:
     ap.add_argument("--base-hf", default="", help="instead of --base for the routed experts of a Qwen MoE "
                     "(ffn_gate/up/down_exps): W0 read from the HF checkpoint's fused gate_up_proj / down_proj (the "
                     "GGUF expert tensors are their rows in the same order)")
+    ap.add_argument("--base-ckpt", default="", help="instead of --base-hf: the routed experts of an omk_qad.train "
+                    "checkpoint (model-basis latents, or folded ones in --ternary-layout's basis, e.g. a --grid-levels "
+                    "student) are the weights rounded; the factors stay the ones collected on --factors' model "
+                    "(bm-926 progressive test)")
     ap.add_argument("--imatrix", required=True, help="llama.cpp imatrix GGUF the PTQ used (E[x²] per expert column)")
     ap.add_argument("--qtype", required=True, choices=(*QTYPES, AUTO),
                     help="gate_up type for every layer, or 'auto' = the type each layer carries in --ref (a ladder "
@@ -766,9 +811,15 @@ def main(argv=None) -> None:
     layers = parse_layers(a.layers, avail)
     if not layers:
         raise SystemExit(f"KFACR_FAIL no layers in {fdir} match {a.layers}")
-    if bool(a.base) == bool(a.base_hf):
-        raise SystemExit("KFACR_FAIL give exactly one of --base (GGUF) / --base-hf (HF checkpoint)")
-    base = Gguf(a.base) if a.base else HfExperts(a.base_hf)
+    if sum(map(bool, (a.base, a.base_hf, a.base_ckpt))) != 1:
+        raise SystemExit("KFACR_FAIL give exactly one of --base (GGUF) / --base-hf (HF checkpoint) / --base-ckpt "
+                         "(omk_qad.train checkpoint)")
+    if a.base:
+        base = Gguf(a.base)
+    elif a.base_ckpt:
+        base = CkptExperts(a.base_ckpt, a.ternary_layout)
+    else:
+        base = HfExperts(a.base_hf)
     ref = Gguf(a.ref) if a.ref else None
     stems = STEM_SETS[a.stems]
     qtypes = layer_qtypes(a.qtype, ref, layers, stems)
@@ -814,8 +865,8 @@ def main(argv=None) -> None:
                                      weights_only=False)["meta"]["scored"])
     tot2 = {"rtn": [0.0, 0.0, 0.0], "final": [0.0, 0.0, 0.0]}
     tot2_stem = {st: {k: [0.0, 0.0, 0.0] for k in tot2} for st in stems}
-    rep = {"factors": str(fdir), "base": a.base or a.base_hf, "imatrix": a.imatrix, "qtype": a.qtype, "stems": stems,
-           "method": a.method,
+    rep = {"factors": str(fdir), "base": a.base or a.base_ckpt or a.base_hf, "imatrix": a.imatrix, "qtype": a.qtype,
+           "stems": stems, "method": a.method,
            "damp": a.damp, "ste": a.ste, "lr": a.lr, "n_scored": n_scored, "layers": layers, "per_layer": {}}
     print(f"KFACR_START {a.qtype} {a.method}{f'+ste{a.ste}' if a.ste else ''} stems {stems} layers {layers} "
           f"factors {fdir} "
@@ -858,6 +909,32 @@ def main(argv=None) -> None:
 
         ctl = RunControl(a.control, name=f"kfac_round {a.qtype}", log=lambda m: print(m, flush=True))
 
+    # --save-latents without --out (a trainer seed, bm-926): resumable per layer. A layer is finished when its
+    # layer_NN.done.json (this run's identity + the layer's report and error sums) is on disk; a rerun skips it and
+    # redoes a layer that has none (a crash mid-layer). A seed dir written before this (no identity file) keeps the old
+    # rule: nothing in it is ever overwritten and there is no resume.
+    lat_dir = Path(a.save_latents) if a.save_latents and not a.out else None
+    lat_ident = None
+    if lat_dir is not None:
+        lat_ident = {k: str(getattr(a, k)) for k in ("factors", "base", "base_hf", "base_ckpt", "imatrix", "qtype",
+                                                      "stems", "method", "damp", "ste", "lr", "ternary_layout",
+                                                      "imatrix_folded", "ternary_method", "score_factors", "experts")}
+        if a.base_ckpt:
+            lat_ident["base_ckpt_id"] = _file_id(a.base_ckpt)
+        idp = lat_dir / "kfacr_latents.identity.json"
+        lat_dir.mkdir(parents=True, exist_ok=True)
+        if idp.exists():
+            if json.loads(idp.read_text()) != lat_ident:
+                raise SystemExit(f"KFACR_FAIL {lat_dir} belongs to another rounding: {idp.read_text()} != {lat_ident}")
+        elif any(lat_dir.glob("layer_*.pt")):
+            print(f"KFACR_LATENTS_LEGACY {lat_dir} has seeds but no identity file: no resume, nothing overwritten",
+                  flush=True)
+            lat_ident = None
+        else:  # the halves of one rounding share the dir: same content, atomic replace
+            tmp = idp.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(lat_ident, sort_keys=True))
+            os.replace(tmp, idp)
+
     def save_progress() -> None:
         if not work:
             return
@@ -869,6 +946,21 @@ def main(argv=None) -> None:
 
     for j in layers:
         if j in done:
+            continue
+        mark = lat_dir / f"layer_{j:02d}.done.json" if lat_ident is not None else None
+        if mark is not None and mark.exists():  # finished by an earlier (drained / crashed) launch of this rounding
+            rec = json.loads(mark.read_text())
+            if rec["identity"] != lat_ident:
+                raise SystemExit(f"KFACR_FAIL {mark}: another rounding's layer")
+            rep["per_layer"][j] = rec["per_layer"]
+            for tt, ts, key in ((tot, tot_stem, "acc"), (tot2, tot2_stem, "acc2")):
+                for st, ac in rec[key].items():
+                    for k in tt:
+                        for i in range(3):
+                            tt[k][i] += ac[k][i]
+                            ts[st][k][i] += ac[k][i]
+            done.add(j)
+            print(f"KFACR_LAYER_RESUMED {j} (finished before: {mark.name})", flush=True)
             continue
         if ctl is not None and ctl.boundary() == "drain":
             print(f"KFACR_DRAINED {len(done)}/{len(layers)} layers in {work}; relaunch the same command to resume",
@@ -885,6 +977,8 @@ def main(argv=None) -> None:
                 raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
         fac2 = factors_of(sdir / f"layer_{j:02d}.pt", device, lstems) if sdir is not None else None
         rep["per_layer"][j] = {"stems": {}}
+        layer_acc: dict = {}
+        layer_acc2: dict = {}
         for stem in lstems:
             t0 = time.time()
             qt = qtypes[(j, stem)]
@@ -1010,6 +1104,7 @@ def main(argv=None) -> None:
             if fac2 is not None:
                 out_j["under"] = {"factors": str(sdir), **{k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]}
                                                           for k, v in acc2.items()}}
+                layer_acc2[stem] = {k: list(acc2[k]) for k in tot2}
                 for k in tot2:
                     for i in range(3):
                         tot2[k][i] += acc2[k][i]
@@ -1030,6 +1125,7 @@ def main(argv=None) -> None:
             rep["per_layer"][j]["stems"][stem] = out_j
             if stem == STEM:
                 rep["per_layer"][j].update(out_j)  # the gate_up keys at the top level, as before
+            layer_acc[stem] = {k: list(acc[k]) for k in tot}
             for k in tot:
                 for i in range(3):
                     tot[k][i] += acc[k][i]
@@ -1042,8 +1138,10 @@ def main(argv=None) -> None:
             if lat_out is not None:
                 Path(a.save_latents).mkdir(parents=True, exist_ok=True)
                 lp = Path(a.save_latents) / (f"layer_{j:02d}.pt" if stem == STEM else f"layer_{j:02d}.{stem}.pt")
-                if lp.exists():
+                if lp.exists() and lat_ident is None:
                     raise SystemExit(f"KFACR_FAIL {lp} exists (never overwritten)")
+                if lp.exists():  # this rounding's own unfinished layer (no done marker): a crashed launch's file
+                    print(f"KFACR_REDO {lp.name}: layer {j} had no done marker, rounded again", flush=True)
                 rec = {"stem": stem, "layer": j, "qtype": qt, "method": a.method, "ref": a.ref,
                        "latent": torch.stack(lat_out)}  # [E, R, C] fp16, GGUF tensor order
                 if qt in TERNARY_TYPES:  # the latent as the trainer stores a ternary one: folded (seed_latents checks)
@@ -1051,7 +1149,9 @@ def main(argv=None) -> None:
 
                     rec.update(basis="folded", sign_tag=sign_basis_tag(), block=tern["block"],
                                ternary_method=a.ternary_method)
-                torch.save(rec, lp)
+                tmp = lp.with_suffix(".pt.tmp")
+                torch.save(rec, tmp)
+                os.replace(tmp, lp)
             r, m, f = out_j["rtn"]["kfac"], out_j[a.method]["kfac"], out_j["final"]["kfac"]
             print(f"KFACR_LAYER {j} {stem} {qt} {time.time() - t0:.0f}s experts {n_exp} kfac rtn {r:.5f} {a.method} "
                   f"{m:.5f} ({m / max(r, 1e-30):.3f}x) final {f:.5f} ({f / max(r, 1e-30):.3f}x) sq rtn "
@@ -1066,6 +1166,11 @@ def main(argv=None) -> None:
         torch.cuda.empty_cache()
         done.add(j)
         save_progress()
+        if mark is not None:  # after every stem file of the layer is on disk
+            tmp = mark.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"identity": lat_ident, "per_layer": rep["per_layer"][j], "acc": layer_acc,
+                                       "acc2": layer_acc2}))
+            os.replace(tmp, mark)
     rep["total"] = {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in tot.items()}
     rep["total_by_stem"] = {st: {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in ts.items()}
                             for st, ts in tot_stem.items()}
