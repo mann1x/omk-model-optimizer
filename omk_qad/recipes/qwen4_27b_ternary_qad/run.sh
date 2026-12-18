@@ -90,10 +90,22 @@ case "${1:-}" in
               --rest Q8_0 --mtp-type trunk --fixed routed_experts=PTQ1_0,shared_experts=PTQ1_0,dense_mlp=PTQ1_0 \
               --override attention=PTQ1_0,linear_attn=PTQ1_0,embedding=PTQ1_0,lm_head=PTQ1_0 ;;
   table)    env "${EXPORT_ENV[@]}" "$PY" -m omk_qad.ple_table build --model "$MODEL" --out "$TABLE" ;;
-  cache)    env "${CACHE_ENV[@]}" taskset -c 0-7 "$PY" -W ignore -m omk_qad.train --phase cache "${RECIPE[@]}" \
-              --device cuda:0 --data "$WINDOWS/train.roles.jsonl" --eval-data "$WINDOWS/eval.roles.jsonl" --eval-roles \
-              --n-seq "$N_TRAIN" --n-eval "$N_EVAL" --shard 64 --imatrix-seqs 256 --ple-table host \
-              >> "${CACHE_LOG:-$RUN/cache_27b_v1.log}" 2>&1 < /dev/null ;;
+  cache)    # CACHE_GPUS="0 1": one worker per GPU (omk_qad --cache-workers), 8 cores each; worker 0 also builds the eval
+            # set + imatrix and writes cache.json once every shard is in. Resume = the same command (shards are kept).
+            # CACHE_NW / CACHE_WORKER_IDS run a subset of the workers (a smoke runs them one after another on one GPU).
+            read -r -a G <<< "${CACHE_GPUS:-0}"; NW=${CACHE_NW:-${#G[@]}}
+            read -r -a IDS <<< "${CACHE_WORKER_IDS:-$(seq -s ' ' 0 $((NW - 1)))}"
+            CL=${CACHE_LOG:-$RUN/cache_27b_v1.log}; C0=${CACHE_CPU0:-0}; pids=()
+            for j in "${!IDS[@]}"; do
+              w=${IDS[$j]}; g=${G[$((j % ${#G[@]}))]}; lg=$CL; [ "$w" -gt 0 ] && lg=${CL%.log}.w$w.log
+              env "${CACHE_ENV[@]}" CUDA_VISIBLE_DEVICES="$g" taskset -c $((C0 + 8 * j))-$((C0 + 8 * j + 7)) "$PY" -W ignore \
+                -m omk_qad.train --phase cache "${RECIPE[@]}" --device cuda:0 --data "$WINDOWS/train.roles.jsonl" \
+                --eval-data "$WINDOWS/eval.roles.jsonl" --eval-roles --n-seq "$N_TRAIN" --n-eval "$N_EVAL" \
+                --shard "${CACHE_SHARD:-64}" --imatrix-seqs "${IMATRIX_SEQS:-256}" --ple-table host \
+                --cache-workers "$NW" --cache-worker "$w" >> "$lg" 2>&1 < /dev/null &
+              pids+=($!)
+            done
+            rc=0; for q in "${pids[@]}"; do wait "$q" || rc=1; done; exit $rc ;;
   train)    env "${TRAIN_ENV[@]}" "$PY" -W ignore -m omk_qad.train "${TRAIN[@]}" >> "$LOG" 2>&1 < /dev/null ;;
   drain)    "${CTL[@]}" drain "$OUT" --wait ;;
   pause)    "${CTL[@]}" pause "$OUT" ;;

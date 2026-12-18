@@ -22,6 +22,7 @@ python -m omk_qad.train --phase export --model M --layout L.pt [--load O/state.p
 import argparse
 import collections
 import copy
+import fcntl
 import gc
 import hashlib
 import json
@@ -413,6 +414,32 @@ def head_topk(model, h, x, cap, k: int, chunk: int):
     return torch.cat(ii, 1), torch.cat(vv, 1), nll
 
 
+def _probe_free(path: Path, what: str) -> None:
+    """Refuse when another process holds ``path`` (a flock); a free or missing lock passes."""
+    if not path.exists():
+        return
+    with path.open("a+") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except BlockingIOError:
+            fh.seek(0)
+            raise SystemExit(f"RUN_REFUSED {what} holds {path} ({fh.read().strip() or 'unknown holder'})") from None
+
+
+def _lock_held(path: Path) -> bool:
+    """True while some process holds the flock on ``path``."""
+    if not path.exists():
+        return False
+    with path.open("a+") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+
+
 def phase_cache(a) -> None:
     """Teacher top-K cache over the mixed training stream and the eval rows.
 
@@ -422,10 +449,23 @@ def phase_cache(a) -> None:
     ``<cache>/control`` or signals; ``state.json``; ``cache.json`` (atomic) only when complete.
     """
     os.makedirs(a.cache, exist_ok=True)
-    LOG[0] = open(os.path.join(a.cache, "cache.log"), "a")
+    nw, wk = getattr(a, "cache_workers", 1), getattr(a, "cache_worker", 0)
+    if not 0 <= wk < nw:
+        raise SystemExit(f"--cache-worker {wk} outside 0..{nw - 1}")
+    if nw > 1 and getattr(a, "anchor", False):
+        raise SystemExit("--cache-workers > 1 is for the teacher cache, not the anchor pass")
+    tag = "" if wk == 0 else f".w{wk}"  # worker 0 keeps the single-process names (log, state)
+    LOG[0] = open(os.path.join(a.cache, f"cache{tag}.log"), "a")
     say("args", json.dumps(vars(a)))
-    lock = RunLock(Path(a.cache) / "cache.lock", f"cache {a.cache}")
-    st = State(Path(a.cache) / "state.json", cache=a.cache, step="anchor" if getattr(a, "anchor", False) else "cache")
+    if nw > 1:  # one lock per worker; a single-process run (cache.lock) and workers never mix
+        _probe_free(Path(a.cache) / "cache.lock", f"cache {a.cache}: a single-process cache run")
+        lock = RunLock(Path(a.cache) / f"cache.lock.w{wk}", f"cache {a.cache} worker {wk}")
+    else:
+        for q in sorted(Path(a.cache).glob("cache.lock.w*")):
+            _probe_free(q, f"cache {a.cache}: worker {q.name}")
+        lock = RunLock(Path(a.cache) / "cache.lock", f"cache {a.cache}")
+    st = State(Path(a.cache) / f"state{tag}.json", cache=a.cache,
+               step="anchor" if getattr(a, "anchor", False) else "cache")
     ctl_run = RunControl(Path(a.cache) / "control", name=f"cache {Path(a.cache).name}", log=say)
     try:
         dtype = torch.float32 if a.device == "cpu" else torch.bfloat16
@@ -515,8 +555,11 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
             paths.append(save_folded(col.folded_state(), Path(a.cache), datasets, a.seq, imat["seqs"]))
         say(f"IMATRIX from {imat['seqs']} x {a.seq} tokens ({len(col.sums)} weights) -> {[str(q) for q in paths]}")
 
+    nw, wk = getattr(a, "cache_workers", 1), getattr(a, "cache_worker", 0)
+    if wk:  # --cache-workers: worker 0 owns the eval set, the imatrix and cache.json; the others only train shards
+        a.imatrix_seqs = 0
     passes: list = []
-    fams = [q for q in a.eval_data.split(",") if q]  # one eval family per file (name = file stem)
+    fams = [q for q in a.eval_data.split(",") if q and not wk]  # one eval family per file (name = file stem)
     names = [Path(q).stem for q in fams]
     if len(set(names)) != len(names):
         raise SystemExit(f"eval families need distinct file stems: {names}")
@@ -531,14 +574,18 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
         ex += [r[0] for r in rows]
         er += [r[1] for r in rows]
         fam += [k] * a.n_eval
-    ex = torch.stack(ex)
+    if wk:
+        ex = None
+    ex = torch.stack(ex) if ex is not None else None
     ev_role = None
     if any(r is not None for r in er):  # text rows inside a role eval: every position scored, as in training
         ev_role = torch.stack([r if r is not None else torch.ones(a.seq, dtype=torch.int8) for r in er])
     ev_p = cache / "eval.pt"
-    old_ev = torch.load(ev_p) if ev_p.exists() else None
+    old_ev = torch.load(ev_p) if ev_p.exists() and not wk else None
     same_rows = old_ev is not None and torch.equal(old_ev["x"], ex.to(torch.int32))
-    if same_rows and old_ev.get("identity") in (None, isha):
+    if wk:
+        say(f"worker {wk}/{nw}: shards with index % {nw} == {wk}; eval set, imatrix and cache.json are worker 0's")
+    elif same_rows and old_ev.get("identity") in (None, isha):
         if old_ev.get("identity") is None:  # an eval.pt from before identity: same rows, so tag it
             atomic_torch_save({**old_ev, "identity": isha}, ev_p)
         say(f"eval.pt kept: same identity and the same {len(ex)} rows (finished runs keep their reference)")
@@ -584,6 +631,7 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
     streams = [_stream(p, tok, a.seq, tok.eos_token_id, passes, roles) for p, _ in srcs]
     rng, n_src = random.Random(a.seed), [0] * len(srcs)
     t0 = time.time()
+    mine = [s0 for s0 in range(0, a.n_seq, a.shard) if (s0 // a.shard) % nw == wk]
     for s0 in range(0, a.n_seq, a.shard):
         fn = os.path.join(a.cache, f"train_{s0 // a.shard:04d}.pt")
         picks = rng.choices(range(len(srcs)), [w for _, w in srcs], k=min(a.shard, a.n_seq - s0))
@@ -594,6 +642,8 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
             role = torch.stack([q[1] if q[1] is not None else torch.ones(a.seq, dtype=torch.int8) for q in rows])
         for k in picks:
             n_src[k] += 1
+        if s0 not in mine:  # another worker's shard: its rows are drawn above so this stream stays aligned
+            continue
         side = Path(fn).with_suffix(".json")
         want_side = {"identity": isha, "rows": len(x), "x_sha": _x_sha(x), "s0": s0}
         if os.path.exists(fn) and not side.exists():  # a shard from before sidecars: verify its rows once
@@ -626,7 +676,7 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
         atomic_json(side, want_side)  # written after the shard: a shard without its sidecar is re-verified
         say(f"cached {s0 + len(x)}/{a.n_seq} sequences [{time.time() - t0:.0f}s] rows per source {n_src}")
         st.update(cached=s0 + len(x))
-        last = s0 + len(x) >= a.n_seq  # a drain on the last shard still finishes (imatrix + cache.json)
+        last = s0 == mine[-1]  # a drain on this worker's last shard still finishes (imatrix + cache.json)
         if not last and control.boundary(on_pause=lambda: st.update(status="paused")) == "drain":
             st.update(status="drained")
             say(f"CACHE_DRAINED after {s0 + len(x)}/{a.n_seq} sequences; relaunch the same command to continue")
@@ -636,6 +686,40 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
         st.update(status="running")
     if imat["collector"] is not None:  # fewer sequences than --imatrix-seqs
         save_imatrix()
+    if wk:
+        st.update(status="done", cached=len(mine))
+        say(f"CACHE_WORKER_DONE worker {wk}/{nw}: {len(mine)} shards")
+        return
+    if nw > 1:  # worker 0 writes cache.json only when every worker's shard is there with this identity
+        want_shards = {s0 // a.shard: min(a.shard, a.n_seq - s0) for s0 in range(0, a.n_seq, a.shard)}
+
+        def missing() -> list[int]:
+            out = []
+            for i, n in want_shards.items():
+                side = cache / f"train_{i:04d}.json"
+                try:
+                    have = json.loads(side.read_text())
+                except (OSError, ValueError):
+                    out.append(i)
+                    continue
+                if have.get("identity") != isha or have.get("rows") != n:
+                    out.append(i)
+            return out
+
+        said = None
+        while miss := missing():
+            if not any(_lock_held(cache / f"cache.lock.w{k}") for k in range(1, nw)):
+                time.sleep(5)  # a worker that just wrote its last shard and exited
+                if miss := missing():
+                    st.update(status="incomplete")
+                    raise SystemExit(f"CACHE_INCOMPLETE {len(miss)} shards missing ({miss[:8]}...) and no worker "
+                                     "is running: relaunch the workers to finish them")
+                break
+            if said != len(miss):
+                say(f"worker 0 done; waiting for {len(miss)} shards of the other workers")
+                said = len(miss)
+            st.update(status="waiting_workers", missing=len(miss))
+            time.sleep(30)
     meta = {"args": vars(a), "n_seq": a.n_seq, "shard": a.shard, "topk": a.topk, "seq": a.seq, "identity": isha,
             "rows_per_source": dict(zip([p for p, _ in srcs], n_src)), "source_passes": passes}
     if a.teacher_gguf:
@@ -4215,6 +4299,9 @@ def main(argv=None) -> None:
     ap.add_argument("--topk", type=int, default=64)
     ap.add_argument("--shard", type=int, default=1000)
     ap.add_argument("--cache-bs", type=int, default=4)
+    ap.add_argument("--cache-workers", type=int, default=1, help="cache: N processes (one per GPU) split the shards "
+                    "(index %% N); worker 0 also builds the eval set + imatrix and writes cache.json when all are in")
+    ap.add_argument("--cache-worker", type=int, default=0, help="cache: this process's worker index (0..N-1)")
     ap.add_argument("--imatrix-seqs", type=int, default=256, help="cache: training sequences the imatrix is "
                     "collected on (0 = none); saved as <cache>/imatrix.pt (+ imatrix.gguf with --layout)")
     ap.add_argument("--imatrix", default="auto", help="train: imatrix.pt weighting the encoders (auto = "
