@@ -27,7 +27,8 @@ Out (``--out DIR``):
                  "heads", "row_dim", "head_offsets", "head_vocab_sizes"}}}             -- small, what the basis needs
   ple_rows.pt    {layer_idx: {"count": int32 [rows] (times gathered), "fisher": fp32 [rows] (sum of |g_h|² per use)}}
                  -- per-row usage and per-row Fisher trace, for frequency-aware mixed precision later (640 MB each)
-  partial.pt     resume point every --save-every windows (generator state included); `touch OUT/drain` stops cleanly.
+  partial.pt     resume point every --save-every windows (generator state included); `touch OUT/drain` or SIGTERM
+                 stops cleanly at the next window (snapshot first); a SIGKILL resumes from the last snapshot.
 
   python -m omk_qad.kfac_ple --model DIR --cache CACHE --out DIR --windows 512 --seq 2048 --seed 1
       [--match-factors FACTORS] [--rademacher] [--check] [--check-only]
@@ -264,6 +265,13 @@ def main(argv=None) -> None:
                                    "n": acc.n} for j, acc in accs.items()}}, tmp)
         tmp.replace(ppath)
 
+    import signal
+
+    def _term(_sig, _frm):  # SIGTERM = drain: snapshot at the next window boundary
+        (out / "drain").touch()
+        print("KPLE_SIGTERM drain requested", flush=True)
+
+    signal.signal(signal.SIGTERM, _term)
     hooks = attach(mods, accs)
     t0, scored = time.time(), 0
     for w in range(start, a.windows):
@@ -297,10 +305,12 @@ def main(argv=None) -> None:
         ev = torch.linalg.eigvalsh(acc.G.double().cpu())
         print(f"KPLE_LAYER {j} positions {acc.n} rows_used {int((acc.count > 0).sum())}/{acc.count.numel()} "
               f"G eig max/median per head {[round(float(v[-1] / v[v.shape[0] // 2]), 1) for v in ev]}", flush=True)
-    torch.save(rowsout, out / "ple_rows.pt")
+    torch.save(rowsout, out / "ple_rows.tmp")
+    (out / "ple_rows.tmp").replace(out / "ple_rows.pt")
     torch.save({"meta": {"args": want, "cache_identity": meta.get("identity"), "rows": rows.rows[: a.windows],
                          "scored": scored, "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
-                "layers": layers}, fpath)
+                "layers": layers}, fpath.with_suffix(".tmp"))
+    fpath.with_suffix(".tmp").replace(fpath)  # ple_fisher.pt exists = the collection is complete
     ppath.unlink(missing_ok=True)
     print(f"KPLE_DONE {fpath}", flush=True)
 

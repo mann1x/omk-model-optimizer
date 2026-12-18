@@ -15,23 +15,40 @@
 #                         (nats/token over stock; "none" = the patch path with no rounding, must be ~0)
 #
 # usage: bs2_ple_kfac_test.sh GPUS     e.g. 0 or 0,1   (refuses a GPU with > 1 GiB in use)
+#        bs2_ple_kfac_test.sh drain    every running stage stops at its next safe point (collector: next window,
+#                                      snapshot first; each NLL arm: next sequence, its sums saved), PKT_DRAINED, GPUs
+#                                      freed. SIGTERM to the runner does the same. Rerun with GPUS = resume: the
+#                                      control/drain files are cleared, a complete ple_fisher.pt skips the collection,
+#                                      finished arms (complete map.json) are skipped, interrupted arms continue.
+#        bs2_ple_kfac_test.sh status
 #   ARMS="name=spec ..." overrides the arm list (@F = the factor file, "-" = no patch); OMNI= the omnimergekit tree
 #   HOST_GIB (default 48): host RAM budgeted per map process (the table alone is 38.1 GiB bf16 on the host); refused
 #   when MemAvailable < GPUs x HOST_GIB. NG_END lines report each process's measured peak (host_peak_gib).
-#   drain: touch $V/ple_kfac/drain (collector) and $V/ngram/drain (between arms); rerun = resume (finished arms skip)
 set -uo pipefail
-GPUS=${1:?GPU list, e.g. 0 or 0,1}; IFS=, read -r -a GL <<< "$GPUS"
 Q=/mnt/sdc/ml/qwen4; V=$Q/ternary_v2; K=$V/kfac; MODEL=$Q/release/Qwen4-27B-A3B-Coder; CACHE=$V/cache_27b_razor
 PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python; OUT=$V/ple_kfac; F=$OUT/ple_fisher.pt; NG=$V/ngram
-OMNI=${OMNI:-/mnt/sdc/omk-model-optimizer/code/omnimergekit-051de93}; R=$OMNI/recipes/qwen4_35b_a3b_prune
+OMNI=${OMNI:-/mnt/sdc/omk-model-optimizer/code/omnimergekit-bd0b9de}; R=$OMNI/recipes/qwen4_35b_a3b_prune
 OMK=$(cd "$(dirname "$0")/../../../.." && pwd); L=$V/ple_kfac_test.log; HOST_GIB=${HOST_GIB:-48}
 ARMS=${ARMS:-"stock=- none=none q4=q4 tern=tern tern_fgm=tern+fisher=@F tern_fg4=tern+fisher=@F:0.01:g4
               q2_0=q2_0 q2_0_fgm=q2_0+fisher=@F q2_0s=q2_0s q2_0s_fgm=q2_0s+fisher=@F tern_cp=tern+cp
               q2_0s_cp=q2_0s+cp"}
 CORES=(16-23 8-15 24-31 0-7)
+CTL=$V/ple_kfac_test.control
 say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$L"; }
 die() { say "PKT_FAIL $*"; exit 1; }
 mkdir -p "$OUT" "$NG"
+drain_all() { echo drain > "$CTL"; touch "$OUT/drain" "$NG/drain"; }  # the one verb: every stage watches its file
+case ${1:?GPU list (0 or 0,1) | drain | status} in
+  drain) drain_all; say "PKT_DRAIN requested (control $CTL)"; exit 0;;
+  status)
+    echo "control: $(cat "$CTL" 2>/dev/null || echo none)"; tail -n 3 "$L" 2>/dev/null
+    for d in "$NG"/*/shard_0; do [ -d "$d" ] || continue
+      echo "$(basename "$(dirname "$d")") $( [ -s "$d/map.json" ] && echo "done" || echo "$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))['done']),'seqs saved')" "$d/state.json" 2>/dev/null || echo not started)")"
+    done; exit 0;;
+esac
+GPUS=$1; IFS=, read -r -a GL <<< "$GPUS"
+rm -f "$CTL" "$OUT/drain" "$NG/drain"  # a rerun resumes: clear the previous drain request
+trap 'drain_all; say "PKT_SIGTERM drain requested"' TERM
 grep -q "def norm_restore" "$R/ngram_table_quant.py" 2>/dev/null || die "$R/ngram_table_quant.py lacks +fisher/+cp (OMNI=$OMNI)"
 grep -q 'NGOUT' "$R/runhost/ngram_eval.sh" || die "$R/runhost/ngram_eval.sh lacks NGOUT/MODEL"
 [ "${#GL[@]}" -le "${#CORES[@]}" ] || die "at most ${#CORES[@]} GPUs"
@@ -45,8 +62,9 @@ for p in p2_eval p3_eval p3py_eval p1_eval pimg_eval; do
   [ -s "$Q/corpus_v1/seqs.$p.jsonl" ] || die "missing $Q/corpus_v1/seqs.$p.jsonl"; done
 say "PKT_START gpus ${GL[*]} mem_avail ${avail}GiB omk $(cut -c1-12 "$OMK/COMMIT" 2>/dev/null) omni $(cut -c1-12 "$R/runhost/COMMIT" 2>/dev/null)"
 
-if [ -s "$F" ]; then
-  say "PKT_COLLECT skipped: $F exists"
+if [ -s "$F" ] && "$PY" -c "import sys, torch; d = torch.load(sys.argv[1], weights_only=False); \
+     sys.exit(0 if d['meta']['args']['windows'] == 512 and d['layers'] else 1)" "$F" 2>/dev/null; then
+  say "PKT_COLLECT skipped: $F complete"
 else
   say "PKT_COLLECT gpu ${GL[0]} -> $OUT"
   env CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GL[0]}" TMPDIR=/mnt/sdc/envs/tmp \
@@ -56,7 +74,7 @@ else
   rc=$?
   grep -a -E '^KPLE_(MATCH|MODEL|CHECK_OK|LAYER|DRAINED|DONE|FAIL|REFUSED)' "$OUT/collect.log" | tail -n 6 | cut -c1-400 | \
     while read -r l; do say "PKT_COLLECT $l"; done
-  tail -n 2 "$OUT/collect.log" | grep -a -q '^KPLE_DRAINED' && [ ! -s "$F" ] && { say "PKT_DRAINED in the collection"; exit 0; }
+  tail -n 2 "$OUT/collect.log" | grep -a -q '^KPLE_DRAINED' && [ ! -s "$F" ] && { say "PKT_DRAINED in the collection (rerun to resume)"; exit 0; }
   if [ $rc -ne 0 ] || [ ! -s "$F" ]; then
     die "collect rc $rc: $(grep -a -E 'Error|Traceback|KPLE_FAIL' "$OUT/collect.log" | tail -1 | cut -c1-300)"; fi
 fi
@@ -73,13 +91,14 @@ for k in "${!GL[@]}"; do
   g=${GL[$k]}; [ -n "${per[$g]:-}" ] || continue
   say "PKT_ARMS gpu $g cores ${CORES[$k]}:${per[$g]}"
   # shellcheck disable=SC2086  # the arm list is word-split on purpose
-  ( MODEL=$MODEL NGOUT=$NG CPUS=${CORES[$k]} bash "$R/runhost/ngram_eval.sh" "$g" ${per[$g]} >> "$L.gpu$g" 2>&1 ) &
+  MODEL=$MODEL NGOUT=$NG CPUS=${CORES[$k]} bash "$R/runhost/ngram_eval.sh" "$g" ${per[$g]} >> "$L.gpu$g" 2>&1 &
   pids+=("$!")
 done
-fail=0; for p in "${pids[@]}"; do wait "$p" || fail=1; done
+# wait for every GPU's chain (a trapped SIGTERM interrupts `wait`: re-wait until they are gone)
+fail=0; for p in "${pids[@]}"; do while kill -0 "$p" 2>/dev/null; do wait "$p"; r=$?; [ $r -lt 128 ] && { [ $r = 0 ] || fail=1; }; done; done
 grep -a -h 'NG_END' "$NG"/eval_gpu*.log 2>/dev/null | cut -c1-600 | while read -r l; do say "PKT_ARM $l"; done
 [ "$fail" = 0 ] || die "ngram_eval.sh failed: see $NG/eval_gpu*.log ($(grep -a -h -E 'NG_(STOP|FAIL)' "$NG"/eval_gpu*.log | tail -1 | cut -c1-200))"
-[ -e "$NG/drain" ] && { say "PKT_DRAINED between arms"; exit 0; }
+[ -e "$NG/drain" ] && { say "PKT_DRAINED (rerun the same command to resume)"; exit 0; }
 grep -a -q '^QMAP_DONE' "$NG/stock/shard_0/run.log" 2>/dev/null || die "no finished stock arm"
 STOCK=$NG/stock/shard_0 EVALDIR=$NG bash "$R/runhost/dropmap_table.sh" >> "$L" 2>&1 || die "dropmap_table.sh"
 say "PKT_TABLE $NG/nll_table.txt"
