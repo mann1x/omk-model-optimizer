@@ -35,12 +35,12 @@ PYW=/srv/ml/envs/envs/omk-modelopt/bin/python                     # windows: no 
 # release dir holds the Razor-map 27B, so a v1 export / ref pass sets MODEL to a rebuild of the old map (runhost/bs2_ref_logits_v1.sh).
 MODEL=${MODEL:-/mnt/sdc/ml/qwen4/release/Qwen4-27B-A3B-Coder}     # HF ManniX-ITA/Qwen4-27B-A3B-Coder (BF16)
 LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386                            # llama.cpp with qwen4exp + its MTP head, built
-CORPUS=/mnt/sdc/ml/qwen4/corpus_27b_v1                            # seqs.<part>_{train,eval}.jsonl + qad_cuts.json
-RUN=/mnt/sdc/ml/qwen4/ternary_v1
-WINDOWS=$RUN/windows_27b_v1_16384
+CORPUS=${CORPUS:-/mnt/sdc/ml/qwen4/corpus_27b_v1}                           # seqs.<part>_{train,eval}.jsonl + qad_cuts.json
+RUN=${RUN:-/mnt/sdc/ml/qwen4/ternary_v1}   # env overrides: a later run on another corpus (bm-926 Razor)
+WINDOWS=${WINDOWS:-$RUN/windows_27b_v1_16384}
 TABLE=$RUN/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors      # sha256 03cd6673...
-LAYOUT=$RUN/layout/layout_ptq1_full_mtp.pt
-CACHE=$RUN/cache_27b_v1
+LAYOUT=${LAYOUT:-$RUN/layout/layout_ptq1_full_mtp.pt}
+CACHE=${CACHE:-$RUN/cache_27b_v1}
 OUT=$RUN/run1                                                      # run dir (stage1/ inside)
 LOG=$RUN/run1.train.log
 WANDB_PROJECT=omk-qad-qwen4-27b-ternary                           # W&B key: WANDB_API_KEY in the environment
@@ -54,7 +54,7 @@ EXPORT_DEVICE=cpu
 EXPORT_PREFIX=(nice -n 10 taskset -c 16-31)
 # ------------------------------------------------------------------------------- end of template --
 
-SEQ=16384; N_TRAIN=5475; N_EVAL=316                               # windows (windows: prints the counts and sha256)
+SEQ=16384; N_TRAIN=${N_TRAIN:-5475}; N_EVAL=${N_EVAL:-316}                              # windows (windows: prints the counts and sha256)
 # A checkpoint is 63 GB and a save holds SNAPSHOT_KEEP + 1 of them for a moment (the numbered ckpt_stepN.pt are hard
 # links of last.pt): size SNAPSHOT_KEEP to the free space of $RUN, never below 1.
 SNAPSHOT_KEEP=${SNAPSHOT_KEEP:-1}
@@ -93,7 +93,7 @@ case "${1:-}" in
   cache)    env "${CACHE_ENV[@]}" taskset -c 0-7 "$PY" -W ignore -m omk_qad.train --phase cache "${RECIPE[@]}" \
               --device cuda:0 --data "$WINDOWS/train.roles.jsonl" --eval-data "$WINDOWS/eval.roles.jsonl" --eval-roles \
               --n-seq "$N_TRAIN" --n-eval "$N_EVAL" --shard 64 --imatrix-seqs 256 --ple-table host \
-              >> "$RUN/cache_27b_v1.log" 2>&1 < /dev/null ;;
+              >> "${CACHE_LOG:-$RUN/cache_27b_v1.log}" 2>&1 < /dev/null ;;
   train)    env "${TRAIN_ENV[@]}" "$PY" -W ignore -m omk_qad.train "${TRAIN[@]}" >> "$LOG" 2>&1 < /dev/null ;;
   drain)    "${CTL[@]}" drain "$OUT" --wait ;;
   pause)    "${CTL[@]}" pause "$OUT" ;;
