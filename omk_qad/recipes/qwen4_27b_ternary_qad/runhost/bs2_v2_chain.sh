@@ -59,8 +59,11 @@ drained && { say "V2C_DRAINED after scores"; exit 0; }
 
 # ---- 2. K-FAC factors -------------------------------------------------------------------------------------------------
 mkdir -p "$K"
-KF=(--model "$MODEL" --cache "$CACHE" --device cuda:0 --windows 512 --seq 2048 --seed 1 --layers-per-pass 5 --down-g diag
-    --ple-table host)
+# --layers-per-pass 2 (measured 2026-12-18 on bs2, 95 GiB GPU): weights 50.3 GiB (the n-gram table stays in host RAM,
+# 38 GiB), one 2,048-token forward + backward ~30 GiB, accumulators ~4 GiB per layer: 1 layer peaked at 85.4 GiB, 5 OOMed.
+# 2.77 s/window -> 512 windows = ~24 min per pass, 10 passes per GPU = ~4 h.
+KF=(--model "$MODEL" --cache "$CACHE" --device cuda:0 --windows 512 --seq 2048 --seed 1 --layers-per-pass "${KFAC_LPP:-2}"
+    --down-g diag --ple-table host)
 if [ ! -s "$K/factors/meta.json" ]; then
   if ! grep -q KFAC_SMOKE_OK "$L"; then
     env "${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 taskset -c 0-15 "$PY" -W ignore -m omk_qad.kfac "${KF[@]}" \
