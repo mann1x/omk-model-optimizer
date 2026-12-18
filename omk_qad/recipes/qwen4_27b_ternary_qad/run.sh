@@ -87,8 +87,9 @@ case "${1:-}" in
                 --seq "$SEQ" --cuts "$CORPUS/qad_cuts.json"
             done ;;
   layout)   env "${EXPORT_ENV[@]}" "$PY" -m omk_qad.layout --model "$MODEL" --llama-cpp "$LLAMA_CPP" --out "$LAYOUT" \
-              --rest Q8_0 --mtp-type trunk --fixed routed_experts=PTQ1_0,shared_experts=PTQ1_0,dense_mlp=PTQ1_0 \
-              --override attention=PTQ1_0,linear_attn=PTQ1_0,embedding=PTQ1_0,lm_head=PTQ1_0 ;;
+              --rest Q8_0 --mtp-type trunk \
+              --fixed "${LAYOUT_FIXED:-routed_experts=PTQ1_0,shared_experts=PTQ1_0,dense_mlp=PTQ1_0}" \
+              --override "${LAYOUT_OVERRIDE:-attention=PTQ1_0,linear_attn=PTQ1_0,embedding=PTQ1_0,lm_head=PTQ1_0}" ;;
   table)    env "${EXPORT_ENV[@]}" "$PY" -m omk_qad.ple_table build --model "$MODEL" --out "$TABLE" ;;
   cache)    # CACHE_GPUS="0 1": one worker per GPU (omk_qad --cache-workers), 8 cores each; worker 0 also builds the eval
             # set + imatrix and writes cache.json once every shard is in. Resume = the same command (shards are kept).
