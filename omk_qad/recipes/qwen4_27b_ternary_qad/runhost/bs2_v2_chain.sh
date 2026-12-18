@@ -5,7 +5,7 @@
 #   1. scores  the Razor IQ2_XXS / IQ2_M GGUFs on the v2 eval set (305 windows), one per GPU: the bar for v2
 #   2. kfac    K-FAC factors of the routed experts on the BF16 27B: --check-only smoke, then layers 0-19 on GPU0 and
 #              20-39 on GPU1 (two out dirs, merged by links into $V/kfac/factors)
-#   3. round   omk_qad.kfac_round --qtype PTQ1_0 in the v2 layout's folded basis (GPTQ-128 + STE), seeds -> $V/seeds
+#   3. round   omk_qad.kfac_round --qtype PTQ1_0 in the v2 layout's folded basis (GPTQ + STE 40 steps at lr 0.01: the 2026-12-18 sweep, ~1 % over GPTQ alone; damping 0.001-0.1 changes nothing), seeds -> $V/seeds
 #              (two halves, one per GPU); then the factors are archived to a private HF repo (archive_to_hf.sh, deletes
 #              nothing; the local copy goes after AR_VERIFIED, by hand, logged)
 #   4. gate    the trainer's step-0 eval (EVAL init, 305 windows) of the unseeded experts-only student (plain
@@ -94,7 +94,7 @@ drained && { say "V2C_DRAINED after kfac"; exit 0; }
 
 # ---- 3. ternary rounding -> seeds -------------------------------------------------------------------------------------
 KR=(--factors "$K/factors" --base-hf "$MODEL" --imatrix "$CACHE/imatrix.gguf" --qtype PTQ1_0 --stems qwen_routed
-    --ternary-layout "$LAYOUT" --imatrix-folded "$CACHE/imatrix.folded.pt" --method gptq --ste 20 --save-latents "$SEEDS"
+    --ternary-layout "$LAYOUT" --imatrix-folded "$CACHE/imatrix.folded.pt" --method gptq --ste "${KR_STE:-40}" --lr "${KR_LR:-0.01}" --save-latents "$SEEDS"
     --device cuda:0)
 if [ "$(ls "$SEEDS"/layer_*.pt 2>/dev/null | wc -l)" -lt 40 ] || [ ! -s "$V/kfac_round.b.json" ]; then
   env "${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 taskset -c 0-15 "$PY" -W ignore -m omk_qad.kfac_round "${KR[@]}" \
@@ -124,6 +124,9 @@ wait_init() {  # LOG OUTDIR: until the run's EVAL init line (or it died); bounde
     [ -n "$(init_klk "$1")" ] && return 0
     alive "$2" || { sleep 20; [ -n "$(init_klk "$1")" ] && return 0; alive "$2" || return 1; }
     drained && return 2; sleep 10; n=$((n + 1)); done; return 1; }
+# the ternarized n-gram table (run.sh's TABLE); v2 reuses v1's (same layout of the table), hard-linked under $V
+export TABLE=$V/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors
+[ -s "$TABLE" ] || die "gate: $TABLE missing (ln -f the v1 table there)"
 PL=$V/gate_plain.log
 if [ -z "$(init_klk "$PL")" ]; then
   env OUT="$V/gate_plain" LOG="$PL" WANDB_NAME=q4tern_v2_gate_plain TRAIN_EXTRA="--train-classes routed_experts --no-wandb" \
