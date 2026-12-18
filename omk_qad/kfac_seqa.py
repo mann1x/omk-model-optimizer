@@ -38,6 +38,15 @@ import torch
 KEYS = {"gu": "gu_A", "dn": "dn_A"}
 
 
+def amp(device):
+    """The trainer's forward regime (``train.hidden_of``): bf16 autocast over a student whose fp params are fp32.
+
+    ``build_student`` keeps every non-quantized parameter (router, norms, ...) as an fp32 master and the served
+    latents in bf16; only the autocast makes them meet (without it: the router's F.linear bf16 x fp32 RuntimeError).
+    """
+    return torch.autocast(device.type, dtype=torch.bfloat16)
+
+
 class SeqAcc:
     """A-only accumulators of one layer's routed experts.
 
@@ -56,8 +65,9 @@ class SeqAcc:
         """Add x xᵀ of expert ``e``'s rows to ``key`` (a key not collected is skipped)."""
         t = self.f.get(key)
         if t is not None:
-            xf = x.detach().float()
-            t[e].addmm_(xf.T, xf)
+            with torch.autocast(x.device.type, enabled=False):  # the sum in fp32, as kfac's (outside the bf16 regime)
+                xf = x.detach().float()
+                t[e].addmm_(xf.T, xf)
 
 
 def shape_of(experts, key: str) -> tuple[int, int, int]:
@@ -124,7 +134,7 @@ def check(model, layers, rows, a, device, ref, keys) -> None:
     probe = sorted({0, len(layers) // 2, len(layers) - 1})
     accs = {li: SeqAcc(moe_of(layers[li]), device, keys) for li in probe}
     attach(layers, accs)
-    with torch.no_grad():
+    with torch.no_grad(), amp(device):
         got = head_logits(model, model.model(input_ids=x, use_cache=False).last_hidden_state[0, -64:])
     attach(layers, {})
     err = (got - ref).abs().max().item()
@@ -172,7 +182,8 @@ def collect(a) -> None:
     device = torch.device(a.device)
     say = lambda m: print(m, flush=True)  # noqa: E731
     model, seeded = build_seeded_student(a, say)
-    ref = reference_logits(model, rows, a, device)
+    with amp(device):  # kfac's reference, in the trainer's regime (both sides of the check under the same autocast)
+        ref = reference_logits(model, rows, a, device)
     layers = instrument(model)
     sel = parse_layers(a.layers, len(layers))
     for j in sel:
@@ -213,7 +224,7 @@ def collect(a) -> None:
         t0, pos = time.time(), 0
         for w in range(a.windows):
             x, _ = _window(rows, w, a.seq, device)
-            with torch.no_grad():
+            with torch.no_grad(), amp(device):
                 model.model(input_ids=x, use_cache=False)
             pos += x.shape[1]
             if w % 16 == 15 or w == a.windows - 1:
