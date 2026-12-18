@@ -4189,8 +4189,8 @@ def phase_export(a) -> None:
     print(json.dumps({k: report[k] for k in keys}, indent=1))
 
 
-def main(argv=None) -> None:
-    """CLI entry point."""
+def build_parser() -> argparse.ArgumentParser:
+    """The trainer's CLI parser (also used by tools that build the same student, e.g. omk_qad.kfac_seqa)."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--phase", choices=["cache", "evalset", "train", "export"], required=True)
     ap.add_argument("--ple-table", default="auto",
@@ -4448,6 +4448,12 @@ def main(argv=None) -> None:
                          "first 20 steps of a segment and before every checkpoint)")
     ap.add_argument("--dp-timeout-min", type=float, default=30.0,
                     help="--dp: timeout of a gradient collective (a dead-man switch; control waits up to 6 h)")
+    return ap
+
+
+def main(argv=None) -> None:
+    """CLI entry point."""
+    ap = build_parser()
     a = ap.parse_args(argv)
     if getattr(a, "init_latents", "") and getattr(a, "init_from_gguf", ""):
         raise SystemExit("--init-latents and --init-from-gguf are two different step-0 students: pass one")

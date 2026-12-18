@@ -741,6 +741,9 @@ def main(argv=None) -> None:
                     "ternary scales' importance, so rtn == the student's step-0 weight); unset: diag of the folded A")
     ap.add_argument("--ternary-method", default="top:86", help="PTQ1_0 / PQ2_0 ternarizer (the trainer's)")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--score-factors", default="", help="a second factor dir (same layers, same rows): every expert's "
+                    "rtn and final rounding is also scored under ITS A and G (report ``under``, KFACR_UNDER lines). "
+                    "bm-926: seeds rounded on the student's sequential A, scored under the BF16 factors, and back")
     ap.add_argument("--cache", default="", help="directory of rounded (layer, stem, type) payloads shared by the "
                     "tiers of a ladder: a tensor already rounded at this type with the same factors / W0 / imatrix / "
                     "method is re-used instead of re-rounded (scoped by a hash of those inputs; not with "
@@ -800,6 +803,17 @@ def main(argv=None) -> None:
         hfw = HfWeights(json.loads((fdir / "meta.json").read_text())["args"]["model"])
     meta0 = torch.load(fdir / f"layer_{layers[0]:02d}.pt", map_location="cpu", weights_only=False)["meta"]
     n_scored = float(meta0["scored"])
+    sdir = Path(a.score_factors) if a.score_factors else None
+    n_scored2 = 0.0
+    if sdir is not None:
+        if a.cache:
+            raise SystemExit("KFACR_REFUSED --score-factors with --cache: a cached tensor has no second score")
+        if any(st in ATTN_STEMS for st in stems):
+            raise SystemExit("KFACR_REFUSED --score-factors scores routed / dense stems only")
+        n_scored2 = float(torch.load(sdir / f"layer_{layers[0]:02d}.pt", map_location="cpu",
+                                     weights_only=False)["meta"]["scored"])
+    tot2 = {"rtn": [0.0, 0.0, 0.0], "final": [0.0, 0.0, 0.0]}
+    tot2_stem = {st: {k: [0.0, 0.0, 0.0] for k in tot2} for st in stems}
     rep = {"factors": str(fdir), "base": a.base or a.base_hf, "imatrix": a.imatrix, "qtype": a.qtype, "stems": stems,
            "method": a.method,
            "damp": a.damp, "ste": a.ste, "lr": a.lr, "n_scored": n_scored, "layers": layers, "per_layer": {}}
@@ -869,6 +883,7 @@ def main(argv=None) -> None:
             fac = factors_of(fdir / f"layer_{j:02d}.pt", device, [st for st in lstems if hits[st] is None])
             if int(fac["meta"]["scored"]) != int(n_scored):
                 raise SystemExit(f"KFACR_FAIL layer {j} scored {fac['meta']['scored']} != {int(n_scored)}")
+        fac2 = factors_of(sdir / f"layer_{j:02d}.pt", device, lstems) if sdir is not None else None
         rep["per_layer"][j] = {"stems": {}}
         for stem in lstems:
             t0 = time.time()
@@ -918,6 +933,10 @@ def main(argv=None) -> None:
             else:
                 w_e = [float(fac["dense_n"] or n_scored) / n_scored]  # the dense MLP sees every position
             acc = {k: [0.0, 0.0, 0.0] for k in ("rtn", a.method, "final")}
+            acc2 = {k: [0.0, 0.0, 0.0] for k in tot2}
+            if fac2 is not None:
+                w_e2 = ((fac2["n"] / n_scored2).tolist() if routed
+                        else [float(fac2["dense_n"] or n_scored2) / n_scored2])
             payloads, match, ste_steps, ste_gain, floored = [], 0, [], 0.0, 0
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
@@ -939,6 +958,12 @@ def main(argv=None) -> None:
                     if moved:
                         print(f"KFACR_PERM layer {j} {stem}: {moved} rows/cols reordered HF -> GGUF", flush=True)
                 imp = imat[(j, stem)][e].to(device)
+                if fac2 is not None:
+                    a2_e, g2_e = fac2[a_key][e], fac2[g_key][e]
+                    if stem in EXPERT_G_HALF:
+                        g2_e = g2_e[sl] if g2_e.dim() == 1 else g2_e[sl, sl]
+                    if qt in TERNARY_TYPES:
+                        _, a2_e, _ = ternary_expert_inputs(tern, j, stem, e, w0, a2_e)
                 if qt in TERNARY_TYPES:  # all below in the folded basis; the loss is invariant (T orthogonal)
                     w0, a_e, imp = ternary_expert_inputs(tern, j, stem, e, w0, a_e)
                 p_rtn, q_rtn, _ = rtn_expert(w0, imp, qt)
@@ -973,10 +998,26 @@ def main(argv=None) -> None:
                 terms = loss_terms(q_f - w0, a_e, g_e)
                 for i in range(3):
                     acc["final"][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
+                if fac2 is not None:
+                    for k, q in (("rtn", q_rtn), ("final", q_f)):
+                        t2 = loss_terms(q - w0, a2_e, g2_e)
+                        for i in range(3):
+                            acc2[k][i] += t2[i] * (w_e2[e] if i < 2 else 1.0)
                 payloads.append(p_f.reshape(-1).cpu().numpy())
                 if lat_out is not None:  # the latent of the FINAL payload: W_adj after GPTQ, or the STE iterate's start
                     lat_out.append(latent.to(torch.float16).cpu())
             out_j = {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in acc.items()}
+            if fac2 is not None:
+                out_j["under"] = {"factors": str(sdir), **{k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]}
+                                                          for k, v in acc2.items()}}
+                for k in tot2:
+                    for i in range(3):
+                        tot2[k][i] += acc2[k][i]
+                        tot2_stem[stem][k][i] += acc2[k][i]
+                u = out_j["under"]
+                print(f"KFACR_UNDER {j} {stem} {sdir.name} kfac rtn {u['rtn']['kfac']:.5f} final "
+                      f"{u['final']['kfac']:.5f} ({u['final']['kfac'] / max(u['rtn']['kfac'], 1e-30):.3f}x)",
+                      flush=True)
             out_j["qtype"] = qt
             out_j["group"] = group
             out_j["experts"] = n_exp
@@ -1031,6 +1072,14 @@ def main(argv=None) -> None:
     for st, ts in rep["total_by_stem"].items():
         print(f"KFACR_STEM {st} kfac rtn {ts['rtn']['kfac']:.5f} final {ts['final']['kfac']:.5f} "
               f"({ts['final']['kfac'] / max(ts['rtn']['kfac'], 1e-30):.3f}x)", flush=True)
+    if sdir is not None:
+        rep["under"] = {"factors": str(sdir),
+                        "total": {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in tot2.items()},
+                        "total_by_stem": {st: {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]}
+                                               for k, v in ts.items()} for st, ts in tot2_stem.items()}}
+        for st, ts in rep["under"]["total_by_stem"].items():
+            print(f"KFACR_UNDER_STEM {st} {sdir.name} kfac rtn {ts['rtn']['kfac']:.5f} final {ts['final']['kfac']:.5f} "
+                  f"({ts['final']['kfac'] / max(ts['rtn']['kfac'], 1e-30):.3f}x)", flush=True)
     if a.report:
         Path(a.report).write_text(json.dumps(rep, indent=1))
     r, f = rep["total"]["rtn"]["kfac"], rep["total"]["final"]["kfac"]
