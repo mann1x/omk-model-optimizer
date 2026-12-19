@@ -45,7 +45,11 @@ STEPS=${K4B_STEPS:-2400}
 BS=$(cat "$W/BS" 2>/dev/null || echo 2)
 ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
 # cohort templates: $W/TEMPLATES overrides (one line, space separated), e.g. humanevalplus_full_think for HE+ with thinking
-[ -s "$W/TEMPLATES" ] && read -r -a TEMPLATES < "$W/TEMPLATES" || TEMPLATES=(humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
+# an entry TEMPLATE:off = served with omk_eval's llama default (--reasoning off) into evals/<model>_reasoning_off; plain
+# HE+ entries get thinking ON (THINK_META). BF16 smoke 2026-12-19: HE+15 off 13/15, thinking-on 5/15 with 7/15 stuck at
+# the 12,287-token budget -> both HE+ bases are kept in the cohort until the owner picks one.
+[ -s "$W/TEMPLATES" ] && read -r -a TEMPLATES < "$W/TEMPLATES" \
+  || TEMPLATES=(humanevalplus_full:off humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
 # HE+ thinking ON on llama (owner: thinking on; plan B.5): omk_eval's llama default for code benches is --reasoning off,
 # so the HE+ templates get the same override lcb_medium_100_v4 carries (deepseek reasoning format + budget 12288)
 THINK_META='{"backend_args.llama_extra_replace": true, "backend_args.llama_extra": ["--reasoning-format", "deepseek", "--reasoning-budget", "12288"]}'
@@ -73,7 +77,7 @@ run_stage() {  # NAME DRAINKIND:TARGET LOGFILE cmd...  -> 0 ok, 75 drained, else
   local name=$1 how=$2 lf=$3; shift 3
   say "K4B_$name START $(printf '%q ' "$@" | cut -c1-600)"
   stage "$name" "$how"
-  setsid "$@" >> "$lf" 2>&1 < /dev/null &  # no job control: setsid makes the child its own group leader (pid == pgid)
+  setsid "$@" >> "$lf" 2>&1 < /dev/null 9>&- &  # no job control: setsid makes the child its own group leader (pid == pgid)
   local pid=$!
   echo "$pid" > "$W/PID"
   wait "$pid"; local rc=$?
@@ -100,10 +104,18 @@ train_args() {  # ARM -> the trainer flags of that arm (preflight and the real r
     --train-norms yes "${extra[@]}"
 }
 
+maybe_reexec() {  # a newer code tree in $W/CODE (pushed fix) takes over at the next stage boundary
+  local cur; cur=$(cat "$W/CODE" 2>/dev/null)
+  if [ -n "$cur" ] && [ "$cur" != "$OMK" ] && [ -f "$cur/COMMIT" ]; then
+    say "K4B_CHAIN REEXEC $(cat "$OMK/COMMIT") -> $(cat "$cur/COMMIT")"
+    exec 9>&-
+    exec bash "$cur/omk_qad/recipes/ktq3/solidpc_4b_qad.sh" chain
+  fi
+}
+
 chain() {
   mkdir -p "$W/logs" "$W/markers" "$W/gguf" "$K" "$W/seeds" "$W/runs" "$W/export" "$W/evals"
   [ -n "$OMK" ] && [ -f "$OMK/COMMIT" ] || { say "K4B_CHAIN FAIL no code tree (\$W/CODE -> archived tree with COMMIT)"; exit 1; }
-  rm -f "$W/DRAIN"
   exec 9> "$W/chain.lock"; flock -n 9 || { say "K4B_CHAIN REFUSED another chain holds $W/chain.lock"; exit 1; }
   echo $$ > "$W/CHAIN_PID"
   say "K4B_CHAIN START code $(cat "$OMK/COMMIT") tree $OMK bs $BS accum $ACCUM steps $STEPS"
@@ -157,6 +169,7 @@ chain() {
     drained && exit 0
   done
 
+  maybe_reexec
   if ! mark SMOKE; then  # owner: a short greedy BF16 HE+/LCB smoke (thinking on) before the cohort; BFCL 5 as setup check
     stage SMOKE eval
     smoke
@@ -168,6 +181,7 @@ chain() {
     done_ SMOKE "$(for f in "$W"/smoke/bf16/*/*/summary.json; do python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sys.argv[1].split('/')[-3],d.get('score'),d.get('metric'),(d.get('sampler') or {}).get('name'),end='; ')" "$f"; done)"
   fi
 
+  maybe_reexec
   if ! mark PREFLIGHT; then  # 5 steps per arm at bs 2 x accum 4; bs 1 x accum 8 if either arm fails or peaks > 23 GiB
     local cfg ok
     for cfg in "2 4" "1 8"; do
@@ -198,6 +212,7 @@ chain() {
   drained && exit 0
 
   for arm in "${ARMS[@]}"; do
+    mark "TRAIN_$arm" || maybe_reexec
     if ! mark "TRAIN_$arm"; then
       # shellcheck disable=SC2046
       run_stage "TRAIN_$arm" "runctl:$W/runs/$arm" "$W/logs/train_$arm.log" env "${GPU_ENV[@]}" "$PY" -W ignore \
@@ -209,6 +224,7 @@ chain() {
   done
 
   for arm in "${ARMS[@]}"; do
+    mark "EXPORT_$arm" || maybe_reexec
     if ! mark "EXPORT_$arm"; then
       local extra=(); [ "$arm" = r15 ] && extra=(--grid-table r15)
       rm -rf "$W/export/${arm}_hf.partial"
@@ -225,6 +241,7 @@ chain() {
     drained && exit 0
   done
 
+  maybe_reexec
   if ! mark QUANTS; then
     cp -n "$CACHE/imatrix.gguf" "$W/gguf/imatrix.Qwen3.5-4B.cache_m6.gguf"
     for q in "${QUANTS[@]}"; do
@@ -242,17 +259,20 @@ chain() {
                [q4_k_m]=$W/gguf/Qwen3.5-4B-Q4_K_M.gguf [q3_k_m]=$W/gguf/Qwen3.5-4B-Q3_K_M.gguf
                [ptq1_qad]=$W/gguf/Qwen3.5-4B-ptq1-qad-F16.gguf [r15_qad]=$W/gguf/Qwen3.5-4B-r15-qad-F16.gguf)
   for v in r15_qad ptq1_qad bf16 q4_k_m q3_k_m q5_k_m q6_k; do
-    for t in "${TEMPLATES[@]}"; do
-      mark "EVAL_${v}_$t" && continue
+    for tm in "${TEMPLATES[@]}"; do
+      local t=${tm%%:*} rd="$W/evals/$v" tag=$tm meta=()
+      if [ "$tm" != "$t" ]; then rd="$W/evals/${v}_reasoning_off"; tag="${t}_reasoning_off"
+      else mapfile -t meta < <(meta_for "$t"); fi
+      mark "EVAL_${v}_$tag" && continue
+      maybe_reexec
       local quant=$v; case $v in *_qad) quant=f16;; esac
-      local meta=(); mapfile -t meta < <(meta_for "$t")
-      run_stage "EVAL_${v}_$t" "eval" "$W/logs/eval_${v}_$t.log" env "${EVAL_ENV[@]}" \
+      run_stage "EVAL_${v}_$tag" "eval" "$W/logs/eval_${v}_$tag.log" env "${EVAL_ENV[@]}" \
         "$EPY" "$EVAL" --backend llama --template "$t" --quant "$quant" --model "${GG[$v]}" --tokenizer "$MODEL" \
-        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$W/evals/$v" --gpus 0 "${meta[@]}" || exit $?
-      local s; s=$(ls "$W/evals/$v/$t"/*/summary.json 2>/dev/null | head -1)
+        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$rd" --gpus 0 "${meta[@]}" || exit $?
+      local s; s=$(ls "$rd/$t"/*/summary.json 2>/dev/null | head -1)
       [ -n "$s" ] && python3 -c "import json,sys;sys.exit(json.load(open('$s')).get('score') is None)" \
-        || { say "K4B_EVAL_${v}_$t FAIL no score in summary.json ($s)"; exit 1; }
-      done_ "EVAL_${v}_$t" "$(python3 -c "import json;d=json.load(open('$s'));print('score',d.get('score'),d.get('metric'),d.get('filter'),'sampler',(d.get('sampler') or {}).get('name'))")"
+        || { say "K4B_EVAL_${v}_$tag FAIL no score in summary.json ($s)"; exit 1; }
+      done_ "EVAL_${v}_$tag" "$(python3 -c "import json;d=json.load(open('$s'));print('score',d.get('score'),d.get('metric'),d.get('filter'),'sampler',(d.get('sampler') or {}).get('name'))")"
     done
   done
   say "K4B_CHAIN DONE all stages"
@@ -317,7 +337,7 @@ smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinki
       && python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$rd/$t/*/summary.json')[0])).get('score') is None)" \
       && continue
     say "K4B_SMOKE START $t ${spec#*:}"
-    env "${EVAL_ENV[@]}" "$EPY" "$EVAL" --backend llama --template "$t" --quant bf16 \
+    env "${EVAL_ENV[@]}" "$EPY" "$EVAL" 9>&- --backend llama --template "$t" --quant bf16 \
       --model "$BASE" --tokenizer "$MODEL" --served-name qwen35_4b_bf16 --port "$PORT" --results-dir "$rd" \
       --gpus 0 "${lim[@]}" "${meta[@]}" >> "$W/logs/smoke_${t}_${spec#*:}.log" 2>&1 < /dev/null
     rc=$?
@@ -331,7 +351,7 @@ preflight() {  # ARM BS ACCUM
   mkdir -p "$W/preflight"
   # shellcheck disable=SC2046
   env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train $(train_args "$arm") --bs "$bs" --accum "$acc" --stop-at 5 \
-    --out "$out" > "$out.log" 2>&1 < /dev/null
+    --out "$out" > "$out.log" 2>&1 < /dev/null 9>&-
   echo "rc $? log $out.log"
 }
 
