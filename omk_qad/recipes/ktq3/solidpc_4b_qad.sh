@@ -1,0 +1,286 @@
+#!/bin/bash
+# bm-934 step 3: Qwen3.5-4B QAD + eval test of the KTQ3_0 dual-trit "r15" grid vs PTQ1_0, solidpc RTX 3090.
+# Plan: backup_models/docs/plans/plan_bm934_ktq3_screen_and_4b_qad.md (Part B). LOW PRIORITY: drains on request.
+#
+#   solidpc_4b_qad.sh status            stage, markers, current process, last log lines, claim
+#   solidpc_4b_qad.sh drain             stop the running stage at its next safe boundary (runctl drain / control file /
+#                                       kill an eval: its sqlite cache resumes it), wait for exit, release the GPU claim
+#   solidpc_4b_qad.sh resume            re-claim solidpc/gpu0 (exclusive, no-perf) if needed, relaunch the chain detached
+#   solidpc_4b_qad.sh chain             (what resume runs) every stage in order; finished stages are skipped by marker
+#   solidpc_4b_qad.sh smoke             BF16 greedy HE+15 / LCB-5 / BFCL-5 smoke (eval setup sanity)
+#   solidpc_4b_qad.sh preflight ARM BS ACCUM   5 train steps of ARM (ptq1|r15) into $W/preflight/ARM_bsBS_aACCUM
+#
+# Stages (chain log $W/logs/chain.log, marker lines K4B_<STAGE> START|DONE|FAIL|DRAINED):
+#   CACHE   teacher top-64 cache = the committed M6 recipe (omk/models/qwen3.5-4b/recipe_m6.yaml cache: block),
+#           corpus verified against the committed manifests (logs/corpus_verify.log), paths -> $W/data
+#   BASE    BF16 GGUF of the HF model (kfac_round W0, the eval BF16 model, the stock-quant source)
+#   GROW    K-FAC drop-grow probe (64 windows) -> pooled q0.99 = --drop-grow
+#   FACTORS K-FAC factors, dense MLP + attention (omk_qad.kfac --dense --groups mlp,attn), 512 windows x 1024
+#   SEED_<ARM>  kfac_round GPTQ + STE 40 @ 0.01 in the layout's folded basis: PTQ1_0 (arm ptq1) / R15 (arm r15)
+#   TRAIN_<ARM> omk_qad.train 2,400 steps, M6 tern recipe (lr 6e-5 kl warmup 200 guard 3.0/3/25), seeded, lm_head
+#               (tied embedding, Q6_K) frozen in both arms
+#   EXPORT_<ARM> served weights in the model basis (fp32 HF) -> F16 GGUF (stock llama.cpp)
+#   QUANTS  Q6_K / Q5_K_M / Q4_K_M / Q3_K_M of the BF16 GGUF with the cache imatrix (archived next to them)
+#   EVAL_<MODEL>_<TEMPLATE>  omk_eval --backend llama, greedy frozen templates, sqlite cache (resumable)
+set -uo pipefail
+
+W=${K4B_W:-/srv/dev-disk-by-uuid-f8b1803e-334f-4f4b-af3b-f802bb6883c5/backup_models/ktq3_4b}
+OMK=${K4B_OMK:-$(cat "$W/CODE" 2>/dev/null)}         # a git-archived tree of omk-model-optimizer (COMMIT inside)
+PY=/root/anaconda3/envs/omk-modelopt-q4/bin/python
+EPY=/root/anaconda3/envs/omnimergekit/bin/python
+EVAL=/shared/dev/omnimergekit/eval/omk_eval.py
+LC=/opt/llama.cpp
+MODEL=$W/models/Qwen3.5-4B
+D=$W/data
+LAYOUT=$W/layout/layout_ptq1.pt
+CACHE=$W/cache
+BASE=$W/gguf/Qwen3.5-4B-BF16.gguf
+K=$W/kfac
+FACT=$K/factors_mlp_attn_w512_s1024
+LOG=$W/logs/chain.log
+PORT=8131
+CLAIM_RES=solidpc/gpu0
+ARMS=(ptq1 r15)
+STEPS=${K4B_STEPS:-2400}
+BS=$(cat "$W/BS" 2>/dev/null || echo 2)
+ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
+TEMPLATES=(humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
+QUANTS=(Q6_K Q5_K_M Q4_K_M Q3_K_M)
+GPU_ENV=(CUDA_VISIBLE_DEVICES=0 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_HOME=/usr/local/cuda-12.6
+         PATH=/usr/local/cuda-12.6/bin:$PATH PYTHONPATH=$OMK OMP_NUM_THREADS=12 MKL_NUM_THREADS=12
+         TOKENIZERS_PARALLELISM=false WANDB_MODE=offline)
+NICE=(nice -n 10 ionice -c2 -n7)
+
+# the committed M6 cache recipe (recipe_m6.yaml / runs/m6_qwen35_4b/cache/cache.json), data paths -> $D
+DATA="$D/atomicchat/ornith-1.5-9b/calib_train.txt=0.248,$D/fineweb/sample_10BT_000_00000.parquet=0.20,$D/corpus_v1/train_code.jsonl=0.08,$D/corpus_v1/train_tech.jsonl=0.04,$D/corpus_v1/train_general.jsonl=0.05,$D/corpus_v1/agent_train.jsonl=0.03,$D/mix_v1/opencode.train.jsonl=0.15,$D/mix_v1/swe_agentless.train.jsonl=0.075,$D/mix_v1/cp_reasoning.train.jsonl=0.075,$D/mix_v1/exercism_sql.train.jsonl=0.05"
+EDATA="$D/corpus_v1/eval_code.jsonl,$D/corpus_v1/eval_tech.jsonl,$D/corpus_v1/eval_general.jsonl,$D/corpus_v1/agent_eval.jsonl,$D/mix_v1/opencode.eval.jsonl,$D/mix_v1/swe_agentless.eval.jsonl,$D/mix_v1/cp_reasoning.eval.jsonl,$D/mix_v1/exercism_sql.eval.jsonl"
+
+say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG"; }
+mark() { [ -f "$W/markers/$1.done" ]; }
+done_() { mkdir -p "$W/markers"; date -u +%FT%TZ > "$W/markers/$1.done"; say "K4B_$1 DONE ${2:-}"; }
+drained() { [ -f "$W/DRAIN" ]; }
+stage() { echo "$1 ${2:-}" > "$W/STAGE"; }   # name + how to drain it (runctl dir | control file | eval)
+
+run_stage() {  # NAME DRAINKIND:TARGET LOGFILE cmd...  -> 0 ok, 75 drained, else fail (the chain stops)
+  local name=$1 how=$2 lf=$3; shift 3
+  say "K4B_$name START $(printf '%q ' "$@" | cut -c1-600)"
+  stage "$name" "$how"
+  setsid "$@" >> "$lf" 2>&1 < /dev/null &  # no job control: setsid makes the child its own group leader (pid == pgid)
+  local pid=$!
+  echo "$pid" > "$W/PID"
+  wait "$pid"; local rc=$?
+  rm -f "$W/PID"
+  if drained; then say "K4B_$name DRAINED rc $rc (resume: $0 resume)"; return 75; fi
+  if [ "$rc" != 0 ]; then say "K4B_$name FAIL rc $rc: $(tail -n 3 "$lf" | tr '\n' ' ' | cut -c1-400)"; return "$rc"; fi
+  return 0
+}
+
+perf_wait() {  # CPU-heavy work beside another session's measurement on solidpc: wait (logged)
+  while ! claude-hooks-res perf-check solidpc > /dev/null 2>&1; do
+    say "K4B_PERF_WAIT a perf measurement runs on solidpc; retry in 5 min"; sleep 300; drained && return 1
+  done
+}
+
+train_args() {  # ARM -> the trainer flags of that arm (preflight and the real run share them)
+  local arm=$1
+  local extra=()
+  [ "$arm" = r15 ] && extra=(--grid-table r15)
+  echo --phase train --mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --device cuda:0 \
+    --llama-cpp "$LC" --lr 6e-5 --loss kl --steps "$STEPS" --warmup 200 --eval-every 300 --save-every 100 \
+    --ternary-method top:86 --guard-ratio 3.0 --guard-patience 3 --guard-every 25 --seed 0 \
+    --init-latents "$W/seeds/$arm" --train-classes attention,dense_mlp,linear_attn,other,small_proj,vectors \
+    --train-norms yes "${extra[@]}"
+}
+
+chain() {
+  mkdir -p "$W/logs" "$W/markers" "$W/gguf" "$K" "$W/seeds" "$W/runs" "$W/export" "$W/evals"
+  [ -n "$OMK" ] && [ -f "$OMK/COMMIT" ] || { say "K4B_CHAIN FAIL no code tree (\$W/CODE -> archived tree with COMMIT)"; exit 1; }
+  rm -f "$W/DRAIN"
+  exec 9> "$W/chain.lock"; flock -n 9 || { say "K4B_CHAIN REFUSED another chain holds $W/chain.lock"; exit 1; }
+  echo $$ > "$W/CHAIN_PID"
+  say "K4B_CHAIN START code $(cat "$OMK/COMMIT") tree $OMK bs $BS accum $ACCUM steps $STEPS"
+  grep -q ALL_OK.True "$W/logs/corpus_verify.log" 2>/dev/null || { say "K4B_CHAIN FAIL corpus not verified"; exit 1; }
+
+  if ! mark CACHE; then
+    perf_wait || exit 0
+    run_stage CACHE "runctl:$CACHE" "$W/logs/cache.log" env "${GPU_ENV[@]}" "${NICE[@]}" \
+      claude-hooks-res run solidpc:shared -r "bm-934 4B teacher cache (CPU data prep + GPU)" --ttl 3h --no-perf -- \
+      "$PY" -W ignore -m omk_qad.train --phase cache --mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" \
+      --data "$DATA" --eval-data "$EDATA" --n-seq 19500 --n-eval 16 --seq 1024 --shard 1000 --topk 64 --seed 0 \
+      --cache-bs 4 --imatrix-seqs 256 --imatrix auto --device cuda:0 --llama-cpp "$LC" || exit $?
+    [ -s "$CACHE/eval.pt" ] && [ -s "$CACHE/imatrix.gguf" ] && [ -s "$CACHE/imatrix.folded.pt" ] \
+      || { say "K4B_CACHE FAIL eval.pt / imatrix.gguf / imatrix.folded.pt missing"; exit 1; }
+    done_ CACHE "$(ls "$CACHE"/train_*.pt | wc -l) shards"
+  fi
+  drained && exit 0
+
+  if ! mark BASE; then
+    run_stage BASE "kill" "$W/logs/base_gguf.log" "${NICE[@]}" "$EPY" "$LC/convert_hf_to_gguf.py" "$MODEL" \
+      --outtype bf16 --outfile "$BASE.partial" || exit $?
+    mv "$BASE.partial" "$BASE" && done_ BASE "$(stat -c %s "$BASE") bytes"
+  fi
+
+  if ! mark GROW; then
+    run_stage GROW "kill" "$W/logs/grow_probe.log" env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.kfac --model "$MODEL" \
+      --cache "$CACHE" --out "$K/grow_probe" --device cuda:0 --seq 1024 --seed 1 --dense --groups mlp,attn \
+      --probe-grow 64 || exit $?
+    done_ GROW "pooled q0.99 $("$PY" -c "import json;print(json.load(open('$K/grow_probe/grow_probe.json'))['pooled']['q0.99'])")"
+  fi
+  DROP_GROW=$("$PY" -c "import json;print(json.load(open('$K/grow_probe/grow_probe.json'))['pooled']['q0.99'])")
+
+  if ! mark FACTORS; then
+    run_stage FACTORS "runctl:$FACT" "$W/logs/factors.log" env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.kfac \
+      --model "$MODEL" --cache "$CACHE" --out "$FACT" --device cuda:0 --windows 512 --seq 1024 --seed 1 \
+      --layers-per-pass 4 --down-g diag --dense --groups mlp,attn --drop-grow "$DROP_GROW" || exit $?
+    done_ FACTORS "drop-grow $DROP_GROW $(ls "$FACT"/layer_*.pt | wc -l) layers"
+  fi
+  drained && exit 0
+
+  for arm in "${ARMS[@]}"; do
+    local qt=PTQ1_0; [ "$arm" = r15 ] && qt=R15
+    if ! mark "SEED_$arm"; then
+      run_stage "SEED_$arm" "control:$W/seeds/$arm.control" "$W/logs/seed_$arm.log" env "${GPU_ENV[@]}" "$PY" -W ignore \
+        -m omk_qad.kfac_round --factors "$FACT" --base "$BASE" --imatrix "$CACHE/imatrix.gguf" --qtype "$qt" \
+        --stems dense_attn --ternary-layout "$LAYOUT" --imatrix-folded "$CACHE/imatrix.folded.pt" --method gptq \
+        --ste 40 --lr 0.01 --save-latents "$W/seeds/$arm" --report "$W/seeds/$arm.report.json" \
+        --control "$W/seeds/$arm.control" --device cuda:0 --llama-cpp "$LC" || exit $?
+      done_ "SEED_$arm" "$(ls "$W/seeds/$arm"/layer_*.pt | wc -l) files; $(grep KFACR_DONE "$W/logs/seed_$arm.log" | tail -1)"
+    fi
+    drained && exit 0
+  done
+
+  for arm in "${ARMS[@]}"; do
+    if ! mark "TRAIN_$arm"; then
+      # shellcheck disable=SC2046
+      run_stage "TRAIN_$arm" "runctl:$W/runs/$arm" "$W/logs/train_$arm.log" env "${GPU_ENV[@]}" "$PY" -W ignore \
+        -m omk_qad.train $(train_args "$arm") --bs "$BS" --accum "$ACCUM" --out "$W/runs/$arm" || exit $?
+      [ -s "$W/runs/$arm/stage1/final.pt" ] || { say "K4B_TRAIN_$arm FAIL no final.pt"; exit 1; }
+      done_ "TRAIN_$arm" "$(grep -E 'EVAL|eval' "$W/logs/train_$arm.log" | tail -1 | cut -c1-300)"
+    fi
+    drained && exit 0
+  done
+
+  for arm in "${ARMS[@]}"; do
+    if ! mark "EXPORT_$arm"; then
+      local extra=(); [ "$arm" = r15 ] && extra=(--grid-table r15)
+      rm -rf "$W/export/${arm}_hf.partial"
+      run_stage "EXPORT_$arm" "kill" "$W/logs/export_$arm.log" env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train \
+        --phase export --mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --device cuda:0 --llama-cpp "$LC" \
+        --ternary-method top:86 --load "$W/runs/$arm/stage1/final.pt" --out-hf "$W/export/${arm}_hf.partial" \
+        --out-hf-dtype fp32 --out "$W/runs/$arm" "${extra[@]}" || exit $?
+      rm -rf "$W/export/${arm}_hf" && mv "$W/export/${arm}_hf.partial" "$W/export/${arm}_hf"
+      run_stage "GGUF_$arm" "kill" "$W/logs/export_$arm.log" "${NICE[@]}" "$EPY" "$LC/convert_hf_to_gguf.py" \
+        "$W/export/${arm}_hf" --outtype f16 --outfile "$W/gguf/Qwen3.5-4B-$arm-qad-F16.gguf.partial" || exit $?
+      mv "$W/gguf/Qwen3.5-4B-$arm-qad-F16.gguf.partial" "$W/gguf/Qwen3.5-4B-$arm-qad-F16.gguf"
+      done_ "EXPORT_$arm" "$W/gguf/Qwen3.5-4B-$arm-qad-F16.gguf"
+    fi
+    drained && exit 0
+  done
+
+  if ! mark QUANTS; then
+    cp -n "$CACHE/imatrix.gguf" "$W/gguf/imatrix.Qwen3.5-4B.cache_m6.gguf"
+    for q in "${QUANTS[@]}"; do
+      local f="$W/gguf/Qwen3.5-4B-$q.gguf"
+      [ -s "$f" ] && continue
+      run_stage "QUANT_$q" "kill" "$W/logs/quant_$q.log" "${NICE[@]}" "$LC/build/bin/llama-quantize" \
+        --imatrix "$W/gguf/imatrix.Qwen3.5-4B.cache_m6.gguf" "$BASE" "$f.partial" "$q" 12 || exit $?
+      mv "$f.partial" "$f"
+    done
+    done_ QUANTS "${QUANTS[*]}"
+  fi
+  drained && exit 0
+
+  local -A GG=([bf16]=$BASE [q6_k]=$W/gguf/Qwen3.5-4B-Q6_K.gguf [q5_k_m]=$W/gguf/Qwen3.5-4B-Q5_K_M.gguf
+               [q4_k_m]=$W/gguf/Qwen3.5-4B-Q4_K_M.gguf [q3_k_m]=$W/gguf/Qwen3.5-4B-Q3_K_M.gguf
+               [ptq1_qad]=$W/gguf/Qwen3.5-4B-ptq1-qad-F16.gguf [r15_qad]=$W/gguf/Qwen3.5-4B-r15-qad-F16.gguf)
+  for v in r15_qad ptq1_qad bf16 q4_k_m q3_k_m q5_k_m q6_k; do
+    for t in "${TEMPLATES[@]}"; do
+      mark "EVAL_${v}_$t" && continue
+      local quant=$v; case $v in *_qad) quant=f16;; esac
+      run_stage "EVAL_${v}_$t" "eval" "$W/logs/eval_${v}_$t.log" env CUDA_VISIBLE_DEVICES=0 \
+        LM_EVAL_BIN=/root/anaconda3/envs/omnimergekit/bin/lm-eval PATH=/root/anaconda3/envs/omnimergekit/bin:$PATH \
+        "$EPY" "$EVAL" --backend llama --template "$t" --quant "$quant" --model "${GG[$v]}" --tokenizer "$MODEL" \
+        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$W/evals/$v" --gpus 0 || exit $?
+      local s; s=$(ls "$W/evals/$v/$t"/*/summary.json 2>/dev/null | head -1)
+      [ -n "$s" ] || { say "K4B_EVAL_${v}_$t FAIL no summary.json"; exit 1; }
+      done_ "EVAL_${v}_$t" "$(python3 -c "import json;d=json.load(open('$s'));print('score',d.get('score'),d.get('metric'),d.get('filter'),'sampler',(d.get('sampler') or {}).get('name'))")"
+    done
+  done
+  say "K4B_CHAIN DONE all stages"
+}
+
+drain() {
+  touch "$W/DRAIN"
+  read -r name how < "$W/STAGE" 2>/dev/null || { echo "no stage recorded"; }
+  local pid; pid=$(cat "$W/PID" 2>/dev/null)
+  say "K4B_DRAIN requested: stage ${name:-?} ($how) pid ${pid:-none}"
+  case "$how" in
+    runctl:*) env PYTHONPATH="$OMK" "$PY" -m omk_qad.runctl drain "${how#runctl:}" --wait ;;
+    control:*) echo drain > "${how#control:}" ;;
+    *) [ -n "$pid" ] && kill -TERM -- "-$pid" 2>/dev/null ;;
+  esac
+  # wait for the stage process group, then make sure no eval llama-server of this chain is left on $PORT
+  for _ in $(seq 1 360); do [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || break; sleep 5; done
+  for p in $(ps -eo pid,args | awk -v port="--port $PORT" '/[l]lama-server/ && index($0, port) {print $1}'); do
+    kill -TERM "$p" 2>/dev/null; done
+  local cp; cp=$(cat "$W/CHAIN_PID" 2>/dev/null)
+  for _ in $(seq 1 60); do [ -n "$cp" ] && kill -0 "$cp" 2>/dev/null || break; sleep 5; done
+  local claim; claim=$(cat "$W/CLAIM" 2>/dev/null)
+  if [ -n "$claim" ]; then
+    claude-hooks-res release --claim "$claim" && say "K4B_DRAIN released claim $claim" \
+      || say "K4B_DRAIN could not release claim $claim (release it from the owning session)"
+  fi
+  say "K4B_DRAIN done: GPU free (nvidia-smi: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader -i 0))"
+}
+
+resume() {
+  if ! claude-hooks-res status 2>/dev/null | grep -q "HELD  $CLAIM_RES:exclusive.*bm-934"; then
+    local out; out=$(claude-hooks-res acquire "$CLAIM_RES:exclusive" -r "bm-934 KTQ3 4B QAD test (LOW PRIORITY: drains on request for opencoti/xollama)" --ttl 48h --no-perf 2>&1) \
+      || { echo "claim refused: $out"; exit 1; }
+    echo "$out" | grep -oE 'id [0-9a-f]{12}' | awk '{print $2}' > "$W/CLAIM"
+  fi
+  rm -f "$W/DRAIN"
+  ( setsid nohup bash "$0" chain < /dev/null >> "$W/logs/chain.out" 2>&1 & ) > /dev/null 2>&1
+  sleep 2; echo "chain relaunched: $(cat "$W/CHAIN_PID" 2>/dev/null); log $LOG"
+}
+
+status() {
+  echo "stage: $(cat "$W/STAGE" 2>/dev/null)  pid: $(cat "$W/PID" 2>/dev/null)  chain: $(cat "$W/CHAIN_PID" 2>/dev/null) \
+$(kill -0 "$(cat "$W/CHAIN_PID" 2>/dev/null)" 2>/dev/null && echo alive || echo not-running)  drain flag: $([ -f "$W/DRAIN" ] && echo yes || echo no)"
+  echo "markers: $(ls "$W/markers" 2>/dev/null | sed 's/.done//' | tr '\n' ' ')"
+  echo "claim: $(cat "$W/CLAIM" 2>/dev/null)  code: $(cat "$OMK/COMMIT" 2>/dev/null)"
+  grep -E "K4B_" "$LOG" 2>/dev/null | tail -n 8
+  read -r name _ < "$W/STAGE" 2>/dev/null
+  case "$name" in TRAIN_*) grep -E "^step|STEP|loss" "$W/logs/train_${name#TRAIN_}.log" | tail -n 3;; esac
+}
+
+smoke() {
+  for t in humanevalplus_15 lcb_medium_5 agentic_bfcl_composite; do
+    local lim=(); [ "$t" = agentic_bfcl_composite ] && lim=(--limit 5)
+    say "K4B_SMOKE START $t"
+    env CUDA_VISIBLE_DEVICES=0 LM_EVAL_BIN=/root/anaconda3/envs/omnimergekit/bin/lm-eval \
+      PATH=/root/anaconda3/envs/omnimergekit/bin:$PATH "$EPY" "$EVAL" --backend llama --template "$t" --quant bf16 \
+      --model "$BASE" --tokenizer "$MODEL" --served-name qwen35_4b_bf16 --port "$PORT" --results-dir "$W/smoke/bf16" \
+      --gpus 0 "${lim[@]}" >> "$W/logs/smoke_$t.log" 2>&1 < /dev/null
+    say "K4B_SMOKE END $t rc $? $(ls "$W/smoke/bf16/$t"/*/summary.json 2>/dev/null)"
+  done
+}
+
+preflight() {  # ARM BS ACCUM
+  local arm=$1 bs=$2 acc=$3 out="$W/preflight/${1}_bs${2}_a${3}"
+  mkdir -p "$W/preflight"
+  # shellcheck disable=SC2046
+  env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train $(train_args "$arm") --bs "$bs" --accum "$acc" --stop-at 5 \
+    --eval-every 0 --out "$out" > "$out.log" 2>&1 < /dev/null
+  echo "rc $? log $out.log"
+}
+
+case "${1:-}" in
+  chain) chain ;;
+  drain) drain ;;
+  resume) resume ;;
+  status) status ;;
+  smoke) smoke ;;
+  preflight) shift; preflight "$@" ;;
+  *) sed -n 2,26p "$0"; exit 2 ;;
+esac

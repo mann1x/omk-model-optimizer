@@ -294,6 +294,7 @@ class Control:
     move: dict = field(default_factory=dict)  # per weight class: device sums of served-weight movement (move_metrics)
     dp: object = None  # omk_qad.dp.GradReducer of a data-parallel run: gradients go through it (None: one process)
     grid_levels: int = 1  # bm-926 --grid-levels: ternary latents served on {-L..L} x d (1 = the ternary codec)
+    grid_table: str | None = None  # bm-934 --grid-table: a fixed level table (ternary.GRID_TABLES, e.g. r15) instead
 
 
 def weight_class(name: str) -> str:
@@ -512,7 +513,7 @@ class Latent:
         """
         from .ternary import grid_quant
 
-        dev, lv = self.dev, self.ctl.grid_levels
+        dev, lv, tbl = self.dev, self.ctl.grid_levels, self.ctl.grid_table
         cap = max(1, SERVE_BATCH_ELEMS // self.cols)
 
         def flush(seg: Segment, pend: list) -> None:
@@ -521,7 +522,7 @@ class Latent:
             imps = [self._ready_importance(seg, e, n) for _, _, e in pend]
             ready = None if imps[0] is None else torch.stack(imps)[:, None].expand(b, n, *imps[0].shape).reshape(
                 b * n, *imps[0].shape)
-            out[rows] = self._to_model(grid_quant(w[rows].to(dev), lv, ready)).to(dtype)
+            out[rows] = self._to_model(grid_quant(w[rows].to(dev), lv, ready, table=tbl)).to(dtype)
 
         for seg in self.segments:
             pend: list = []

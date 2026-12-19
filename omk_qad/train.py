@@ -939,11 +939,24 @@ def build_student(a, layout: dict):
                   track_move=not getattr(a, "no_track_move", False),
                   dummy=torch.zeros((), requires_grad=True, device=a.device),
                   hadamard_block=layout.get("hadamard_block"), grid_levels=getattr(a, "grid_levels", 1))
+    from .ternary import GRID_TABLES
+
+    if getattr(a, "grid_table", ""):  # bm-934: a fixed level table (r15 = {0,+-1,+-2,+-3,+-5} x d)
+        if ctl.grid_levels > 1:
+            raise SystemExit("--grid-table and --grid-levels are exclusive")
+        ctl.grid_table = a.grid_table
+        ctl.grid_levels = max(GRID_TABLES[a.grid_table])  # > 1: the grid serve path
     if ctl.grid_levels > 1:
-        if a.phase != "train":
-            raise SystemExit("--grid-levels is a training-only grid (no codec, no export): --phase train only")
-        say(f"GRID_LEVELS ternary latents served on the symmetric grid {{-{ctl.grid_levels}..{ctl.grid_levels}}} x d "
-            "per 128-group (folded basis, importance-weighted least-squares d, fp16), not the ternary codec")
+        # bm-934 (owner 2026-12-19): an export of the SERVED weights in the model basis (--phase export --mode qad
+        # --out-hf, recovery.export_dense -> Latent.served) is exact for a grid; a GGUF codec export is not (no codec).
+        grid_export = a.phase == "export" and getattr(a, "mode", "") == "qad" and bool(getattr(a, "out_hf", ""))
+        if a.phase != "train" and not grid_export:
+            raise SystemExit("--grid-levels / --grid-table is a training-only grid (no codec): --phase train, or "
+                             "--phase export --mode qad --out-hf (served weights, model basis) only")
+        say("GRID_LEVELS ternary latents served on "
+            + (f"the fixed table {a.grid_table} = +-{GRID_TABLES[a.grid_table]}" if ctl.grid_table else
+               f"the symmetric grid {{-{ctl.grid_levels}..{ctl.grid_levels}}}")
+            + " x d per 128-group (folded basis, importance-weighted least-squares d, fp16), not the ternary codec")
     lc = Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"])  # the CLI wins over the layout's record
     if str(lc) != str(layout["llama_cpp"]):
         print(f"codec llama.cpp: {lc} (layout recorded {layout['llama_cpp']})", flush=True)
@@ -4340,6 +4353,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grid-levels", type=int, default=1, help="ternary latents trained on the symmetric integer "
                     "grid {-L..L} x d (same folded basis and 128-groups as PTQ1_0, so ternary is a nested subset; "
                     "training only, never exported). 1 = the ternary codec. bm-926 progressive test, phase 1")
+    ap.add_argument("--grid-table", default="", choices=["", "r15"], help="bm-934 KTQ3_0: ternary latents trained on a "
+                    "fixed integer level table x d per 128-group (r15 = {0,+-1,+-2,+-3,+-5}, the 3*t1 + 2*t2 two-trit "
+                    "code), same folded basis as PTQ1_0; exported only as served weights (--phase export --out-hf)")
     ap.add_argument("--data-skip", type=int, default=0, help="fresh run: start the data cursor this many rows into the "
                     "order (a resume continues from the checkpoint's rows_done). bm-926 progressive test: phase 3 of "
                     "a two-phase arm trains on the rows after phase 1's, as one run of the summed steps would")

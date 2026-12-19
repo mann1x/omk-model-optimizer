@@ -112,8 +112,23 @@ def ternarize(x: torch.Tensor, method: str = "top:86", importance: torch.Tensor 
     return trits.reshape(rows, n), d.reshape(rows, n // G)
 
 
+GRID_TABLES = {
+    # bm-934 KTQ3_0 "r15" (owner 2026-12-19): the ratio-1.5 two-plane code 3*t1 + 2*t2 (t1, t2 trits) = {0, +-1, +-2,
+    # +-3, +-5} x d, one fp16 d per 128-group, folded basis as PTQ1_0. Normalised {0, .2, .4, .6, 1}: the Gaussian
+    # Lloyd-Max 9-level code the screen learned on every tensor (omk_qad/recipes/ktq3/screen.py, arm r15_kfac).
+    "r15": (0, 1, 2, 3, 5),
+}
+GRID_STARTS = (1.0, 0.9, 0.8)  # table grids: initial d = absmax / max(table) x these, the best weighted fit is kept
+
+
+def _table_round(a: torch.Tensor, lv: torch.Tensor) -> torch.Tensor:
+    """Nearest non-negative level of ``lv`` (sorted, starting at 0) to every |value| in ``a``, with a's sign."""
+    mids = (lv[1:] + lv[:-1]) / 2
+    return lv[torch.bucketize(a.abs(), mids)] * torch.sign(a)
+
+
 def grid_quant(x: torch.Tensor, levels: int, ready: torch.Tensor | None = None, iters: int = 4,
-               return_qd: bool = False):
+               return_qd: bool = False, table: str | None = None):
     """Fake-quantized ``x`` [rows, n] on the symmetric integer grid {-levels..levels} x d, one d per 128-group.
 
     bm-926 progressive test (owner 2026-12-18 19:18 CET): a training-only grid that CONTAINS ternary (levels=1 is the
@@ -127,6 +142,8 @@ def grid_quant(x: torch.Tensor, levels: int, ready: torch.Tensor | None = None, 
     rows, n = x.shape
     if n % G:
         raise ValueError(f"row length {n} is not a multiple of {G}")
+    if table is not None:
+        return _table_quant(x, table, ready, iters, return_qd)
     if levels < 1:
         raise ValueError(f"grid levels {levels} < 1")
     w = x.detach().float().reshape(rows, n // G, G)
@@ -141,6 +158,43 @@ def grid_quant(x: torch.Tensor, levels: int, ready: torch.Tensor | None = None, 
     if return_qd:
         return q, d
     return (q * d[..., None]).reshape(rows, n)
+
+
+def _table_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters: int, return_qd: bool):
+    """:func:`grid_quant` on a fixed integer level table (``GRID_TABLES``): q in +-table, one fp16 d per 128-group.
+
+    Same contract and the same importance-weighted least-squares alternation as the uniform grid, from each of the
+    ``GRID_STARTS`` initial scales; per group the start with the lowest weighted error is kept (a non-uniform table
+    has more local optima than {-L..L}). The last step of every start is the LS d of the integers it keeps, stored
+    fp16; the error is measured with that fp16 d, so the result is exactly what is served.
+    """
+    if table not in GRID_TABLES:
+        raise ValueError(f"grid table {table!r}: one of {sorted(GRID_TABLES)}")
+    rows, n = x.shape
+    w = x.detach().float().reshape(rows, n // G, G)
+    lv = torch.tensor(GRID_TABLES[table], dtype=torch.float32, device=w.device)
+    imp = torch.ones_like(w) if ready is None else ready.to(w.device).float().expand_as(w)
+    tiny = torch.finfo(torch.float32).tiny
+    amax = w.abs().amax(-1)
+    best_q = best_d = best_e = None
+    for s0 in GRID_STARTS:
+        d = (amax * s0 / lv[-1]).clamp_min(tiny)
+        for _ in range(iters + 1):
+            q = _table_round(w / d[..., None], lv)
+            d = ((imp * q * w).sum(-1) / (imp * q * q).sum(-1).clamp_min(tiny)).clamp_min(tiny)
+        d = d.half().float()
+        q[(d == 0)[..., None].expand_as(q)] = 0
+        e = (imp * (q * d[..., None] - w) ** 2).sum(-1)
+        if best_e is None:
+            best_q, best_d, best_e = q, d, e
+        else:
+            k = e < best_e
+            best_q = torch.where(k[..., None], q, best_q)
+            best_d = torch.where(k, d, best_d)
+            best_e = torch.where(k, e, best_e)
+    if return_qd:
+        return best_q, best_d
+    return (best_q * best_d[..., None]).reshape(rows, n)
 
 
 def decode(trits: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
