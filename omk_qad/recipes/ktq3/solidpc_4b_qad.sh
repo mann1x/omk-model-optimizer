@@ -273,7 +273,7 @@ resume() {
   if ! claude-hooks-res status 2>/dev/null | grep -q "HELD  $CLAIM_RES:exclusive.*bm-934"; then
     local out; out=$(claude-hooks-res acquire "$CLAIM_RES:exclusive" -r "bm-934 KTQ3 4B QAD test (LOW PRIORITY: drains on request for opencoti/xollama)" --ttl 48h --no-perf 2>&1) \
       || { echo "claim refused: $out"; exit 1; }
-    echo "$out" | grep -oE 'id [0-9a-f]{12}' | awk '{print $2}' > "$W/CLAIM"
+    echo "$out" | grep -oE '[0-9a-f]{12}' | head -1 > "$W/CLAIM"
   fi
   rm -f "$W/DRAIN"
   ( setsid nohup bash "$0" chain < /dev/null >> "$W/logs/chain.out" 2>&1 & ) > /dev/null 2>&1
