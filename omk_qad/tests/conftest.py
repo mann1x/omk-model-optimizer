@@ -89,6 +89,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_qwen4_progressive_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926: grid phase -> --base-ckpt -> ternary
     "test_prog_runner_cpu.py": ("qwen4",),  # bm-926 test 3 runner: drain / resume of every stage (stub commands)
     "test_block_test_cpu.py": ("qwen4", "ternary"),  # bm-926 test 3 block-wise: capture + arms, drain/resume
+    "test_v3_stageb_runner_cpu.py": ("qwen4",),  # bm-926 v3 launcher: seed gate + stage B, drain/resume (stubs)
     "test_qwen4_e2e_cpu.py": ("qwen4",),  # windows -> cache -> QAD steps -> ternary GGUF with the n-gram table
     "test_recovery_cpu.py": ("recovery",),
     "test_ids_corpus_cpu.py": ("recovery", "rollouts"),
