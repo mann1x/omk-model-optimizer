@@ -310,6 +310,9 @@ smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinki
     t=${spec%%:*}; lim=(); meta=(); local rd="$W/smoke/bf16"
     case "${spec#*:}" in off) rd="$W/smoke/bf16_reasoning_off";; think) mapfile -t meta < <(meta_for "$t");;
                          *) lim=(--limit "${spec#*:}");; esac
+    if [ "$t" = lcb_medium_100_v4 ]; then  # the llama LCB shim ignores --limit (runs all 100, one at a time, ~5 min each):
+      lim=(); meta=(--metadata "$("$EPY" -c "import json;print(json.dumps({'selection.task_ids': json.load(open('/shared/dev/omnimergekit/eval/lcb/lcb_medium_100_taskids.json'))[:${spec#*:}]}))")")
+    fi  # the first N ids of the cohort list via selection.task_ids (inline wins over task_ids_file)
     ls "$rd/$t"/*/summary.json > /dev/null 2>&1 \
       && python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$rd/$t/*/summary.json')[0])).get('score') is None)" \
       && continue
