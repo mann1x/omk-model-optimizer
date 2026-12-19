@@ -58,6 +58,8 @@ purge_lcb() {  # cached null LCB rows a killed eval leaves (see lcb_purge_null.p
   local dbs; mapfile -t dbs < <(ls "$W"/evals/*/lcb_*/*/sqlite_cache/*.db "$W"/smoke/*/lcb_*/*/sqlite_cache/*.db 2>/dev/null)
   [ ${#dbs[@]} -gt 0 ] && "$EPY" "$OMK/omk_qad/recipes/ktq3/lcb_purge_null.py" "${dbs[@]}" | tee -a "$LOG"
 }
+# $W/EVAL_ARGS (one line): extra omk_eval args for every cohort cell, e.g. a sampler profile if the owner picks one
+# (BF16 greedy thinking-on smoke loops on LCB: 2 of 3 fresh problems ran to the 16k cap repeating a line)
 # HE+ thinking ON on llama (owner: thinking on; plan B.5): omk_eval's llama default for code benches is --reasoning off,
 # so the HE+ templates get the same override lcb_medium_100_v4 carries (deepseek reasoning format + budget 12288)
 THINK_META='{"backend_args.llama_extra_replace": true, "backend_args.llama_extra": ["--reasoning-format", "deepseek", "--reasoning-budget", "12288"]}'
@@ -276,9 +278,10 @@ chain() {
       maybe_reexec
       local quant=$v; case $v in *_qad) quant=f16;; esac
       purge_lcb
+      local extra=(); [ -s "$W/EVAL_ARGS" ] && read -r -a extra < "$W/EVAL_ARGS"  # owner's sampler choice etc.
       run_stage "EVAL_${v}_$tag" "eval" "$W/logs/eval_${v}_$tag.log" env "${EVAL_ENV[@]}" \
         "$EPY" "$EVAL" --backend llama --template "$t" --quant "$quant" --model "${GG[$v]}" --tokenizer "$MODEL" \
-        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$rd" --gpus 0 "${meta[@]}" || exit $?
+        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$rd" --gpus 0 "${meta[@]}" "${extra[@]}" || exit $?
       local s; s=$(ls "$rd/$(tname "$t")"/*/summary.json 2>/dev/null | head -1)
       [ -n "$s" ] && python3 -c "import json,sys;sys.exit(json.load(open('$s')).get('score') is None)" \
         || { say "K4B_EVAL_${v}_$tag FAIL no score in summary.json ($s)"; exit 1; }
