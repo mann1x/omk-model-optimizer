@@ -126,6 +126,7 @@ maybe_reexec() {  # a newer code tree in $W/CODE (pushed fix) takes over at the 
 chain() {
   mkdir -p "$W/logs" "$W/markers" "$W/gguf" "$K" "$W/seeds" "$W/runs" "$W/export" "$W/evals"
   [ -n "$OMK" ] && [ -f "$OMK/COMMIT" ] || { say "K4B_CHAIN FAIL no code tree (\$W/CODE -> archived tree with COMMIT)"; exit 1; }
+  cd "$W" || exit 1
   exec 9> "$W/chain.lock"; flock -n 9 || { say "K4B_CHAIN REFUSED another chain holds $W/chain.lock"; exit 1; }
   echo $$ > "$W/CHAIN_PID"
   say "K4B_CHAIN START code $(cat "$OMK/COMMIT") tree $OMK bs $BS accum $ACCUM steps $STEPS"
@@ -332,6 +333,7 @@ resume() {
     echo "$out" | grep -oE '[0-9a-f]{12}' | head -1 > "$W/CLAIM"
   fi
   rm -f "$W/DRAIN"
+  cd "$W" || exit 1  # never the repo checkout: python -m puts the cwd first on sys.path (the archived tree must win)
   ( setsid nohup bash "$0" chain < /dev/null >> "$W/logs/chain.out" 2>&1 & ) > /dev/null 2>&1
   sleep 2; echo "chain relaunched: $(cat "$W/CHAIN_PID" 2>/dev/null); log $LOG"
 }
