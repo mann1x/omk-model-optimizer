@@ -44,6 +44,7 @@ ARMS=(ptq1 r15)
 STEPS=${K4B_STEPS:-2400}
 BS=$(cat "$W/BS" 2>/dev/null || echo 2)
 ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
+BFCL_TPL=$OMK/omk_qad/recipes/ktq3/templates/agentic_bfcl_composite_k4b.yaml
 # cohort templates: $W/TEMPLATES overrides (one line, space separated), e.g. humanevalplus_full_think for HE+ with thinking
 # an entry TEMPLATE:off = served with omk_eval's llama default (--reasoning off) into evals/<model>_reasoning_off; plain
 # HE+ entries get thinking ON (THINK_META). BF16 smoke 2026-12-19: HE+15 off 13/15, thinking-on 5/15 with 7/15 stuck at
@@ -52,7 +53,6 @@ ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
   || TEMPLATES=(humanevalplus_full:off humanevalplus_full lcb_medium_100_v4 "$BFCL_TPL")
 # BFCL V3 composite: the canonical template + the 'cache' key omk_eval's loader requires (recipes/ktq3/templates/);
 # harness env (inspect_ai 0.3.263, inspect_evals @360484a0, openai) built on the array: $W/harness/venv
-BFCL_TPL=$OMK/omk_qad/recipes/ktq3/templates/agentic_bfcl_composite_k4b.yaml
 tname() { basename "${1%.yaml}"; }  # results dir name of a template (a path's file stem)
 purge_lcb() {  # cached null LCB rows a killed eval leaves (see lcb_purge_null.py)
   local dbs; mapfile -t dbs < <(ls "$W"/evals/*/lcb_*/*/sqlite_cache/*.db "$W"/smoke/*/lcb_*/*/sqlite_cache/*.db 2>/dev/null)
