@@ -45,7 +45,11 @@ STEPS=${K4B_STEPS:-2400}
 BS=$(cat "$W/BS" 2>/dev/null || echo 2)
 ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
 # cohort templates: $W/TEMPLATES overrides (one line, space separated), e.g. humanevalplus_full_think for HE+ with thinking
-read -r -a TEMPLATES < "$W/TEMPLATES" 2>/dev/null || TEMPLATES=(humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
+[ -s "$W/TEMPLATES" ] && read -r -a TEMPLATES < "$W/TEMPLATES" || TEMPLATES=(humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
+# HE+ thinking ON on llama (owner: thinking on; plan B.5): omk_eval's llama default for code benches is --reasoning off,
+# so the HE+ templates get the same override lcb_medium_100_v4 carries (deepseek reasoning format + budget 12288)
+THINK_META='{"backend_args.llama_extra_replace": true, "backend_args.llama_extra": ["--reasoning-format", "deepseek", "--reasoning-budget", "12288"]}'
+meta_for() { case "$1" in humanevalplus*) printf '%s\n' --metadata "$THINK_META";; esac; }
 # solidpc omnimergekit env: lm-eval imports torch (system libstdc++) before sqlite3 (conda ICU needs CXXABI_1.3.15)
 EVAL_ENV=(CUDA_VISIBLE_DEVICES=0 LD_PRELOAD=/root/anaconda3/envs/omnimergekit/lib/libstdc++.so.6
           LM_EVAL_BIN=/root/anaconda3/envs/omnimergekit/bin/lm-eval PATH=/root/anaconda3/envs/omnimergekit/bin:$PATH)
@@ -157,8 +161,8 @@ chain() {
     stage SMOKE eval
     smoke
     drained && exit 0
-    for t in humanevalplus_15 humanevalplus_full_think lcb_medium_100_v4 agentic_bfcl_composite; do
-      python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/bf16/$t/*/summary.json')[0])).get('score') is None)" \
+    for t in bf16_reasoning_off/humanevalplus_15 bf16/humanevalplus_15 bf16/lcb_medium_100_v4 bf16/agentic_bfcl_composite; do
+      python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/$t/*/summary.json')[0])).get('score') is None)" \
         2>/dev/null || { say "K4B_SMOKE FAIL $t has no score (logs/smoke_$t.log)"; exit 1; }
     done
     done_ SMOKE "$(for f in "$W"/smoke/bf16/*/*/summary.json; do python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sys.argv[1].split('/')[-3],d.get('score'),d.get('metric'),(d.get('sampler') or {}).get('name'),end='; ')" "$f"; done)"
@@ -241,9 +245,10 @@ chain() {
     for t in "${TEMPLATES[@]}"; do
       mark "EVAL_${v}_$t" && continue
       local quant=$v; case $v in *_qad) quant=f16;; esac
+      local meta=(); mapfile -t meta < <(meta_for "$t")
       run_stage "EVAL_${v}_$t" "eval" "$W/logs/eval_${v}_$t.log" env "${EVAL_ENV[@]}" \
         "$EPY" "$EVAL" --backend llama --template "$t" --quant "$quant" --model "${GG[$v]}" --tokenizer "$MODEL" \
-        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$W/evals/$v" --gpus 0 || exit $?
+        --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$W/evals/$v" --gpus 0 "${meta[@]}" || exit $?
       local s; s=$(ls "$W/evals/$v/$t"/*/summary.json 2>/dev/null | head -1)
       [ -n "$s" ] && python3 -c "import json,sys;sys.exit(json.load(open('$s')).get('score') is None)" \
         || { say "K4B_EVAL_${v}_$t FAIL no score in summary.json ($s)"; exit 1; }
@@ -300,17 +305,20 @@ $(kill -0 "$(cat "$W/CHAIN_PID" 2>/dev/null)" 2>/dev/null && echo alive || echo 
 
 smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinking on), LCB-100-v4 x5 (the cohort template, thinking on; lcb_medium_5 is reasoning off on llama), BFCL-5
   local spec t lim rc
-  for spec in humanevalplus_15: humanevalplus_full_think:15 lcb_medium_100_v4:5 agentic_bfcl_composite:5; do
-    t=${spec%%:*}; lim=(); [ -n "${spec#*:}" ] && lim=(--limit "${spec#*:}")
-    ls "$W/smoke/bf16/$t"/*/summary.json > /dev/null 2>&1 \
-      && python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/bf16/$t/*/summary.json')[0])).get('score') is None)" \
+  local meta
+  for spec in humanevalplus_15:off humanevalplus_15:think lcb_medium_100_v4:5 agentic_bfcl_composite:5; do
+    t=${spec%%:*}; lim=(); meta=(); local rd="$W/smoke/bf16"
+    case "${spec#*:}" in off) rd="$W/smoke/bf16_reasoning_off";; think) mapfile -t meta < <(meta_for "$t");;
+                         *) lim=(--limit "${spec#*:}");; esac
+    ls "$rd/$t"/*/summary.json > /dev/null 2>&1 \
+      && python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$rd/$t/*/summary.json')[0])).get('score') is None)" \
       && continue
-    say "K4B_SMOKE START $t"
+    say "K4B_SMOKE START $t ${spec#*:}"
     env "${EVAL_ENV[@]}" "$EPY" "$EVAL" --backend llama --template "$t" --quant bf16 \
-      --model "$BASE" --tokenizer "$MODEL" --served-name qwen35_4b_bf16 --port "$PORT" --results-dir "$W/smoke/bf16" \
-      --gpus 0 "${lim[@]}" >> "$W/logs/smoke_$t.log" 2>&1 < /dev/null
+      --model "$BASE" --tokenizer "$MODEL" --served-name qwen35_4b_bf16 --port "$PORT" --results-dir "$rd" \
+      --gpus 0 "${lim[@]}" "${meta[@]}" >> "$W/logs/smoke_${t}_${spec#*:}.log" 2>&1 < /dev/null
     rc=$?
-    say "K4B_SMOKE END $t rc $rc $(grep -a OMK_BENCH_FINISH "$W/logs/smoke_$t.log" | tail -1 | grep -oE 'score=[^ ]+ dur_s=[^ ]+')"
+    say "K4B_SMOKE END $t ${spec#*:} rc $rc $(grep -a OMK_BENCH_FINISH "$W/logs/smoke_${t}_${spec#*:}.log" | tail -1 | grep -oE 'score=[^ ]+ dur_s=[^ ]+') $(grep -a 'llama extras' "$W/logs/smoke_${t}_${spec#*:}.log" | tail -1 | grep -oE "\[.*\]" | head -1)"
     drained && return
   done
 }
