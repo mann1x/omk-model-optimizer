@@ -200,7 +200,9 @@ chain() {
     local cfg ok
     # 3090 measured 2026-12-19: bs 2 x 4 and bs 1 x 8 both OOM with the fp32 accumulation buffer (3.57B trained params
     # x 4 B = 14.3 GB next to the 7.85 GiB of latents) -> bf16 gradient sum (same for both arms)
-    for cfg in "2 4 bf16" "1 8 bf16"; do  # fp32: preflight/ptq1_bs2_a4.log + ptq1_bs1_a8.log (OOM)
+    # bf16 state still OOMs (bs 2x4, 1x8: 20.6 GiB allocated, dies in the loss). accum 1 has no buffer at all (on_grad
+    # applies the update at once) -> bs 8 x accum 1 = M6's own recipe setting (recipe_m6.yaml train.bs 8), 8 rows/update
+    for cfg in "8 1 fp32"; do  # tried: fp32 2x4/1x8, bf16 2x4/1x8 -> preflight/ptq1_bs*_a*.log, all OOM
       set -- $cfg; ok=1
       for arm in "${ARMS[@]}"; do
         stage "PREFLIGHT_$arm" "kill"; say "K4B_PREFLIGHT_$arm START bs $1 accum $2 state $3"
@@ -214,7 +216,7 @@ chain() {
       done
       [ "$ok" = 1 ] && break
     done
-    [ "$ok" = 1 ] || { say "K4B_PREFLIGHT FAIL no bs 2 x 4 / 1 x 8 bf16-state config fits (logs $W/preflight/)"; exit 1; }
+    [ "$ok" = 1 ] || { say "K4B_PREFLIGHT FAIL bs 8 x accum 1 does not fit either (logs $W/preflight/)"; exit 1; }
     echo "$1" > "$W/BS"; echo "$2" > "$W/ACCUM"; echo "$3" > "$W/STATE_DTYPE"; BS=$1; ACCUM=$2; SDT=$3
     # the export path of the grid arm on the 5-step checkpoint (the approved --grid-table export) before any long run
     run_stage EXPORT_SMOKE "kill" "$W/logs/export_smoke.log" env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train \
