@@ -44,6 +44,7 @@ ARMS=(ptq1 r15)
 STEPS=${K4B_STEPS:-2400}
 BS=$(cat "$W/BS" 2>/dev/null || echo 2)
 ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
+SDT=$(cat "$W/STATE_DTYPE" 2>/dev/null || echo fp32)   # --state-dtype of the --accum gradient sum (fp32 = 14.3 GB here)
 BFCL_TPL=$OMK/omk_qad/recipes/ktq3/templates/agentic_bfcl_composite_k4b.yaml
 # cohort templates: $W/TEMPLATES overrides (one line, space separated), e.g. humanevalplus_full_think for HE+ with thinking
 # an entry TEMPLATE:off = served with omk_eval's llama default (--reasoning off) into evals/<model>_reasoning_off; plain
@@ -129,7 +130,7 @@ chain() {
   cd "$W" || exit 1
   exec 9> "$W/chain.lock"; flock -n 9 || { say "K4B_CHAIN REFUSED another chain holds $W/chain.lock"; exit 1; }
   echo $$ > "$W/CHAIN_PID"
-  say "K4B_CHAIN START code $(cat "$OMK/COMMIT") tree $OMK bs $BS accum $ACCUM steps $STEPS"
+  say "K4B_CHAIN START code $(cat "$OMK/COMMIT") tree $OMK bs $BS accum $ACCUM state $SDT steps $STEPS"
   grep -q ALL_OK.True "$W/logs/corpus_verify.log" 2>/dev/null || { say "K4B_CHAIN FAIL corpus not verified"; exit 1; }
 
   if ! mark CACHE; then
@@ -197,30 +198,32 @@ chain() {
   maybe_reexec
   if ! mark PREFLIGHT; then  # 5 steps per arm at bs 2 x accum 4; bs 1 x accum 8 if either arm fails or peaks > 23 GiB
     local cfg ok
-    for cfg in "2 4" "1 8"; do
+    # 3090 measured 2026-12-19: bs 2 x 4 and bs 1 x 8 both OOM with the fp32 accumulation buffer (3.57B trained params
+    # x 4 B = 14.3 GB next to the 7.85 GiB of latents) -> bf16 gradient sum (same for both arms)
+    for cfg in "2 4 bf16" "1 8 bf16"; do  # fp32: preflight/ptq1_bs2_a4.log + ptq1_bs1_a8.log (OOM)
       set -- $cfg; ok=1
       for arm in "${ARMS[@]}"; do
-        stage "PREFLIGHT_$arm" "kill"; say "K4B_PREFLIGHT_$arm START bs $1 accum $2"
-        preflight "$arm" "$1" "$2" >> "$LOG"
-        local pl="$W/preflight/${arm}_bs$1_a$2.log" res
+        stage "PREFLIGHT_$arm" "kill"; say "K4B_PREFLIGHT_$arm START bs $1 accum $2 state $3"
+        preflight "$arm" "$1" "$2" "$3" >> "$LOG"
+        local pl="$W/preflight/${arm}_bs$1_a$2_$3.log" res
         res=$(grep -a PEAK_MEM "$pl" | tail -1 | grep -oE 'reserved=[0-9.]+' | cut -d= -f2)
-        say "K4B_PREFLIGHT_$arm bs $1 accum $2 peak reserved ${res:-none} GiB; $(grep -a -E '^.{0,40}step [0-9]+ loss' "$pl" | tail -1 | cut -c1-240)"
+        say "K4B_PREFLIGHT_$arm bs $1 accum $2 state $3 peak reserved ${res:-none} GiB; $(grep -a -E '^.{0,40}step [0-9]+ loss' "$pl" | tail -1 | cut -c1-240)"
         drained && exit 0
-        if [ -z "$res" ] || [ ! -s "$W/preflight/${arm}_bs$1_a$2/stage1/last.pt" ] \
+        if [ -z "$res" ] || [ ! -s "$W/preflight/${arm}_bs$1_a$2_$3/stage1/last.pt" ] \
            || python3 -c "import sys; sys.exit(0 if float('$res') > 23.0 else 1)"; then ok=0; break; fi
       done
       [ "$ok" = 1 ] && break
     done
-    [ "$ok" = 1 ] || { say "K4B_PREFLIGHT FAIL neither bs 2 x 4 nor bs 1 x 8 fits (logs $W/preflight/)"; exit 1; }
-    echo "$1" > "$W/BS"; echo "$2" > "$W/ACCUM"; BS=$1; ACCUM=$2
+    [ "$ok" = 1 ] || { say "K4B_PREFLIGHT FAIL no bs 2 x 4 / 1 x 8 bf16-state config fits (logs $W/preflight/)"; exit 1; }
+    echo "$1" > "$W/BS"; echo "$2" > "$W/ACCUM"; echo "$3" > "$W/STATE_DTYPE"; BS=$1; ACCUM=$2; SDT=$3
     # the export path of the grid arm on the 5-step checkpoint (the approved --grid-table export) before any long run
     run_stage EXPORT_SMOKE "kill" "$W/logs/export_smoke.log" env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train \
       --phase export --mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --device cuda:0 --llama-cpp "$LC" \
-      --ternary-method top:86 --load "$W/preflight/r15_bs$1_a$2/stage1/last.pt" --out-hf "$W/preflight/r15_export_hf" \
-      --out-hf-dtype fp32 --out "$W/preflight/r15_bs$1_a$2" --grid-table r15 || exit $?
+      --ternary-method top:86 --load "$W/preflight/r15_bs$1_a$2_$3/stage1/last.pt" --out-hf "$W/preflight/r15_export_hf" \
+      --out-hf-dtype fp32 --out "$W/preflight/r15_bs$1_a$2_$3" --grid-table r15 || exit $?
     run_stage EXPORT_SMOKE_GGUF "kill" "$W/logs/export_smoke.log" "${NICE[@]}" "$EPY" "$LC/convert_hf_to_gguf.py" \
       "$W/preflight/r15_export_hf" --outtype f16 --outfile "$W/preflight/r15_export_smoke-F16.gguf" || exit $?
-    done_ PREFLIGHT "bs $BS accum $ACCUM; export smoke $W/preflight/r15_export_smoke-F16.gguf"
+    done_ PREFLIGHT "bs $BS accum $ACCUM state $SDT; export smoke $W/preflight/r15_export_smoke-F16.gguf"
   fi
   drained && exit 0
 
@@ -229,7 +232,7 @@ chain() {
     if ! mark "TRAIN_$arm"; then
       # shellcheck disable=SC2046
       run_stage "TRAIN_$arm" "runctl:$W/runs/$arm" "$W/logs/train_$arm.log" env "${GPU_ENV[@]}" "$PY" -W ignore \
-        -m omk_qad.train $(train_args "$arm") --bs "$BS" --accum "$ACCUM" --out "$W/runs/$arm" || exit $?
+        -m omk_qad.train $(train_args "$arm") --bs "$BS" --accum "$ACCUM" --state-dtype "$SDT" --out "$W/runs/$arm" || exit $?
       [ -s "$W/runs/$arm/stage1/final.pt" ] || { say "K4B_TRAIN_$arm FAIL no final.pt"; exit 1; }
       done_ "TRAIN_$arm" "$(grep -E 'EVAL|eval' "$W/logs/train_$arm.log" | tail -1 | cut -c1-300)"
     fi
@@ -373,11 +376,11 @@ smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinki
   done
 }
 
-preflight() {  # ARM BS ACCUM
-  local arm=$1 bs=$2 acc=$3 out="$W/preflight/${1}_bs${2}_a${3}"
+preflight() {  # ARM BS ACCUM STATE_DTYPE
+  local arm=$1 bs=$2 acc=$3 sdt=${4:-fp32} out="$W/preflight/${1}_bs${2}_a${3}_${4:-fp32}"
   mkdir -p "$W/preflight"
   # shellcheck disable=SC2046
-  env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train $(train_args "$arm") --bs "$bs" --accum "$acc" --stop-at 5 \
+  env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train $(train_args "$arm") --bs "$bs" --accum "$acc" --state-dtype "$sdt" --stop-at 5 \
     --out "$out" > "$out.log" 2>&1 < /dev/null 9>&-
   echo "rc $? log $out.log"
 }
