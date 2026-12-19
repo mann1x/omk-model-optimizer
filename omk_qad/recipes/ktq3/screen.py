@@ -56,12 +56,15 @@ import torch
 
 G = 128
 LEVELS9 = torch.arange(-4, 5, dtype=torch.float32)
+# 3 t1 + 2 t2 (two trit planes, fixed ratio 1.5, one scale): {0, ±1, ±2, ±3, ±5}. The screen's learned Lloyd table
+# ({0, ±.19, ±.40, ±.64, ±1}, the same on every tensor) and the free fit's median a1/a2 = 1.53 both land here.
+LEVELS_R15 = torch.tensor([-5.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 5.0])
 COMBOS = torch.tensor([(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)], dtype=torch.float32)  # [9, 2]
 CONTROLS = ("IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K")
 KTQ3_ARMS = ("ptq1_rtn", "ptq1_kfac", "tied_rtn", "tied_gridq", "tied_kfac", "free_rtn", "free_kfac",
-             "resid_rtn", "resid_kfac", "lloyd_rtn", "lloyd_kfac")
+             "resid_rtn", "resid_kfac", "lloyd_rtn", "lloyd_kfac", "r15_rtn", "r15_kfac")
 ARMS = KTQ3_ARMS + tuple(f"{q}_{m}" for q in CONTROLS for m in ("rtn", "kfac"))
-BPW = {"ptq1": 1.75, "tied": 3.5, "free": 3.5, "resid": 3.5, "lloyd": 3.5}
+BPW = {"ptq1": 1.75, "tied": 3.5, "free": 3.5, "resid": 3.5, "lloyd": 3.5, "r15": 3.5}
 # tied: 2 PTQ1_0 blocks (3.5; 3.375 fused with one scale); lloyd: 9-entry index in 2 trit planes + 1 scale (3.375
 # fused, 3.5 in the PTQ1_0 layout) + a 9-entry table per tensor; the controls' bpw come from libggml's row size
 DEFAULT_SET = [
@@ -669,6 +672,28 @@ class Tensor:
         info["table"] = [round(float(x), 4) for x in t]
         return q, info
 
+    # ---- fixed ratio-1.5 two-plane code {0, ±1, ±2, ±3, ±5} x s (one scale, integer, one dp4a)
+    def r15_rtn(self):
+        """Ratio-1.5 tied code, multi-start weighted scale fit."""
+        q, _, _ = fit_table(self.wf, self.ready, LEVELS_R15)
+        return q, {}
+
+    def r15_kfac(self):
+        """Ratio-1.5 tied code, GPTQ + A-weighted scale refit."""
+        ready = self.ready
+
+        def first(s0, blk):
+            _, s, _ = fit_table(blk, ready[s0 // G:s0 // G + 1], LEVELS_R15)
+            return s[:, 0:1] * LEVELS_R15
+
+        def planes_of(codes, books):
+            return [LEVELS_R15[codes]]
+
+        def fixed_of(coef):
+            return coef[..., 0:1] * LEVELS_R15
+
+        return self._codebook_arm(self.wf, first, planes_of, fixed_of)
+
     # ---- llama.cpp controls (model basis)
     def control(self, qtype: str, method: str):
         """A llama.cpp type through libggml: rtn (llama-quantize) or GPTQ under A."""
@@ -760,7 +785,7 @@ def run(a) -> None:
                 q, info = t.run_arm(arm)
                 res = score(q, t.w0, t.ctx)
                 res.update(info)
-                if arm in ("tied_kfac", "free_kfac", "lloyd_kfac"):
+                if arm in ("tied_kfac", "free_kfac", "lloyd_kfac", "r15_kfac"):
                     res["containers"] = t.containers(arm)
             except Exception as ex:
                 res = {"error": f"{type(ex).__name__}: {ex}"}
