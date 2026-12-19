@@ -149,6 +149,42 @@ chain() {
     drained && exit 0
   done
 
+  if ! mark SMOKE; then  # owner: a short greedy BF16 HE+/LCB smoke (thinking on) before the cohort; BFCL 5 as setup check
+    stage SMOKE eval
+    smoke
+    drained && exit 0
+    done_ SMOKE "$(for f in "$W"/smoke/bf16/*/*/summary.json; do python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sys.argv[1].split('/')[-3],d.get('score'),d.get('metric'),(d.get('sampler') or {}).get('name'),end='; ')" "$f"; done)"
+  fi
+
+  if ! mark PREFLIGHT; then  # 5 steps per arm at bs 2 x accum 4; bs 1 x accum 8 if either arm fails or peaks > 23 GiB
+    local cfg ok
+    for cfg in "2 4" "1 8"; do
+      set -- $cfg; ok=1
+      for arm in "${ARMS[@]}"; do
+        stage "PREFLIGHT_$arm" "kill"; say "K4B_PREFLIGHT_$arm START bs $1 accum $2"
+        preflight "$arm" "$1" "$2" >> "$LOG"
+        local pl="$W/preflight/${arm}_bs$1_a$2.log" res
+        res=$(grep -a PEAK_MEM "$pl" | tail -1 | grep -oE 'reserved=[0-9.]+' | cut -d= -f2)
+        say "K4B_PREFLIGHT_$arm bs $1 accum $2 peak reserved ${res:-none} GiB; $(grep -a -E '^.{0,40}step [0-9]+ loss' "$pl" | tail -1 | cut -c1-240)"
+        drained && exit 0
+        if [ -z "$res" ] || [ ! -s "$W/preflight/${arm}_bs$1_a$2/stage1/last.pt" ] \
+           || python3 -c "import sys; sys.exit(0 if float('$res') > 23.0 else 1)"; then ok=0; break; fi
+      done
+      [ "$ok" = 1 ] && break
+    done
+    [ "$ok" = 1 ] || { say "K4B_PREFLIGHT FAIL neither bs 2 x 4 nor bs 1 x 8 fits (logs $W/preflight/)"; exit 1; }
+    echo "$1" > "$W/BS"; echo "$2" > "$W/ACCUM"; BS=$1; ACCUM=$2
+    # the export path of the grid arm on the 5-step checkpoint (the approved --grid-table export) before any long run
+    run_stage EXPORT_SMOKE "kill" "$W/logs/export_smoke.log" env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train \
+      --phase export --mode qad --model "$MODEL" --layout "$LAYOUT" --cache "$CACHE" --device cuda:0 --llama-cpp "$LC" \
+      --ternary-method top:86 --load "$W/preflight/r15_bs$1_a$2/stage1/last.pt" --out-hf "$W/preflight/r15_export_hf" \
+      --out-hf-dtype fp32 --out "$W/preflight/r15_bs$1_a$2" --grid-table r15 || exit $?
+    run_stage EXPORT_SMOKE_GGUF "kill" "$W/logs/export_smoke.log" "${NICE[@]}" "$EPY" "$LC/convert_hf_to_gguf.py" \
+      "$W/preflight/r15_export_hf" --outtype f16 --outfile "$W/preflight/r15_export_smoke-F16.gguf" || exit $?
+    done_ PREFLIGHT "bs $BS accum $ACCUM; export smoke $W/preflight/r15_export_smoke-F16.gguf"
+  fi
+  drained && exit 0
+
   for arm in "${ARMS[@]}"; do
     if ! mark "TRAIN_$arm"; then
       # shellcheck disable=SC2046
@@ -271,7 +307,7 @@ preflight() {  # ARM BS ACCUM
   mkdir -p "$W/preflight"
   # shellcheck disable=SC2046
   env "${GPU_ENV[@]}" "$PY" -W ignore -m omk_qad.train $(train_args "$arm") --bs "$bs" --accum "$acc" --stop-at 5 \
-    --eval-every 0 --out "$out" > "$out.log" 2>&1 < /dev/null
+    --out "$out" > "$out.log" 2>&1 < /dev/null
   echo "rc $? log $out.log"
 }
 
