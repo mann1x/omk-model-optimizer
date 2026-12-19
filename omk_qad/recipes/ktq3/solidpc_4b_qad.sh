@@ -44,7 +44,11 @@ ARMS=(ptq1 r15)
 STEPS=${K4B_STEPS:-2400}
 BS=$(cat "$W/BS" 2>/dev/null || echo 2)
 ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
-TEMPLATES=(humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
+# cohort templates: $W/TEMPLATES overrides (one line, space separated), e.g. humanevalplus_full_think for HE+ with thinking
+read -r -a TEMPLATES < "$W/TEMPLATES" 2>/dev/null || TEMPLATES=(humanevalplus_full lcb_medium_100_v4 agentic_bfcl_composite)
+# solidpc omnimergekit env: lm-eval imports torch (system libstdc++) before sqlite3 (conda ICU needs CXXABI_1.3.15)
+EVAL_ENV=(CUDA_VISIBLE_DEVICES=0 LD_PRELOAD=/root/anaconda3/envs/omnimergekit/lib/libstdc++.so.6
+          LM_EVAL_BIN=/root/anaconda3/envs/omnimergekit/bin/lm-eval PATH=/root/anaconda3/envs/omnimergekit/bin:$PATH)
 QUANTS=(Q6_K Q5_K_M Q4_K_M Q3_K_M)
 GPU_ENV=(CUDA_VISIBLE_DEVICES=0 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_HOME=/usr/local/cuda-12.6
          PATH=/usr/local/cuda-12.6/bin:$PATH PYTHONPATH=$OMK OMP_NUM_THREADS=12 MKL_NUM_THREADS=12
@@ -153,6 +157,10 @@ chain() {
     stage SMOKE eval
     smoke
     drained && exit 0
+    for t in humanevalplus_15 humanevalplus_full_think lcb_medium_5 agentic_bfcl_composite; do
+      python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/bf16/$t/*/summary.json')[0])).get('score') is None)" \
+        2>/dev/null || { say "K4B_SMOKE FAIL $t has no score (logs/smoke_$t.log)"; exit 1; }
+    done
     done_ SMOKE "$(for f in "$W"/smoke/bf16/*/*/summary.json; do python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sys.argv[1].split('/')[-3],d.get('score'),d.get('metric'),(d.get('sampler') or {}).get('name'),end='; ')" "$f"; done)"
   fi
 
@@ -233,12 +241,12 @@ chain() {
     for t in "${TEMPLATES[@]}"; do
       mark "EVAL_${v}_$t" && continue
       local quant=$v; case $v in *_qad) quant=f16;; esac
-      run_stage "EVAL_${v}_$t" "eval" "$W/logs/eval_${v}_$t.log" env CUDA_VISIBLE_DEVICES=0 \
-        LM_EVAL_BIN=/root/anaconda3/envs/omnimergekit/bin/lm-eval PATH=/root/anaconda3/envs/omnimergekit/bin:$PATH \
+      run_stage "EVAL_${v}_$t" "eval" "$W/logs/eval_${v}_$t.log" env "${EVAL_ENV[@]}" \
         "$EPY" "$EVAL" --backend llama --template "$t" --quant "$quant" --model "${GG[$v]}" --tokenizer "$MODEL" \
         --served-name "qwen35_4b_$v" --port "$PORT" --results-dir "$W/evals/$v" --gpus 0 || exit $?
       local s; s=$(ls "$W/evals/$v/$t"/*/summary.json 2>/dev/null | head -1)
-      [ -n "$s" ] || { say "K4B_EVAL_${v}_$t FAIL no summary.json"; exit 1; }
+      [ -n "$s" ] && python3 -c "import json,sys;sys.exit(json.load(open('$s')).get('score') is None)" \
+        || { say "K4B_EVAL_${v}_$t FAIL no score in summary.json ($s)"; exit 1; }
       done_ "EVAL_${v}_$t" "$(python3 -c "import json;d=json.load(open('$s'));print('score',d.get('score'),d.get('metric'),d.get('filter'),'sampler',(d.get('sampler') or {}).get('name'))")"
     done
   done
@@ -257,7 +265,7 @@ drain() {
   esac
   # wait for the stage process group, then make sure no eval llama-server of this chain is left on $PORT
   for _ in $(seq 1 360); do [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || break; sleep 5; done
-  for p in $(ps -eo pid,args | awk -v port="--port $PORT" '/[l]lama-server/ && index($0, port) {print $1}'); do
+  for p in $(ps -ww -eo pid,args | awk -v port="--port $PORT" '/[l]lama-server/ && index($0, port) {print $1}'); do
     kill -TERM "$p" 2>/dev/null; done
   local cp; cp=$(cat "$W/CHAIN_PID" 2>/dev/null)
   for _ in $(seq 1 60); do [ -n "$cp" ] && kill -0 "$cp" 2>/dev/null || break; sleep 5; done
@@ -290,15 +298,20 @@ $(kill -0 "$(cat "$W/CHAIN_PID" 2>/dev/null)" 2>/dev/null && echo alive || echo 
   case "$name" in TRAIN_*) grep -E "^step|STEP|loss" "$W/logs/train_${name#TRAIN_}.log" | tail -n 3;; esac
 }
 
-smoke() {
-  for t in humanevalplus_15 lcb_medium_5 agentic_bfcl_composite; do
-    local lim=(); [ "$t" = agentic_bfcl_composite ] && lim=(--limit 5)
+smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinking on), LCB-5 (thinking on), BFCL-5
+  local spec t lim rc
+  for spec in humanevalplus_15: humanevalplus_full_think:15 lcb_medium_5: agentic_bfcl_composite:5; do
+    t=${spec%%:*}; lim=(); [ -n "${spec#*:}" ] && lim=(--limit "${spec#*:}")
+    ls "$W/smoke/bf16/$t"/*/summary.json > /dev/null 2>&1 \
+      && python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/bf16/$t/*/summary.json')[0])).get('score') is None)" \
+      && continue
     say "K4B_SMOKE START $t"
-    env CUDA_VISIBLE_DEVICES=0 LM_EVAL_BIN=/root/anaconda3/envs/omnimergekit/bin/lm-eval \
-      PATH=/root/anaconda3/envs/omnimergekit/bin:$PATH "$EPY" "$EVAL" --backend llama --template "$t" --quant bf16 \
+    env "${EVAL_ENV[@]}" "$EPY" "$EVAL" --backend llama --template "$t" --quant bf16 \
       --model "$BASE" --tokenizer "$MODEL" --served-name qwen35_4b_bf16 --port "$PORT" --results-dir "$W/smoke/bf16" \
       --gpus 0 "${lim[@]}" >> "$W/logs/smoke_$t.log" 2>&1 < /dev/null
-    say "K4B_SMOKE END $t rc $? $(ls "$W/smoke/bf16/$t"/*/summary.json 2>/dev/null)"
+    rc=$?
+    say "K4B_SMOKE END $t rc $rc $(grep -a OMK_BENCH_FINISH "$W/logs/smoke_$t.log" | tail -1 | grep -oE 'score=[^ ]+ dur_s=[^ ]+')"
+    drained && return
   done
 }
 
