@@ -157,7 +157,7 @@ chain() {
     stage SMOKE eval
     smoke
     drained && exit 0
-    for t in humanevalplus_15 humanevalplus_full_think lcb_medium_5 agentic_bfcl_composite; do
+    for t in humanevalplus_15 humanevalplus_full_think lcb_medium_100_v4 agentic_bfcl_composite; do
       python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/bf16/$t/*/summary.json')[0])).get('score') is None)" \
         2>/dev/null || { say "K4B_SMOKE FAIL $t has no score (logs/smoke_$t.log)"; exit 1; }
     done
@@ -298,9 +298,9 @@ $(kill -0 "$(cat "$W/CHAIN_PID" 2>/dev/null)" 2>/dev/null && echo alive || echo 
   case "$name" in TRAIN_*) grep -E "^step|STEP|loss" "$W/logs/train_${name#TRAIN_}.log" | tail -n 3;; esac
 }
 
-smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinking on), LCB-5 (thinking on), BFCL-5
+smoke() {  # HE+ 15 both bases (llama canonical = reasoning off; _think = thinking on), LCB-100-v4 x5 (the cohort template, thinking on; lcb_medium_5 is reasoning off on llama), BFCL-5
   local spec t lim rc
-  for spec in humanevalplus_15: humanevalplus_full_think:15 lcb_medium_5: agentic_bfcl_composite:5; do
+  for spec in humanevalplus_15: humanevalplus_full_think:15 lcb_medium_100_v4:5 agentic_bfcl_composite:5; do
     t=${spec%%:*}; lim=(); [ -n "${spec#*:}" ] && lim=(--limit "${spec#*:}")
     ls "$W/smoke/bf16/$t"/*/summary.json > /dev/null 2>&1 \
       && python3 -c "import json,glob,sys;sys.exit(json.load(open(glob.glob('$W/smoke/bf16/$t/*/summary.json')[0])).get('score') is None)" \
