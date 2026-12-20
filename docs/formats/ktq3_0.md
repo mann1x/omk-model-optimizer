@@ -141,7 +141,9 @@ Reading:
 opt-in `OMK_QAD_GRID_KERNEL=1`; the torch path `ternary._table_quant_torch` stays the default and the reference).
 8 lanes per 128-group, 16 weights per lane in registers: amax, then the whole search -- 3 `GRID_STARTS` x
 (`iters` + 1) least-squares alternations, fp16 d, `q = 0` where `d == 0`, weighted error, the lowest-error start kept
-(strict `<`, first wins) -- with no temporaries. The latent is read in its own dtype (fp32 / fp16 / bf16, no fp32
+(strict `<`, first wins) -- with no temporaries. A start's alternation stops early once d is a fixed point (`d' == d`
+bit for bit) for every group of the warp: q depends on d alone, so the remaining passes would repeat it -- exact,
+bit-identical to running them all (`r15-identity` below). The latent is read in its own dtype (fp32 / fp16 / bf16, no fp32
 copy); outputs are the torch path's contract (`q` float32 `[rows, n/128, 128]` + `d` float32 holding fp16 values, or
 the values `q * d` -- float32 by default, or any of fp32 / fp16 / bf16 for a fake-quant forward). `ready` is passed
 as a `[M, 128]` tile (group g uses row g % M): `[ng, 128]` and the serve's batched `[rows, ng, 128]` without a copy.
@@ -178,6 +180,39 @@ importance (`ktq3_cuda.seed_importance`); `python -m omk_qad.ktq3_cuda r15 --see
 torch ~120 s). The kernel is ALU-bound (15 alternation passes x 16 weights per lane), not memory-bound: the memory
 floor is ~4 B / weight (fp16 in, fp16 out: ~0.015 s for the 4B set), the measured pass ~4x that. The rare worse
 groups are the alternation landing on a different fp16 d from a near-tie, both ways (as many groups come out better).
+
+### 7.1 Refinement (2026-12-20, owner: "do the refinement")
+
+- **Early exit at the d fixed point + branch-free level** (`(m > t1) + (m > t2) + (m > t3) + 2 (m > t4)`; a `?:` ladder
+  compiled to branches once the levels stopped being stored, 1.7x slower). Proven bit-identical to the 0abb90122
+  kernel (q, d and the values) on all 176 seed tensors, plain and weighted: `python -m omk_qad.ktq3_cuda
+  r15-identity --seeds DIR --ref-src <0abb90122 ktq3 sources>`; `test_fused_r15_early_exit_is_exact` builds that
+  reference from git. On the 3090 the exit itself buys ~nothing (a warp of 4 groups rarely converges before pass 5;
+  a per-group exit split the warp and was slower); it is free and exact, and may matter where compute is the larger
+  share (Blackwell, ~2x the bandwidth).
+- **Which start wins** (`r15-starts`, 176 tensors, 25.9 M groups): plain 1.0 / 0.9 / 0.8 = 17.0 / 29.2 / 53.8 %,
+  weighted 28.8 / 27.7 / 43.5 %. Every start wins a large share; no proper subset passes the acceptance (best,
+  {0.9, 0.8}: 91.9 % plain / 89.4 % weighted of groups no worse than torch, total error +0.15 % / +0.50 %), so all three
+  stay. 0.8, the smallest, winning most suggests a 0.7 start could find still better fits -- a result change, not
+  taken (the owner's call).
+- **Lanes per group** (`lpg` 4 / 8 / 16, a template; the sum order, so the bits, depend on it): 4 is ~5 % faster than
+  8 on the 3090, 16 slower. 8 stays the default (the 0abb90122 bits); 4 passes the acceptance too (tests).
+
+3090, idle, 176 seed tensors (3.31 G weights), iters 4, kernel time only (least of 5 per tensor), measured
+streaming-read roofline 463.6 GB/s; floor = bytes moved (fp16 latent in, q float32 + d out / values fp16 out) / it
+(`r15-bench --lpg 4,8,16 --ref-src ...`):
+
+| | 0abb90122 | **lpg 8 (default)** | lpg 4 | floor |
+|---|---|---|---|---|
+| plain (q, d), s / Gw/s / % of floor speed | 0.0582 / 56.9 / 74 % | **0.0582 / 56.9 / 74 %** | 0.0554 / 59.8 / 78 % | 0.0431 |
+| weighted (q, d) | 0.0699 / 47.4 / 62 % | **0.0610 / 54.3 / 71 %** | 0.0594 / 55.8 / 73 % | 0.0431 |
+| plain values (fp16) | 0.0575 / 57.6 / 50 % | **0.0552 / 60.0 / 52 %** | 0.0526 / 63.0 / 54 % | 0.0286 |
+| weighted values (fp16) | 0.0738 / 44.9 / 39 % | **0.0655 / 50.6 / 44 %** | 0.0626 / 52.9 / 46 % | 0.0286 |
+
+So the (q, d) path is within 1.35-1.4x of the memory floor and the values path within 1.9-2.3x (fewer bytes, the
+search costs the same): still ALU-bound on the 3090, 15 alternation passes x 16 weights per lane. bs2 (RTX PRO 6000
+Blackwell, sm_120, CUDA 12.8; compiles clean): `omk_qad/recipes/ktq3/bs2_r15_bench.sh [GPU]` runs the tests, this
+benchmark and the torch-vs-fused sweep in one command.
 
 ## 8. ggml type id
 

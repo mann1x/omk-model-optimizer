@@ -76,14 +76,17 @@ int dt_code(at::ScalarType t) {
 
 // The whole r15 grid search of ternary._table_quant in one kernel. w [rows, n] (n % 128 == 0) float32 / float16 /
 // bfloat16, contiguous, 16-byte aligned; imp float32 [M, 128] tiled over the groups (group g uses row g % M) or
-// empty = unweighted. want_qd: returns (q float32 [rows, n / 128, 128], d float32 [rows, n / 128]); else
+// empty = unweighted. starts: bit mask of ternary.GRID_STARTS run (7 = all); lpg: lanes per 128-group (4 / 8 / 16:
+// the sum order, so the bits, depend on it). want_qd: returns (q float32 [rows, n / 128, 128], d float32 [rows, n / 128]); else
 // (values [rows, n] in out_dtype, empty).
 std::tuple<at::Tensor, at::Tensor> r15_fused(at::Tensor w, at::Tensor imp, int64_t iters, bool want_qd,
-                                             at::ScalarType out_dtype) {
+                                             at::ScalarType out_dtype, int64_t starts, int64_t lpg) {
   TORCH_CHECK(w.is_cuda() && w.is_contiguous() && w.dim() == 2 && w.size(1) % 128 == 0,
               "r15_fused: contiguous CUDA w [rows, n], n % 128 == 0");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0, "r15_fused: w must be 16-byte aligned");
   TORCH_CHECK(iters >= 0, "r15_fused: iters >= 0");
+  TORCH_CHECK(starts >= 1 && starts <= 7, "r15_fused: starts = a non-empty bit mask of the 3 GRID_STARTS");
+  TORCH_CHECK(lpg == 4 || lpg == 8 || lpg == 16, "r15_fused: lpg 4 / 8 / 16");
   const int64_t ngroups = w.numel() / 128;
   const bool weighted = imp.numel() != 0;
   if (weighted) {
@@ -105,6 +108,7 @@ std::tuple<at::Tensor, at::Tensor> r15_fused(at::Tensor w, at::Tensor imp, int64
   C10_CUDA_CHECK(k::launch_r15_fused(dt_code(w.scalar_type()), dt_code(out_dtype), w.data_ptr(),
                                      weighted ? imp.data_ptr<float>() : nullptr, ngroups,
                                      weighted ? imp.numel() / 128 : 1, static_cast<int>(iters),
+                                     static_cast<int>(starts), static_cast<int>(lpg),
                                      want_qd ? a.data_ptr<float>() : nullptr, want_qd ? b.data_ptr<float>() : nullptr,
                                      want_qd ? nullptr : a.data_ptr(), c10::cuda::getCurrentCUDAStream()));
   return {a, b};

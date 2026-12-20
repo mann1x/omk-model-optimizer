@@ -331,21 +331,24 @@ cudaError_t launch_read(const void *p, int64_t n16, uint32_t *sink, int sms, cud
 }
 
 // ---------------------------------------------------------------- fully fused r15 grid quant (ternary._table_quant)
-// One 128-group per 8 lanes (4 groups per warp), 16 weights per lane in registers -- lane `sub` of a group holds the
-// 4-weight chunks at elements 32 k + 4 sub (k = 0..3), so every load / store instruction covers whole 128 B lines.
-// For each GRID_STARTS start s0:
-//   d = max(amax * s0 / 5, tiny); iters + 1 x [q = nearest r15 level of w / d; d = max(sum(imp q w) /
+// One 128-group per LPG lanes (LPG = 8 by default: 4 groups per warp), 128 / LPG weights per lane in registers --
+// lane `sub` of a group holds the 4-weight chunks at elements 4 LPG k + 4 sub, so every load / store instruction
+// covers whole lines. For each GRID_STARTS start s0 (those in `starts`, a bit mask; 7 = all three):
+//   d = max(amax * s0 / 5, tiny); up to iters + 1 x [q = nearest r15 level of w / d; d' = max(sum(imp q w) /
 //   max(sum(imp q q), tiny), tiny)]; d = fp16(d); q = 0 where d == 0; e = sum(imp (q d - w)^2)
-// and the start with the lowest e is kept (strict <: the first start wins ties).
+// and the start with the lowest e is kept (strict <: the first start run wins ties).
+// Early exit (exact): q is a function of d alone, so once d' == d (bit for bit) every later pass repeats the same
+// q and d. The warp stops a start's alternation once that holds for all its groups -- the very result all iters + 1
+// passes give (bit-identical to running them all: ktq3_cuda r15-identity).
 // Nearest level, ties to the smaller magnitude (torch.bucketize(|a|, {0.5, 1.5, 2.5, 4}), right=False), WITHOUT a
 // division: |w| <= m d for the midpoints m (0.5 d, 4 d exact; 1.5 d, 2.5 d correctly rounded) -- the same as
-// comparing w / d up to the last ulp at an exact midpoint. The search runs on |w| (q w = lvl |w|, q q = lvl^2) with
-// fused multiply-adds (__fmaf_rn: explicit, so --fmad=false does not change them). Every sum: per lane in element
-// order, then a fixed
-// xor-butterfly over the group's 8 lanes (IEEE add commutes, so the 8 lanes hold the same bits): deterministic, but
-// NOT torch's order or division (owner's ruling: the format fixes decode, not encode; the trainer serves and the
-// exporter writes whatever this returns). imp: [mimp, 128] tiled over the groups (group g uses row g % mimp), or
-// none (= 1, and 1 * q == q).
+// comparing w / d up to the last ulp at an exact midpoint. Levels are never stored: each pass, the error and the
+// store re-derive them from |w| and the thresholds of the d they were rounded with. The search runs on |w|
+// (q w = lvl |w|, q q = lvl^2) with fused multiply-adds (__fmaf_rn: explicit, so --fmad=false does not change them).
+// Every sum: per lane in element order, then a fixed xor-butterfly over the group's lanes (IEEE add commutes, so
+// they hold the same bits): deterministic for a given LPG, but NOT torch's order or division (owner's ruling: the
+// format fixes decode, not encode; the trainer serves and the exporter writes whatever this returns). imp:
+// [mimp, 128] tiled over the groups (group g uses row g % mimp), or none (= 1, and 1 * q == q).
 
 __device__ __forceinline__ void ld4(const float *p, float (&v)[4]) {
   const float4 t = *reinterpret_cast<const float4 *>(p);
@@ -388,144 +391,177 @@ __device__ __forceinline__ void st4(__nv_bfloat16 *p, const float (&v)[4]) {
   *reinterpret_cast<uint2 *>(p) = t;
 }
 
-constexpr int kR15Lanes = 8;                  // lanes per 128-group
-constexpr int kR15Chunks = 128 / 4 / kR15Lanes;  // 4-weight chunks per lane (4)
-constexpr int kR15Per = 4 * kR15Chunks;          // weights per lane (16)
-
-__device__ __forceinline__ float group_sum(float v) {
+template <int LPG>
+__device__ __forceinline__ float group_sum(float v, uint32_t mask) {
 #pragma unroll
-  for (int m = kR15Lanes / 2; m > 0; m >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
+  for (int m = LPG / 2; m > 0; m >>= 1) v = __fadd_rn(v, __shfl_xor_sync(mask, v, m));
   return v;
 }
-__device__ __forceinline__ float group_max(float v) {
+template <int LPG>
+__device__ __forceinline__ float group_max(float v, uint32_t mask) {
 #pragma unroll
-  for (int m = kR15Lanes / 2; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
+  for (int m = LPG / 2; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(mask, v, m));
   return v;
+}
+
+struct R15Thr {  // the midpoint thresholds of one d
+  float t1, t2, t3, t4;
+  // branch-free (a ?: ladder compiles to branches here, 1.7x slower): t1 <= t2 <= t3 <= t4, so the count of
+  // thresholds below m, with the last one counting 2, is the level 0 / 1 / 2 / 3 / 5 -- exact small-integer adds
+  __device__ __forceinline__ float level(float m) const {
+    return ((m > t1 ? 1.0f : 0.0f) + (m > t2 ? 1.0f : 0.0f)) + ((m > t3 ? 1.0f : 0.0f) + (m > t4 ? 2.0f : 0.0f));
+  }
+};
+__device__ __forceinline__ R15Thr r15_thr(float d) {
+  R15Thr t;
+  t.t1 = __fmul_rn(0.5f, d);
+  t.t2 = __fmul_rn(1.5f, d);
+  t.t3 = __fmul_rn(2.5f, d);
+  t.t4 = __fmul_rn(4.0f, d);
+  return t;
 }
 
 // QD: write q (float32 [G, 128]) and d (float32 [G]); else write the values q * d in TOut.
-template <typename TIn, typename TOut, bool kWeighted, bool kQD>
+template <int LPG, typename TIn, typename TOut, bool kWeighted, bool kQD>
 __global__ void __launch_bounds__(256) r15_fused_kernel(const TIn *__restrict__ w, const float *__restrict__ imp,
-                                                        int64_t ngroups, int64_t mimp, int iters,
+                                                        int64_t ngroups, int64_t mimp, int iters, int starts,
                                                         float *__restrict__ q_out, float *__restrict__ d_out,
                                                         TOut *__restrict__ v_out) {
-  const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kR15Lanes;
-  const bool live = g < ngroups;  // dead lanes still shuffle (full-warp masks), never load / store
-  const int sub = threadIdx.x % kR15Lanes;
+  constexpr int kChunks = 128 / 4 / LPG;  // 4-weight chunks per lane
+  constexpr int kPer = 4 * kChunks;       // weights per lane
+  const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / LPG;
+  const uint32_t live = __ballot_sync(0xFFFFFFFFu, g < ngroups);  // the warp's lanes that hold a group
+  if (g >= ngroups) return;  // whole groups leave together; shuffles are masked to the group's own lanes
+  const int lane = threadIdx.x & 31;
+  const uint32_t gmask = LPG == 32 ? 0xFFFFFFFFu : (((1u << LPG) - 1u) << (lane & ~(LPG - 1)));
+  const int sub = threadIdx.x % LPG;
   const int64_t base = g * 128 + 4 * sub;
-  float x[kR15Per], im[kR15Per];
+  float x[kPer], im[kWeighted ? kPer : 1];
 #pragma unroll
-  for (int k = 0; k < kR15Chunks; ++k) {
-    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    if (live) {
-      ld4(w + base + 32 * k, t);
-      if (kWeighted) ld4(imp + (g % mimp) * 128 + 4 * sub + 32 * k, u);
-    }
+  for (int k = 0; k < kChunks; ++k) {
+    float t[4];
+    ld4(w + base + 4 * LPG * k, t);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      x[4 * k + j] = t[j];
-      im[4 * k + j] = u[j];
+    for (int j = 0; j < 4; ++j) x[4 * k + j] = t[j];
+    if (kWeighted) {
+      ld4(imp + (g % mimp) * 128 + 4 * sub + 4 * LPG * k, t);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) im[kWeighted ? 4 * k + j : 0] = t[j];
     }
   }
-  // the search runs on magnitudes: q w = lvl |w| and q q = lvl lvl, so only the level depends on d; the sign is
-  // applied to the kept levels at the store.
+  // the search runs on magnitudes: q w = lvl |w| and q q = lvl lvl; the sign is applied at the store.
   uint32_t neg = 0;
   float amax = 0.0f;
 #pragma unroll
-  for (int i = 0; i < kR15Per; ++i) {
+  for (int i = 0; i < kPer; ++i) {
     neg |= (x[i] < 0.0f ? 1u : 0u) << i;
     x[i] = fabsf(x[i]);
     amax = fmaxf(amax, x[i]);
   }
-  amax = group_max(amax);
+  amax = group_max<LPG>(amax, gmask);
   const float tiny = 1.17549435082228750797e-38f;  // torch.finfo(float32).tiny
-  float bl[kR15Per], bd = 0.0f, be = 0.0f;
-  float l[kR15Per];
+  float bdq = 0.0f, bd = 0.0f, be = 0.0f;  // the kept start: d its q was rounded with, its fp16 d, its error
+  bool have = false;
 #pragma unroll 1
   for (int s = 0; s < 3; ++s) {
+    if (!((starts >> s) & 1)) continue;
     const float s0 = s == 0 ? 1.0f : s == 1 ? 0.9f : 0.8f;  // ternary.GRID_STARTS
     float d = fmaxf(__fdiv_rn(__fmul_rn(amax, s0), 5.0f), tiny);
+    float dq = d;
 #pragma unroll 1
     for (int it = 0; it <= iters; ++it) {
-      const float t1 = __fmul_rn(0.5f, d), t2 = __fmul_rn(1.5f, d), t3 = __fmul_rn(2.5f, d), t4 = __fmul_rn(4.0f, d);
+      const R15Thr th = r15_thr(d);
       float num = 0.0f, den = 0.0f;
 #pragma unroll
-      for (int i = 0; i < kR15Per; ++i) {
-        const float m = x[i];
-        l[i] = m <= t1 ? 0.0f : m <= t2 ? 1.0f : m <= t3 ? 2.0f : m <= t4 ? 3.0f : 5.0f;
-        const float il = kWeighted ? __fmul_rn(im[i], l[i]) : l[i];
-        num = __fmaf_rn(il, m, num);
-        den = __fmaf_rn(il, l[i], den);
+      for (int i = 0; i < kPer; ++i) {
+        const float l = th.level(x[i]);
+        const float il = kWeighted ? __fmul_rn(im[kWeighted ? i : 0], l) : l;
+        num = __fmaf_rn(il, x[i], num);
+        den = __fmaf_rn(il, l, den);
       }
-      num = group_sum(num);
-      den = group_sum(den);
-      d = fmaxf(__fdiv_rn(num, fmaxf(den, tiny)), tiny);
+      num = group_sum<LPG>(num, gmask);
+      den = group_sum<LPG>(den, gmask);
+      const float dn = fmaxf(__fdiv_rn(num, fmaxf(den, tiny)), tiny);
+      dq = d;
+      const bool fixed = dn == d;  // group-uniform: every lane of the group holds the same bits
+      d = dn;
+      // warp-uniform exit: a group whose d is fixed repeats the same pass bit for bit, so it may keep going until
+      // every group of the warp is fixed (a per-group exit splits the warp into serialised paths: slower)
+      if (__all_sync(live, fixed)) break;
     }
     d = __half2float(__float2half_rn(d));
+    const R15Thr th = r15_thr(dq);
     float e = 0.0f;
 #pragma unroll
-    for (int i = 0; i < kR15Per; ++i) {
-      if (d == 0.0f) l[i] = 0.0f;
-      const float t = __fmaf_rn(l[i], d, -x[i]);
-      e = kWeighted ? __fmaf_rn(__fmul_rn(im[i], t), t, e) : __fmaf_rn(t, t, e);
+    for (int i = 0; i < kPer; ++i) {
+      const float l = d == 0.0f ? 0.0f : th.level(x[i]);
+      const float t = __fmaf_rn(l, d, -x[i]);
+      e = kWeighted ? __fmaf_rn(__fmul_rn(im[kWeighted ? i : 0], t), t, e) : __fmaf_rn(t, t, e);
     }
-    e = group_sum(e);
-    if (s == 0 || e < be) {
+    e = group_sum<LPG>(e, gmask);
+    if (!have || e < be) {
+      have = true;
       be = e;
       bd = d;
-#pragma unroll
-      for (int i = 0; i < kR15Per; ++i) bl[i] = l[i];
+      bdq = dq;
     }
   }
-  if (!live) return;
+  const R15Thr th = r15_thr(bdq);
 #pragma unroll
-  for (int k = 0; k < kR15Chunks; ++k) {
+  for (int k = 0; k < kChunks; ++k) {
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int i = 4 * k + j;
-      const float qi = (neg >> i) & 1u ? -bl[i] : bl[i];
+      const float l = bd == 0.0f ? 0.0f : th.level(x[i]);
+      const float qi = (neg >> i) & 1u ? -l : l;
       v[j] = kQD ? qi : __fmul_rn(qi, bd);
     }
-    if (kQD) st4(q_out + base + 32 * k, v);
-    else st4(v_out + base + 32 * k, v);
+    if (kQD) st4(q_out + base + 4 * LPG * k, v);
+    else st4(v_out + base + 4 * LPG * k, v);
   }
   if (kQD && sub == 0) d_out[g] = bd;
 }
 
-template <typename TIn, typename TOut>
-static cudaError_t r15_fused_dispatch(const void *w, const float *imp, int64_t ngroups, int64_t mimp, int iters,
-                                      float *q, float *d, void *v, cudaStream_t s) {
-  const unsigned blocks = static_cast<unsigned>((ngroups + 256 / kR15Lanes - 1) / (256 / kR15Lanes));
+template <int LPG, typename TIn, typename TOut, bool kQD>
+static cudaError_t r15_launch(const void *w, const float *imp, int64_t ngroups, int64_t mimp, int iters, int starts,
+                              float *q, float *d, void *v, cudaStream_t s) {
+  const unsigned blocks = static_cast<unsigned>((ngroups + 256 / LPG - 1) / (256 / LPG));
   const TIn *wi = static_cast<const TIn *>(w);
   TOut *vo = static_cast<TOut *>(v);
-  if (imp) {
-    if (q) r15_fused_kernel<TIn, TOut, true, true><<<blocks, 256, 0, s>>>(wi, imp, ngroups, mimp, iters, q, d, vo);
-    else r15_fused_kernel<TIn, TOut, true, false><<<blocks, 256, 0, s>>>(wi, imp, ngroups, mimp, iters, q, d, vo);
-  } else {
-    if (q) r15_fused_kernel<TIn, TOut, false, true><<<blocks, 256, 0, s>>>(wi, imp, ngroups, 1, iters, q, d, vo);
-    else r15_fused_kernel<TIn, TOut, false, false><<<blocks, 256, 0, s>>>(wi, imp, ngroups, 1, iters, q, d, vo);
-  }
+  if (imp) r15_fused_kernel<LPG, TIn, TOut, true, kQD><<<blocks, 256, 0, s>>>(wi, imp, ngroups, mimp, iters, starts, q, d, vo);
+  else r15_fused_kernel<LPG, TIn, TOut, false, kQD><<<blocks, 256, 0, s>>>(wi, imp, ngroups, 1, iters, starts, q, d, vo);
   return cudaGetLastError();
 }
 
-template <typename TIn>
-static cudaError_t r15_fused_out(int out_dt, const void *w, const float *imp, int64_t ngroups, int64_t mimp,
-                                 int iters, float *q, float *d, void *v, cudaStream_t s) {
+template <int LPG, typename TIn>
+static cudaError_t r15_fused_in(int out_dt, const void *w, const float *imp, int64_t ngroups, int64_t mimp, int iters,
+                                int starts, float *q, float *d, void *v, cudaStream_t s) {
+  if (q) return r15_launch<LPG, TIn, float, true>(w, imp, ngroups, mimp, iters, starts, q, d, v, s);
   switch (out_dt) {
-    case kDtF16: return r15_fused_dispatch<TIn, __half>(w, imp, ngroups, mimp, iters, q, d, v, s);
-    case kDtBF16: return r15_fused_dispatch<TIn, __nv_bfloat16>(w, imp, ngroups, mimp, iters, q, d, v, s);
-    default: return r15_fused_dispatch<TIn, float>(w, imp, ngroups, mimp, iters, q, d, v, s);
+    case kDtF16: return r15_launch<LPG, TIn, __half, false>(w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+    case kDtBF16: return r15_launch<LPG, TIn, __nv_bfloat16, false>(w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+    default: return r15_launch<LPG, TIn, float, false>(w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+  }
+}
+
+template <int LPG>
+static cudaError_t r15_fused_lpg(int in_dt, int out_dt, const void *w, const float *imp, int64_t ngroups,
+                                 int64_t mimp, int iters, int starts, float *q, float *d, void *v, cudaStream_t s) {
+  switch (in_dt) {
+    case kDtF16: return r15_fused_in<LPG, __half>(out_dt, w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+    case kDtBF16: return r15_fused_in<LPG, __nv_bfloat16>(out_dt, w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+    default: return r15_fused_in<LPG, float>(out_dt, w, imp, ngroups, mimp, iters, starts, q, d, v, s);
   }
 }
 
 cudaError_t launch_r15_fused(int in_dt, int out_dt, const void *w, const float *imp, int64_t ngroups, int64_t mimp,
-                             int iters, float *q, float *d, void *v, cudaStream_t s) {
+                             int iters, int starts, int lpg, float *q, float *d, void *v, cudaStream_t s) {
   if (ngroups == 0) return cudaSuccess;
-  switch (in_dt) {
-    case kDtF16: return r15_fused_out<__half>(out_dt, w, imp, ngroups, mimp, iters, q, d, v, s);
-    case kDtBF16: return r15_fused_out<__nv_bfloat16>(out_dt, w, imp, ngroups, mimp, iters, q, d, v, s);
-    default: return r15_fused_out<float>(out_dt, w, imp, ngroups, mimp, iters, q, d, v, s);
+  switch (lpg) {
+    case 4: return r15_fused_lpg<4>(in_dt, out_dt, w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+    case 16: return r15_fused_lpg<16>(in_dt, out_dt, w, imp, ngroups, mimp, iters, starts, q, d, v, s);
+    default: return r15_fused_lpg<8>(in_dt, out_dt, w, imp, ngroups, mimp, iters, starts, q, d, v, s);
   }
 }
 

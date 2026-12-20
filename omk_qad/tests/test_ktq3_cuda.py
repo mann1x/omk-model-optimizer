@@ -161,6 +161,75 @@ def test_fused_r15_dtypes_and_ready_shapes():
     kc.r15_valid(*kc.table_quant_r15(xs, None, 4, True))
 
 
+def test_fused_r15_lanes_per_group_and_starts_mask():
+    """Lanes per group 4 / 16 and the starts mask: valid, deterministic, within the acceptance.
+
+    lpg 4 / 16 sum in another order (other bits); a starts subset is a valid result no better than all three.
+    """
+    g = torch.Generator(device=DEV).manual_seed(9)
+    x = torch.randn(256, 2560, generator=g, device=DEV) * 0.02
+    r = clamped_importance(torch.rand(2560, generator=g, device=DEV) ** 4, 256, 2560, DEV)
+    q0, d0 = _table_quant_torch(x, "r15", r, 4, True)
+    for lpg in (4, 16):
+        cmp = kc.R15Compare()
+        q1, d1 = kc.table_quant_r15(x, r, 4, True, lpg=lpg)
+        kc.r15_valid(q1, d1)
+        q2, d2 = kc.table_quant_r15(x, r, 4, True, lpg=lpg)
+        assert torch.equal(q1, q2) and torch.equal(d1, d2)
+        cmp.add(x, r, q0, d0, q1, d1)
+        _check(cmp.report())
+    q7, d7 = kc.table_quant_r15(x, r, 4, True)
+    e7 = kc.r15_group_err(x, r, q7, d7)
+    for m in (1, 2, 4, 3, 5, 6):
+        qm, dm = kc.table_quant_r15(x, r, 4, True, starts=m)
+        kc.r15_valid(qm, dm)
+        assert (kc.r15_group_err(x, r, qm, dm) >= e7 * (1 - 1e-6)).all()
+
+
+def _ref_kernel(commit: str = "0abb90122"):
+    """The r15 kernel as committed at ``commit`` (built from ``git show``), or None without git / that commit."""
+    import subprocess
+
+    from omk_qad.tests.test_qad_cpu import WORK
+
+    repo = Path(__file__).resolve().parents[2]
+    out = WORK / f"ktq3_ref_{commit}"
+    out.mkdir(parents=True, exist_ok=True)
+    for f in ("ktq3.cu", "ktq3.cpp", "ktq3_launch.h"):
+        r = subprocess.run(["git", "-C", str(repo), "show", f"{commit}:omk_qad/kernels/ktq3/{f}"], capture_output=True,
+                           check=False)
+        if r.returncode:
+            return None
+        if not (out / f).exists() or (out / f).read_bytes() != r.stdout:
+            (out / f).write_bytes(r.stdout)
+    return kc._build(f"omk_ktq3_r15_ref_{commit}", out)
+
+
+def test_fused_r15_early_exit_is_exact():
+    """The early exit (d fixed point) and the branch-free level change no bit: == the 0abb90122 kernel (all passes)."""
+    ref = _ref_kernel()
+    if ref is None:
+        pytest.skip("no git checkout with 0abb90122")
+    cur = kc._ext()
+    g = torch.Generator(device=DEV).manual_seed(10)
+    xs = [torch.randn(300, 2560, generator=g, device=DEV) * 0.02]
+    files = sorted(SEEDS.glob("layer_0[0-1].*.pt")) if SEEDS.is_dir() else []
+    for f in files:
+        w = torch.load(f, map_location="cpu", weights_only=False)["latent"]
+        xs.append(w.reshape(-1, w.shape[-1]).to(DEV))
+    for x in xs:
+        rows, n = x.shape
+        for ready in (None, kc.seed_importance(n, rows, DEV)):
+            imp = kc._tiled_importance(ready, rows, n // G, DEV)
+            for iters in (0, 4, 8):
+                q0, d0 = ref.r15_fused(x, imp, iters, True, torch.float32)
+                q1, d1 = cur.r15_fused(x, imp, iters, True, torch.float32, 7, 8)
+                assert torch.equal(q0, q1) and torch.equal(d0.view(torch.int32), d1.view(torch.int32))
+                v0 = ref.r15_fused(x, imp, iters, False, torch.bfloat16)[0]
+                assert torch.equal(v0.view(torch.int16), cur.r15_fused(x, imp, iters, False, torch.bfloat16, 7, 8)[0]
+                                   .view(torch.int16))
+
+
 def test_grid_quant_env_switch(monkeypatch):
     """OMK_QAD_GRID_KERNEL=1 routes grid_quant(table r15) on CUDA through the fused kernel, same contract."""
     x = torch.randn(32, 512, device=DEV)

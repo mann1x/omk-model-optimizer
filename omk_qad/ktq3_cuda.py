@@ -27,20 +27,24 @@ BYTES = {"KTQ3_0": 54, "PTQ1_0": 28, "Q4_0": 72, "KTQ3A": 56}
 _TINY = torch.finfo(torch.float32).tiny
 
 
+def _build(name: str, src: Path):
+    """Build / load the ktq3 extension ``name`` from ``src`` (ktq3.cpp + ktq3.cu + ktq3_launch.h)."""
+    from modelopt.torch.utils.cpp_extension import load_cpp_extension
+
+    return load_cpp_extension(
+        name=name,
+        sources=[src / "ktq3.cpp", src / "ktq3.cu"],
+        cuda_version_specifiers=">=11.8",
+        fail_msg="omk_qad KTQ3_0 CUDA kernels are unavailable.",
+        extra_cuda_cflags=["-O3", "--fmad=false"],
+        raise_if_failed=True,
+    )
+
+
 def _ext():
     """The CUDA extension (built on first use); raises if it cannot be built."""
     if not hasattr(_ext, "mod"):
-        from modelopt.torch.utils.cpp_extension import load_cpp_extension
-
-        here = Path(__file__).parent / "kernels" / "ktq3"
-        _ext.mod = load_cpp_extension(
-            name="omk_cuda_ext_ktq3_fused",
-            sources=[here / "ktq3.cpp", here / "ktq3.cu"],
-            cuda_version_specifiers=">=11.8",
-            fail_msg="omk_qad KTQ3_0 CUDA kernels are unavailable.",
-            extra_cuda_cflags=["-O3", "--fmad=false"],
-            raise_if_failed=True,
-        )
+        _ext.mod = _build("omk_cuda_ext_ktq3_fused2", Path(__file__).parent / "kernels" / "ktq3")
     return _ext.mod
 
 
@@ -71,8 +75,10 @@ class TorchFused:
     """
 
     @staticmethod
-    def r15_fused(w, imp, iters, want_qd, out_dtype):
+    def r15_fused(w, imp, iters, want_qd, out_dtype, starts=7, lpg=8):
         """(q, d) or (values in ``out_dtype``, empty) of w [rows, n] with imp [M, 128] tiled (empty = unweighted)."""
+        if starts != 7:
+            raise NotImplementedError("TorchFused: all three GRID_STARTS only")
         from .ternary import G, _table_quant_torch
 
         rows, n = w.shape
@@ -110,8 +116,11 @@ def _tiled_importance(ready: torch.Tensor | None, rows: int, ng: int, dev) -> to
     return r if r.data_ptr() % 16 == 0 else r.clone()
 
 
+R15_LPG = 8  # lanes per 128-group of the r15 kernel (the sum order, so the bits, depend on it; see ktq3.cu)
+
+
 def table_quant_r15(x: torch.Tensor, ready: torch.Tensor | None, iters: int, return_qd: bool, ext=None,
-                    out_dtype: torch.dtype = torch.float32):
+                    out_dtype: torch.dtype = torch.float32, starts: int = 7, lpg: int | None = None):
     """``ternary._table_quant(x, "r15", ready, iters, return_qd)`` in ONE CUDA kernel (``r15_fused`` of ktq3.cu).
 
     The same search (3 starts x ``iters`` + 1 alternations, fp16 d, the lowest weighted error kept) and the same
@@ -120,7 +129,9 @@ def table_quant_r15(x: torch.Tensor, ready: torch.Tensor | None, iters: int, ret
     float32 / float16 / bfloat16 (read as is, no float32 copy). Deterministic; the sums run in the kernel's own fixed
     order, so the bits may differ from the torch path's (owner's ruling: the format fixes decode, not encode) -- the
     per-group error is checked against it in ``tests/test_ktq3_cuda.py``.
-    ``ext``: the kernel provider (default the CUDA extension; :class:`TorchFused` = the torch path).
+    ``ext``: the kernel provider (default the CUDA extension; :class:`TorchFused` = the torch path). ``starts``: bit
+    mask of the ``GRID_STARTS`` searched (7 = all three, the contract; others are for measurements only). ``lpg``:
+    lanes per group (default :data:`R15_LPG`).
     """
     from .ternary import G
 
@@ -135,7 +146,7 @@ def table_quant_r15(x: torch.Tensor, ready: torch.Tensor | None, iters: int, ret
     if w.is_cuda and w.data_ptr() % 16:
         w = w.clone()
     imp = _tiled_importance(ready, rows, n // G, w.device)
-    a, b = ext.r15_fused(w, imp, int(iters), bool(return_qd), out_dtype)
+    a, b = ext.r15_fused(w, imp, int(iters), bool(return_qd), out_dtype, int(starts), int(lpg or R15_LPG))
     return (a, b) if return_qd else a
 
 
@@ -370,6 +381,136 @@ def r15_sweep(seeds: Path, iters: int = 4, files: int = 0, bench_only: bool = Fa
     return out
 
 
+def _seed_tensors(seeds: Path, files: int = 0):
+    """(name, fp16 CUDA latent [rows, n]) of every seed file (key "latent", reshaped [-1, last])."""
+    paths = sorted(seeds.glob("*.pt"))
+    for f in paths[:files] if files else paths:
+        lat = torch.load(f, map_location="cpu", weights_only=False)["latent"]
+        yield f.stem, lat.reshape(-1, lat.shape[-1]).to("cuda")
+
+
+def r15_identity(seeds: Path, ref_src: Path, iters: int = 4, files: int = 0) -> dict:
+    """Bit-identity of the current kernel (lpg 8, all starts) with a reference build of ktq3 sources ``ref_src``.
+
+    The reference's binding is the 0abb90122 one: ``r15_fused(w, imp, iters, want_qd, out_dtype)``. Compares (q, d)
+    and the fp16 values, plain and weighted, on every seed tensor.
+    """
+    ref = _build("omk_ktq3_r15_ref", ref_src)
+    cur = _ext()
+    out = {"tensors": 0, "weights": 0, "mismatching_tensors": []}
+    for name, x in _seed_tensors(seeds, files):
+        out["tensors"] += 1
+        out["weights"] += x.numel()
+        rows, n = x.shape
+        for kind in ("plain", "weighted"):
+            ready = None if kind == "plain" else seed_importance(n, rows, x.device)
+            imp = _tiled_importance(ready, rows, n // 128, x.device)
+            q0, d0 = ref.r15_fused(x, imp, iters, True, torch.float32)
+            q1, d1 = cur.r15_fused(x, imp, iters, True, torch.float32, 7, 8)
+            v0 = ref.r15_fused(x, imp, iters, False, torch.float16)[0]
+            v1 = cur.r15_fused(x, imp, iters, False, torch.float16, 7, 8)[0]
+            same = (torch.equal(q0.view(torch.int32), q1.view(torch.int32))
+                    and torch.equal(d0.view(torch.int32), d1.view(torch.int32))
+                    and torch.equal(v0.view(torch.int16), v1.view(torch.int16)))
+            if not same:
+                out["mismatching_tensors"].append(f"{name}:{kind}")
+    out["bit_identical"] = not out["mismatching_tensors"]
+    return out
+
+
+STARTS = {1: "1.0", 2: "0.9", 4: "0.8"}
+
+
+def r15_starts(seeds: Path, iters: int = 4, files: int = 0) -> dict:
+    """Which GRID_STARTS win, and the acceptance (vs torch) of every proper subset of them, plain and weighted.
+
+    Winner of a group = the first start whose single-start result equals the 3-start result (the kernel keeps the
+    first start of lowest error). Subsets are run with the kernel's ``starts`` mask.
+    """
+    from .ternary import _table_quant_torch
+
+    masks = (7, 3, 5, 6, 1, 2, 4)
+    out = {}
+    for kind in ("plain", "weighted"):
+        wins = dict.fromkeys(STARTS.values(), 0)
+        cmp = {m: R15Compare() for m in masks}
+        for _, x in _seed_tensors(seeds, files):
+            rows, n = x.shape
+            ready = None if kind == "plain" else seed_importance(n, rows, x.device)
+            qt, dt = _table_quant_torch(x, "r15", ready, iters, True)
+            res = {m: table_quant_r15(x, ready, iters, True, starts=m) for m in masks}
+            q7, d7 = res[7]
+            left = torch.ones_like(d7, dtype=torch.bool)
+            for bit, label in STARTS.items():
+                qs, ds = res[bit]
+                hit = left & (qs == q7).all(-1) & (ds == d7)
+                wins[label] += int(hit.sum())
+                left &= ~hit
+            assert not left.any(), "a group's result is no single start's"
+            xf = x.float()
+            for m in masks:
+                cmp[m].add(xf, ready, qt, dt, *res[m])
+            del res, qt, dt
+        out[kind] = {"winner_groups": wins,
+                     "subsets": {"+".join(v for b, v in STARTS.items() if m & b): cmp[m].report() for m in masks}}
+    return out
+
+
+def r15_bench(seeds: Path, iters: int = 4, lpgs=(8,), files: int = 0, reps: int = 5,
+              ref_src: Path | None = None) -> dict:
+    """Kernel seconds for one pass over the seed tensors per lanes-per-group, with the memory floor.
+
+    Per tensor and mode: the least of ``reps`` CUDA-event timed calls after a warm-up; summed over the tensors.
+    Memory floor = (latent bytes + output bytes [+ the importance tile]) / the measured streaming-read bandwidth.
+    ``ref_src``: also time a reference build of the ktq3 sources (0abb90122 binding), as config "ref".
+    """
+    dev = torch.device("cuda")
+    ext = _ext()
+    ref = _build("omk_ktq3_r15_ref", ref_src) if ref_src else None
+    cfgs = [*lpgs, "ref"] if ref else list(lpgs)
+    sink = torch.zeros(4, dtype=torch.int32, device=dev)
+    big = torch.empty(512 * 2**20, dtype=torch.uint8, device=dev)
+    roof = big.numel() / min(_time(lambda: ext.read_bw(big, sink), 30) for _ in range(3))
+    big = None
+    modes = [(k, qd) for k in ("plain", "weighted") for qd in (True, False)]
+    secs = {f"lpg{lpg}:{k}:{'qd' if qd else 'values'}": 0.0 for lpg in cfgs for k, qd in modes}
+    floor = {f"{k}:{'qd' if qd else 'values'}": 0.0 for k, qd in modes}
+    weights = 0
+    for _, x in _seed_tensors(seeds, files):
+        rows, n = x.shape
+        weights += x.numel()
+        for kind, qd in modes:
+            ready = None if kind == "plain" else seed_importance(n, rows, dev)
+            imp = _tiled_importance(ready, rows, n // 128, dev)
+            nbytes = x.numel() * x.element_size() + imp.numel() * 4
+            nbytes += x.numel() * 4 + rows * (n // 128) * 4 if qd else x.numel() * x.element_size()
+            floor[f"{kind}:{'qd' if qd else 'values'}"] += nbytes / roof
+            for lpg in cfgs:
+                def call(lpg=lpg, imp=imp, qd=qd):
+                    if lpg == "ref":
+                        return ref.r15_fused(x, imp, iters, qd, x.dtype)
+                    return ext.r15_fused(x, imp, iters, qd, x.dtype, 7, lpg)
+
+                call()
+                t = []
+                for _ in range(reps):
+                    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    e0.record()
+                    call()
+                    e1.record()
+                    e1.synchronize()
+                    t.append(e0.elapsed_time(e1) / 1e3)
+                secs[f"lpg{lpg}:{kind}:{'qd' if qd else 'values'}"] += min(t)
+    out = {"device": torch.cuda.get_device_name(dev), "read_roofline_gbs": round(roof / 1e9, 1), "weights": weights,
+           "iters": iters, "floor_s": {k: round(v, 4) for k, v in floor.items()}, "configs": {}}
+    for key, v in secs.items():
+        lpg, kind, mode = key.split(":")
+        fl = floor[f"{kind}:{mode}"]
+        out["configs"][key] = {"s": round(v, 4), "gw_s": round(weights / v / 1e9, 1),
+                               "pct_of_floor_speed": round(100 * fl / v, 1)}
+    return out
+
+
 def main(argv=None) -> None:
     """``python -m omk_qad.ktq3_cuda bench [--shapes RxK,...] [--json OUT]``."""
     import argparse
@@ -388,7 +529,33 @@ def main(argv=None) -> None:
     r.add_argument("--files", type=int, default=0, help="first N files only (0 = all)")
     r.add_argument("--bench-only", action="store_true")
     r.add_argument("--json", default="")
+    ri = sub.add_parser("r15-identity", help="bit-identity of the kernel with a reference build (e.g. 0abb90122)")
+    ri.add_argument("--seeds", required=True)
+    ri.add_argument("--ref-src", required=True, help="dir with the reference ktq3.cpp / ktq3.cu / ktq3_launch.h")
+    rs = sub.add_parser("r15-starts", help="GRID_STARTS winner histogram + acceptance of every subset of starts")
+    rs.add_argument("--seeds", required=True)
+    rb = sub.add_parser("r15-bench", help="kernel s per pass over the seeds per lanes-per-group, vs memory floor")
+    rb.add_argument("--seeds", required=True)
+    rb.add_argument("--lpg", default="4,8,16")
+    rb.add_argument("--reps", type=int, default=5)
+    rb.add_argument("--ref-src", default="", help="also time a reference build of the ktq3 sources (config lpgref)")
+    for x in (ri, rs, rb):
+        x.add_argument("--iters", type=int, default=4)
+        x.add_argument("--files", type=int, default=0)
+        x.add_argument("--json", default="")
     a = ap.parse_args(argv)
+    if a.cmd in ("r15-identity", "r15-starts", "r15-bench"):
+        if a.cmd == "r15-identity":
+            res = r15_identity(Path(a.seeds), Path(a.ref_src), a.iters, a.files)
+        elif a.cmd == "r15-starts":
+            res = r15_starts(Path(a.seeds), a.iters, a.files)
+        else:
+            res = r15_bench(Path(a.seeds), a.iters, tuple(int(v) for v in a.lpg.split(",")), a.files, a.reps,
+                            Path(a.ref_src) if a.ref_src else None)
+        print(json.dumps(res, indent=1))
+        if a.json:
+            Path(a.json).write_text(json.dumps(res, indent=1))
+        return
     if a.cmd == "r15":
         res = r15_sweep(Path(a.seeds), a.iters, a.files, a.bench_only)
         print(json.dumps(res, indent=1))
