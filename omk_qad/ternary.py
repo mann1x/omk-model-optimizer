@@ -35,6 +35,7 @@ the stored fp16 number, so ``decode(encode(x))`` is exactly what the GGUF holds.
 from __future__ import annotations
 
 import math
+import os
 import struct
 from typing import TYPE_CHECKING
 
@@ -170,6 +171,12 @@ def _table_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters:
     """
     if table not in GRID_TABLES:
         raise ValueError(f"grid table {table!r}: one of {sorted(GRID_TABLES)}")
+    if table == "r15" and x.is_cuda and os.environ.get("OMK_QAD_GRID_KERNEL", "0") == "1":
+        from .ktq3_cuda import (
+            table_quant_r15,  # bm-934: the rounding step fused, the same bits (test_ktq3_cuda)
+        )
+
+        return table_quant_r15(x, ready, iters, return_qd)
     rows, n = x.shape
     w = x.detach().float().reshape(rows, n // G, G)
     lv = torch.tensor(GRID_TABLES[table], dtype=torch.float32, device=w.device)
@@ -627,9 +634,13 @@ def model_block(widths) -> int:
 
 
 def register_gguf_types(gguf) -> None:
-    """Add PQ2_0 (142) / PTQ1_0 (143) to gguf-py's type enum and size table, in-process (idempotent)."""
+    """Add PQ2_0 (142) / PTQ1_0 (143) / KTQ3_0 (151, provisional) to gguf-py's type enum and size table (idempotent)."""
+    from .ktq3_codec import BLOCK_BYTES as KTQ3_BYTES
+    from .ktq3_codec import TYPE_ID_TBD
+
     qt = gguf.GGMLQuantizationType
-    for name, val in TYPES.items():
+    sizes = {**BLOCK_BYTES, "KTQ3_0": KTQ3_BYTES}
+    for name, val in {**TYPES, "KTQ3_0": TYPE_ID_TBD}.items():
         if val in qt._value2member_map_:
             continue
         member = int.__new__(qt, val)
@@ -637,7 +648,7 @@ def register_gguf_types(gguf) -> None:
         qt._member_map_[name] = member
         qt._value2member_map_[val] = member
         qt._member_names_.append(name)
-        gguf.GGML_QUANT_SIZES[member] = (G, BLOCK_BYTES[name])
+        gguf.GGML_QUANT_SIZES[member] = (G, sizes[name])
 
 
 def main(argv=None) -> None:

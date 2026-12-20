@@ -414,7 +414,7 @@ def _check_type(t: str, llama_cpp: Path) -> str:
     return name
 
 
-TERNARY_TYPES = ("PQ2_0", "PTQ1_0")
+TERNARY_TYPES = ("PQ2_0", "PTQ1_0", "KTQ3_0")  # KTQ3_0 (bm-934): export-only, by --ternary-type with --grid-table r15
 
 
 def _check_ternary(tern: dict[str, str], shapes: dict, sizes: dict | None = None) -> int | None:
@@ -478,6 +478,8 @@ def retype_ternary(layout: dict, to: str) -> dict:
     for key in ("fixed", "overrides", "retyped"):
         if isinstance(out.get(key), dict):
             out[key] = {k: tern(v) for k, v in out[key].items()}
+    if to == "KTQ3_0" and str(out.get("ftype", "")).upper() in TERNARY_TYPES:  # bm-934: the file label follows
+        out["ftype"] = to
     return out
 
 

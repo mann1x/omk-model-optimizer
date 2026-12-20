@@ -950,6 +950,9 @@ def build_student(a, layout: dict):
         # bm-934 (owner 2026-12-19): an export of the SERVED weights in the model basis (--phase export --mode qad
         # --out-hf, recovery.export_dense -> Latent.served) is exact for a grid; a GGUF codec export is not (no codec).
         grid_export = a.phase == "export" and getattr(a, "mode", "") == "qad" and bool(getattr(a, "out_hf", ""))
+        # bm-934: the r15 grid HAS a codec now, KTQ3_0 (omk_qad.ktq3_codec): a GGUF export of it is exact
+        grid_export |= (a.phase == "export" and getattr(a, "ternary_type", "") == "KTQ3_0"
+                        and ctl.grid_table == "r15")
         if a.phase != "train" and not grid_export:
             raise SystemExit("--grid-levels / --grid-table is a training-only grid (no codec): --phase train, or "
                              "--phase export --mode qad --out-hf (served weights, model basis) only")
@@ -957,6 +960,8 @@ def build_student(a, layout: dict):
             + (f"the fixed table {a.grid_table} = +-{GRID_TABLES[a.grid_table]}" if ctl.grid_table else
                f"the symmetric grid {{-{ctl.grid_levels}..{ctl.grid_levels}}}")
             + " x d per 128-group (folded basis, importance-weighted least-squares d, fp16), not the ternary codec")
+    if any(t["type"] == "KTQ3_0" for t in layout["targets"].values()) and ctl.grid_table != "r15":
+        raise SystemExit("KTQ3_0 targets hold the r15 grid: pass --grid-table r15 (the student trained on it)")
     lc = Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"])  # the CLI wins over the layout's record
     if str(lc) != str(layout["llama_cpp"]):
         print(f"codec llama.cpp: {lc} (layout recorded {layout['llama_cpp']})", flush=True)
@@ -4294,8 +4299,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--file-type", default="",
                     help="export: general.file_type label (e.g. IQ2_XXS); default the layout's ftype")
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--ternary-type", default="", choices=("", "PQ2_0", "PTQ1_0"),
-                    help="export: every ternary target of the layout at this type (PQ2_0 <-> PTQ1_0, same trits)")
+    ap.add_argument("--ternary-type", default="", choices=("", "PQ2_0", "PTQ1_0", "KTQ3_0"),
+                    help="export: every ternary target of the layout at this type (PQ2_0 <-> PTQ1_0, same trits; "
+                    "KTQ3_0 = the bm-934 two-trit-plane GGUF type of a --grid-table r15 student, provisional ggml id "
+                    "151, omk_qad.ktq3_codec)")
     ap.add_argument("--export-device", default="",
                     help="--phase export: device of the row encoder; the student stays on --device. --device cpu "
                          "--export-device cuda:0 = partial GPU offload: weights in RAM as bf16 + mmap'd checkpoint, "

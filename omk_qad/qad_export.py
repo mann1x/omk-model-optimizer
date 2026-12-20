@@ -26,6 +26,7 @@ import torch
 from .fakequant import FLOAT_TYPES, TERNARY_TYPES, Codec
 from .gguf_export import _import_llama_cpp, converter_model_dir, vendor_hparams
 from .imatrix import mean_sq
+from .ktq3_codec import FILE_TYPE_TBD as _KTQ3_FILE_TYPE
 
 log = logging.getLogger("omk_qad.qad_export")
 
@@ -60,7 +61,8 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
 
     if t["mapping"] == "direct" and t["src"] in folded:
         lat = folded[t["src"]]
-        chunks = lat.payloads()[name]
+        # KTQ3_0 (bm-934): the grid serve's own codes and scales (a --grid-table r15 latent keeps no payload cache)
+        chunks = lat.grid_payloads()[name] if t["type"] == "KTQ3_0" else lat.payloads()[name]
         sizes = [rows.stop - rows.start if isinstance(rows, slice) else len(rows)
                  for seg in lat.segments if seg.gguf == name for rows, _, _ in seg.chunks]
         raw = np.concatenate([codec.to_bytes(t["type"], c, n) for c, n in zip(chunks, sizes, strict=True)])
@@ -142,6 +144,8 @@ def _prism_kv(writer, targets: dict, block: int, gdn_v_grouped: bool = False) ->
 # constants.py:5129-5131) and what Ternary-Bonsai-2-27B-{PQ2_0,PTQ1_0}.gguf carry (141 / 143; verified 2026-12-11).
 # Used only when the converter's gguf-py lacks the member; a gguf-py that knows the types wins (bm-905).
 TERNARY_FILE_TYPES = {"PQ2_0": 141, "PTQ1_0": 143}
+# bm-934 KTQ3_0: PROVISIONAL id (opencoti op-476: "use 151 provisionally"), TBD until the opencoti integration
+TERNARY_FILE_TYPES["KTQ3_0"] = _KTQ3_FILE_TYPE
 
 
 def stamp_file_type(conv, gguf, ftype: str) -> int:
@@ -493,7 +497,11 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
             wrong_type.append(f"{t.name}: {t.tensor_type.name} != plan {planned}")
         if t.name not in expected:
             continue
-        if t.tensor_type.name in TERNARY_TYPES:  # gguf-py has no decoder for these: ours (bit-exact, T1)
+        if t.tensor_type.name == "KTQ3_0":  # bm-934: the numpy reference codec
+            from .ktq3_codec import decode as ktq3_decode
+
+            values = ktq3_decode(np.asarray(t.data).reshape(-1, t.data.shape[-1]), int(t.shape[0]))
+        elif t.tensor_type.name in TERNARY_TYPES:  # gguf-py has no decoder for these: ours (bit-exact, T1)
             from .ternary import decode, unpack
 
             raw = np.asarray(t.data).reshape(-1, t.data.shape[-1])

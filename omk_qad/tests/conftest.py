@@ -88,6 +88,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_qwen4_kfac_ternary_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926 v2: K-FAC ternary seed -> QAD
     "test_qwen4_progressive_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926: grid phase -> --base-ckpt -> ternary
     "test_ktq3_r15_cpu.py": ("kfac", "ternary"),  # bm-934: KTQ3_0 r15 table grid (trainer serve == kfac_round R15)
+    "test_ktq3_codec_cpu.py": ("ternary", "ktq3"),  # bm-934: KTQ3_0 reference codec, golden vectors, export
+    "test_ktq3_cuda.py": ("kernels", "ternary", "ktq3"),  # bm-934: KTQ3_0 CUDA prototype + fused r15 rounding
     "test_prog_runner_cpu.py": ("qwen4",),  # bm-926 test 3 runner: drain / resume of every stage (stub commands)
     "test_block_test_cpu.py": ("qwen4", "ternary"),  # bm-926 test 3 block-wise: capture + arms, drain/resume
     "test_v3_stageb_runner_cpu.py": ("qwen4",),  # bm-926 v3 launcher: seed gate + stage B, drain/resume (stubs)
