@@ -223,8 +223,48 @@ def swap_tensor(src: Path, out: Path, tensor: str, qtype: int, raw: Path, raw_sh
     return rep
 
 
+def extract(donor: Path, tensor: str, raw: Path, say=print) -> dict:
+    """Write ``tensor``'s data bytes from ``donor`` (no re-quantization) to ``raw`` + ``raw.json`` (type, dims, sha)."""
+    part = raw.with_name(raw.name + ".partial")
+    if raw.exists() or part.exists():
+        raise SystemExit(f"GGUF_SWAPT_FAIL {raw} (or its .partial) exists: never overwritten")
+    lay = parse(donor)
+    t = next((t for t in lay["tensors"] if t["name"] == tensor), None)
+    if t is None:
+        raise SystemExit(f"GGUF_SWAPT_FAIL no tensor {tensor} in {donor}")
+    block, bsize = type_size(t["type"])
+    n = 1
+    for d in t["dims"]:
+        n *= d
+    nb = n // block * bsize
+    if nb > t["span"]:
+        raise SystemExit(f"GGUF_SWAPT_FAIL {tensor}: {nb} bytes > its span {t['span']} in {donor}")
+    h = hashlib.sha256()
+    with open(donor, "rb") as fi, open(part, "wb") as fo:
+        _copy(fi, fo, lay["data_start"] + t["offset"], nb, h)
+    if _sha(part) != h.hexdigest():
+        raise SystemExit(f"GGUF_SWAPT_FAIL {part} does not read back to the bytes copied")
+    part.replace(raw)
+    rep = {"donor": str(donor), "tensor": tensor, "type": t["type"], "dims": t["dims"], "bytes": nb,
+           "sha256": h.hexdigest(), "donor_sha256": _sha(donor)}
+    Path(str(raw) + ".json").write_text(json.dumps(rep, indent=1))
+    say(f"GGUF_SWAPT_EXTRACT {tensor} type {t['type']} dims {t['dims']} {nb} bytes sha {rep['sha256'][:12]}")
+    return rep
+
+
 def main(argv=None) -> None:
-    """CLI."""
+    """CLI (``extract DONOR.gguf RAW --tensor NAME`` writes a tensor's bytes for a later swap)."""
+    import sys
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "extract":
+        ex = argparse.ArgumentParser(prog="python -m omk_qad.gguf_swap_tensor extract")
+        ex.add_argument("donor", type=Path)
+        ex.add_argument("raw", type=Path)
+        ex.add_argument("--tensor", required=True)
+        e = ex.parse_args(argv[1:])
+        extract(e.donor, e.tensor, e.raw)
+        return
     ap = argparse.ArgumentParser(prog="python -m omk_qad.gguf_swap_tensor", description=__doc__.split("\n\n")[0])
     ap.add_argument("src", type=Path)
     ap.add_argument("out", type=Path)

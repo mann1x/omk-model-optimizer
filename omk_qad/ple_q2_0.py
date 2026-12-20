@@ -229,6 +229,92 @@ def rowmap(model_dir: Path, gguf_path: Path, rows: int = 4096, seed: int = 0, lo
     return rep
 
 
+def _decode_rows(fg, info: dict, rows: np.ndarray, gl) -> np.ndarray:
+    """float32 [len(rows), 128] of table rows ``rows`` of a GGUF tensor (any ternary or libggml type)."""
+    from .gguf_swap_tensor import type_size
+    from .ternary import TYPES, unpack
+
+    width = info["shape"][0]
+    tern = {v: k for k, v in TYPES.items()}
+    if info["type"] in tern:
+        from .ternary import BLOCK_BYTES as TB
+
+        rb = width // 128 * TB[tern[info["type"]]]
+    elif info["type"] in (0, 1, 30):
+        rb = width * (4 if info["type"] == 0 else 2)
+    else:
+        block, bsize = type_size(info["type"])
+        rb = width // block * bsize
+    raw = np.empty((len(rows), rb), dtype=np.uint8)
+    for j, r in enumerate(rows.tolist()):
+        fg.seek(info["offset"] + int(r) * rb)
+        raw[j] = np.frombuffer(fg.read(rb), dtype=np.uint8)
+    if info["type"] in tern:
+        t, d = unpack(tern[info["type"]], raw, width)
+        return (t.float().reshape(len(rows), width) * d.float().repeat_interleave(128, 1)).numpy()
+    if info["type"] == 0:
+        return raw.view(np.float32).copy()
+    if info["type"] == 1:
+        return raw.view(np.float16).astype(np.float32)
+    if info["type"] == 30:
+        return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    return gl.dequantize(info["type"], raw, width)
+
+
+def compare(model_dir: Path, ggufs: list[Path], llama_cpp: Path, per_shard: int = 64, seed: int = 0,
+            log=print) -> dict:
+    """Each GGUF's n-gram table against the BF16 checkpoint rows at the SAME index; returns {gguf: stats}.
+
+    Rows: both ends of the table and a random run in every shard. Stats: shape, per-row cosine, relative error,
+    least-squares gain of the decoded row onto the BF16 row (1 for an unscaled LS quantizer) and the cosine with the
+    NEIGHBOUR row (~0 unless the rows are permuted).
+    """
+    from safetensors import safe_open
+
+    from .ggml_lib import GGMLLib
+    from .ple_table import checkpoint_shards
+    from .ternary import gguf_tensor_index
+
+    (name, shards), = checkpoint_shards(model_dir).items()
+    gen = torch.Generator().manual_seed(seed)
+    xs, ids, base = [], [], 0
+    for si, (key, fname) in enumerate(shards):
+        with safe_open(str(Path(model_dir) / fname), "pt") as f:
+            sl = f.get_slice(key)
+            n = sl.get_shape()[0]
+            if si in (0, len(shards) - 1):  # the table's first and last rows
+                r0 = 0 if si == 0 else n - per_shard - 1
+            else:
+                r0 = int(torch.randint(0, n - per_shard - 1, (1,), generator=gen))
+            xs.append(sl[r0:r0 + per_shard + 1].float().numpy())
+            ids.append(np.arange(base + r0, base + r0 + per_shard + 1))
+            base += n
+    x, ids = np.concatenate(xs), np.concatenate(ids)
+    gl = GGMLLib(llama_cpp)
+    out = {}
+    for g in ggufs:
+        info = gguf_tensor_index(g)[0]["per_layer_token_embd.weight"]
+        rep = {"type": info["type"], "shape": info["shape"], "checkpoint_rows": base,
+               "shape_ok": info["shape"] == [x.shape[1], base]}
+        with open(g, "rb") as fg:
+            q = _decode_rows(fg, info, ids, gl)
+        live = np.abs(x).sum(1) > 0
+        dot, nx, nq = (q * x).sum(1), np.linalg.norm(x, axis=1), np.linalg.norm(q, axis=1)
+        cos = dot[live] / np.maximum(nx[live] * nq[live], 1e-30)
+        gain = dot[live] / np.maximum(nq[live] ** 2, 1e-30)
+        nb = (q[:-1] * x[1:]).sum(1) / np.maximum(nq[:-1] * nx[1:], 1e-30)
+        rep |= {"rows": len(ids), "zero_rows": int((~live).sum()),
+                "cos_min": float(cos.min()), "cos_mean": float(cos.mean()),
+                "rel_err": float(np.sqrt(((q - x) ** 2).sum() / (x ** 2).sum())),
+                "ls_gain_mean": float(gain.mean()), "ls_gain_p01_p99": [float(np.quantile(gain, .01)),
+                                                                        float(np.quantile(gain, .99))],
+                "neighbour_cos_abs_mean": float(np.abs(nb).mean()),
+                "first_last_ids": [int(ids[0]), int(ids[-1])]}
+        out[str(g)] = rep
+        log("PLE_Q2_COMPARE " + json.dumps({"gguf": Path(g).name, **rep}))
+    return out
+
+
 def main(argv=None) -> None:
     """CLI."""
     ap = argparse.ArgumentParser(prog="python -m omk_qad.ple_q2_0", description=__doc__.split("\n\n")[0])
@@ -244,8 +330,15 @@ def main(argv=None) -> None:
     m.add_argument("--model", type=Path, required=True)
     m.add_argument("--gguf", type=Path, required=True)
     m.add_argument("--rows", type=int, default=4096)
+    c = sub.add_parser("compare")
+    c.add_argument("--model", type=Path, required=True)
+    c.add_argument("--llama-cpp", type=Path, required=True)
+    c.add_argument("--per-shard", type=int, default=64)
+    c.add_argument("ggufs", type=Path, nargs="+")
     a = ap.parse_args(argv)
-    if a.cmd == "build":
+    if a.cmd == "compare":
+        compare(a.model, a.ggufs, a.llama_cpp, a.per_shard)
+    elif a.cmd == "build":
         build(a.model, a.out, a.ngq, a.llama_cpp, a.chunk)
     elif rowmap(a.model, a.gguf, a.rows)["mismatch"]:
         raise SystemExit(1)
