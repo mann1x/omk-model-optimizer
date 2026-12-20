@@ -22,6 +22,8 @@
 #                                      finished arms (complete map.json) are skipped, interrupted arms continue.
 #        bs2_ple_kfac_test.sh status
 #   ARMS="name=spec ..." overrides the arm list (@F = the factor file, "-" = no patch); OMNI= the omnimergekit tree
+#   PKT_CORES="a-b c-d ..." the cores of each GPU's map process (default 16-23 8-15 24-31 0-7; the iq4_nl arm's libggml
+#   encoder uses all of them). Every variable reaches the map process (NGRAM_GGML_LIB / NGRAM_GGML_THREADS: iq4_nl).
 #   HOST_GIB (default 48): host RAM budgeted per map process (the table alone is 38.1 GiB bf16 on the host); refused
 #   when MemAvailable < GPUs x HOST_GIB. NG_END lines report each process's measured peak (host_peak_gib).
 set -uo pipefail
@@ -32,7 +34,7 @@ OMK=$(cd "$(dirname "$0")/../../../.." && pwd); L=$V/ple_kfac_test.log; HOST_GIB
 ARMS=${ARMS:-"stock=- none=none q4=q4 tern=tern tern_fgm=tern+fisher=@F tern_fg4=tern+fisher=@F:0.01:g4
               q2_0=q2_0 q2_0_fgm=q2_0+fisher=@F q2_0s=q2_0s q2_0s_fgm=q2_0s+fisher=@F tern_cp=tern+cp
               q2_0s_cp=q2_0s+cp"}
-CORES=(16-23 8-15 24-31 0-7)
+read -r -a CORES <<< "${PKT_CORES:-16-23 8-15 24-31 0-7}"  # the map process cores per GPU (PKT_CORES="16-31": one GPU, 16)
 CTL=$V/ple_kfac_test.control
 say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$L"; }
 die() { say "PKT_FAIL $*"; exit 1; }
