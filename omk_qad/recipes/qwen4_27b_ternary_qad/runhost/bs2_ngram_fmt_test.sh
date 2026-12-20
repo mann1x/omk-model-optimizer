@@ -14,7 +14,7 @@
 #                  background command; it exits 0 on PKT_DONE / a drain, 1 otherwise.
 #                bs2_ngram_fmt_test.sh drain | status        (the bs2 side's verbs, over ssh)
 #   on bs2:      bs2_ngram_fmt_test.sh run GPU[,GPU]
-#                  refuses while an omk_qad.train process runs (the stage-B trainer) or a GPU has > 1 GiB in use; then
+#                  refuses while a process runs on its GPU (the stage-B trainer) or the GPU has > 1 GiB in use; then
 #                  the self-check on the GPU (ngram_table_quant.py --selfcheck: iq4_nl bytes = libggml = omk_qad.iq4's
 #                  port, values = ggml's to_float; ktq3 = omk_qad.ternary.grid_quant r15 bit for bit on the CPU, its GPU
 #                  values round-trip through omk_qad.ktq3_codec; the encoder speeds), then
@@ -87,9 +87,10 @@ echo $$ > "$PIDF"; rm -f "$V/ngram_fmt_test.control"
 [ ${#GL[@]} -le 2 ] || die "one or two GPUs"
 if [ ${#GL[@]} = 1 ]; then PKT_CORES=${PKT_CORES:-16-31}; else PKT_CORES=${PKT_CORES:-16-31 0-15}; fi
 read -r -a CL <<< "$PKT_CORES"
-ps -eo args | awk '/[o]mk_qad\.train/{f=1} END{exit !f}' && die "an omk_qad.train process runs (stage B?): not starting"
-for g in "${GL[@]}"; do
+for g in "${GL[@]}"; do  # a GPU the stage-B trainer (or anything) still holds: refuse
   used=$(CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --id="$g" --query-gpu=memory.used --format=csv,noheader,nounits)
+  apps=$(CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --id="$g" --query-compute-apps=pid --format=csv,noheader | tr -d ' ' | paste -sd,)
+  [ -z "$apps" ] || die "GPU $g runs processes $apps ($(for p in ${apps//,/ }; do ps -o args= -p "$p" | cut -c1-80; done | paste -sd'|'))"
   [ "${used:-99999}" -le 1024 ] || die "GPU $g has ${used} MiB in use"
 done
 grep -q 'def ktq3_rows' "$R/ngram_table_quant.py" 2>/dev/null || die "$R/ngram_table_quant.py lacks iq4_nl/ktq3 (OMNI=$OMNI)"
