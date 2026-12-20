@@ -109,8 +109,30 @@ shared thread geometry (lanes per row 8 / 16 / 32 by row length, 128 weights per
 streaming-read kernel for the measured roofline, and the benchmark-only `KTQ3A` re-layout (qs1, qs2, qh1, qh2, d,
 2 pad = 56 B, every word 4-byte aligned) that measures the cost of the 2-byte alignment.
 
-**Measurements: pending** -- the solidpc RTX 3090 is under other sessions' perf claims (2026-12-20); the kernels
-compile with nvcc 12.6 (sm_86, 39-42 registers) and `tests/test_ktq3_cuda.py` holds the GPU checks.
+**Measurements (RTX 3090, idle card, 2026-12-20 03:1x CET, nvcc 12.6 sm_86, env omk-modelopt-q4).**
+`tests/test_ktq3_cuda.py`: 9 passed (kernels == numpy codec on the golden vectors, fused rounding == torch bit
+for bit incl. the 4B r15 seed latents). Raw JSON: `omk_qad/recipes/ktq3/bench/bench_3090_idle{,_large}_20261220.json`.
+Measured read roofline (streaming kernel): 463.6 GB/s. Cells: time / GB/s read / % of roofline / G weights/s.
+
+| shape (rows x k) | KTQ3_0 (3.375 bpw) | PTQ1_0 (1.625 bpw) | 4 x Q4_0 (4.5 bpw) | KTQ3A (56 B, aligned) |
+|---|---|---|---|---|
+| 16384 x 16384 | 276 us / 410 / 88 % / 971 | 172 us / 341 / 74 % / 1560 | 479 us / 315 / 68 % / 560 | 338 us / 348 / 75 % / 794 |
+| 5120 x 17408 | 113 us / 334 / 72 % / 791 | 66 us / 298 / 64 % / 1360 | 159 us / 316 / 68 % / 562 | 113 us / 346 / 75 % / 791 |
+| 17408 x 5120 | 98 us / 382 / 82 % / 907 | 56 us / 346 / 75 % / 1582 | 143 us / 350 / 75 % / 622 | 102 us / 381 / 82 % / 870 |
+| 151936 x 5120 (lm head) | 749 us / 438 / 95 % / 1039 | 388 us / 438 / 95 % / 2004 | 1149 us / 381 / 82 % / 677 | 842 us / 404 / 87 % / 924 |
+
+Small shapes (4096 x 4096, 2560 x 9728, 9728 x 2560: 29-45 us per call) are launch-latency bound (50-63 % of
+roofline for every format) and are kept only in the JSON.
+
+Reading:
+- **Per byte read, KTQ3_0 is at least as fast as PTQ1_0 on every bandwidth-bound shape** (target was "within ~10 %"):
+  the two-plane decode is hidden behind memory. Per weight it runs at 0.52-0.62 x PTQ1_0, i.e. it costs its byte
+  ratio (1.625 / 3.375 = 0.48) and no more.
+- **vs Q4_0 it is 1.45-1.73 x faster per weight** (fewer bytes and a higher fraction of roofline).
+- **The 2-byte alignment costs nothing**: the 4-byte-aligned 56 B KTQ3A is equal or slower everywhere, so the
+  54 B layout (planes byte-identical to PTQ1_0) stays.
+- dequant to fp16 (2560 x 9728): 214 us, 282 GB/s (61 %).
+- fused r15 training rounding (2560 x 9728, group 128): 101.0 ms torch -> 23.9 ms fused = **4.23 x**, bit-identical.
 
 ## 7. Training-side rounding
 

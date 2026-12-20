@@ -1,0 +1,125 @@
+{
+ "device": "NVIDIA GeForce RTX 3090",
+ "read_roofline_gbs": 462.7,
+ "mmv": [
+  {
+   "rows": 4096,
+   "k": 4096,
+   "KTQ3_0": {
+    "us": 30.72,
+    "bytes": 7077888,
+    "gbs": 230.4,
+    "roof_pct": 49.8,
+    "gweights_s": 546.1
+   },
+   "PTQ1_0": {
+    "us": 28.67,
+    "bytes": 3670016,
+    "gbs": 128.0,
+    "roof_pct": 27.7,
+    "gweights_s": 585.1
+   },
+   "Q4_0": {
+    "us": 32.77,
+    "bytes": 9437184,
+    "gbs": 288.0,
+    "roof_pct": 62.2,
+    "gweights_s": 512.0
+   },
+   "KTQ3A": {
+    "us": 29.7,
+    "bytes": 7340032,
+    "gbs": 247.2,
+    "roof_pct": 53.4,
+    "gweights_s": 565.0
+   },
+   "ktq3_vs_ptq1_gbs": 1.8,
+   "ktq3a_vs_ptq1_gbs": 1.931
+  },
+  {
+   "rows": 2560,
+   "k": 9728,
+   "KTQ3_0": {
+    "us": 38.91,
+    "bytes": 10506240,
+    "gbs": 270.0,
+    "roof_pct": 58.3,
+    "gweights_s": 640.0
+   },
+   "PTQ1_0": {
+    "us": 29.7,
+    "bytes": 5447680,
+    "gbs": 183.4,
+    "roof_pct": 39.6,
+    "gweights_s": 838.6
+   },
+   "Q4_0": {
+    "us": 44.03,
+    "bytes": 14008320,
+    "gbs": 318.1,
+    "roof_pct": 68.8,
+    "gweights_s": 565.6
+   },
+   "KTQ3A": {
+    "us": 43.01,
+    "bytes": 10895360,
+    "gbs": 253.3,
+    "roof_pct": 54.7,
+    "gweights_s": 579.0
+   },
+   "ktq3_vs_ptq1_gbs": 1.472,
+   "ktq3a_vs_ptq1_gbs": 1.381
+  },
+  {
+   "rows": 9728,
+   "k": 2560,
+   "KTQ3_0": {
+    "us": 35.84,
+    "bytes": 10506240,
+    "gbs": 293.1,
+    "roof_pct": 63.3,
+    "gweights_s": 694.9
+   },
+   "PTQ1_0": {
+    "us": 45.06,
+    "bytes": 5447680,
+    "gbs": 120.9,
+    "roof_pct": 26.1,
+    "gweights_s": 552.7
+   },
+   "Q4_0": {
+    "us": 44.03,
+    "bytes": 14008320,
+    "gbs": 318.1,
+    "roof_pct": 68.8,
+    "gweights_s": 565.6
+   },
+   "KTQ3A": {
+    "us": 37.89,
+    "bytes": 10895360,
+    "gbs": 287.6,
+    "roof_pct": 62.1,
+    "gweights_s": 657.3
+   },
+   "ktq3_vs_ptq1_gbs": 2.424,
+   "ktq3a_vs_ptq1_gbs": 2.379
+  }
+ ],
+ "dequant": {
+  "rows": 2560,
+  "k": 9728,
+  "us": 214.02,
+  "gbs": 281.8,
+  "roof_pct": 60.9
+ },
+ "grid_r15": {
+  "shape": [
+   2560,
+   9728
+  ],
+  "group": 128,
+  "torch_ms": 101.01,
+  "fused_ms": 23.88,
+  "speedup": 4.23
+ }
+}

@@ -1,0 +1,159 @@
+{
+ "device": "NVIDIA GeForce RTX 3090",
+ "read_roofline_gbs": 463.6,
+ "mmv": [
+  {
+   "rows": 16384,
+   "k": 16384,
+   "KTQ3_0": {
+    "us": 276.48,
+    "bytes": 113246208,
+    "gbs": 409.6,
+    "roof_pct": 88.4,
+    "gweights_s": 970.9
+   },
+   "PTQ1_0": {
+    "us": 172.03,
+    "bytes": 58720256,
+    "gbs": 341.3,
+    "roof_pct": 73.6,
+    "gweights_s": 1560.4
+   },
+   "Q4_0": {
+    "us": 479.23,
+    "bytes": 150994944,
+    "gbs": 315.1,
+    "roof_pct": 68.0,
+    "gweights_s": 560.1
+   },
+   "KTQ3A": {
+    "us": 337.92,
+    "bytes": 117440512,
+    "gbs": 347.5,
+    "roof_pct": 75.0,
+    "gweights_s": 794.4
+   },
+   "ktq3_vs_ptq1_gbs": 1.2,
+   "ktq3a_vs_ptq1_gbs": 1.018
+  },
+  {
+   "rows": 5120,
+   "k": 17408,
+   "KTQ3_0": {
+    "us": 112.64,
+    "bytes": 37601280,
+    "gbs": 333.8,
+    "roof_pct": 72.0,
+    "gweights_s": 791.3
+   },
+   "PTQ1_0": {
+    "us": 65.54,
+    "bytes": 19496960,
+    "gbs": 297.5,
+    "roof_pct": 64.2,
+    "gweights_s": 1360.0
+   },
+   "Q4_0": {
+    "us": 158.72,
+    "bytes": 50135040,
+    "gbs": 315.9,
+    "roof_pct": 68.1,
+    "gweights_s": 561.5
+   },
+   "KTQ3A": {
+    "us": 112.64,
+    "bytes": 38993920,
+    "gbs": 346.2,
+    "roof_pct": 74.7,
+    "gweights_s": 791.3
+   },
+   "ktq3_vs_ptq1_gbs": 1.122,
+   "ktq3a_vs_ptq1_gbs": 1.164
+  },
+  {
+   "rows": 17408,
+   "k": 5120,
+   "KTQ3_0": {
+    "us": 98.3,
+    "bytes": 37601280,
+    "gbs": 382.5,
+    "roof_pct": 82.5,
+    "gweights_s": 906.7
+   },
+   "PTQ1_0": {
+    "us": 56.32,
+    "bytes": 19496960,
+    "gbs": 346.2,
+    "roof_pct": 74.7,
+    "gweights_s": 1582.5
+   },
+   "Q4_0": {
+    "us": 143.36,
+    "bytes": 50135040,
+    "gbs": 349.7,
+    "roof_pct": 75.4,
+    "gweights_s": 621.7
+   },
+   "KTQ3A": {
+    "us": 102.4,
+    "bytes": 38993920,
+    "gbs": 380.8,
+    "roof_pct": 82.1,
+    "gweights_s": 870.4
+   },
+   "ktq3_vs_ptq1_gbs": 1.105,
+   "ktq3a_vs_ptq1_gbs": 1.1
+  },
+  {
+   "rows": 151936,
+   "k": 5120,
+   "KTQ3_0": {
+    "us": 748.54,
+    "bytes": 328181760,
+    "gbs": 438.4,
+    "roof_pct": 94.6,
+    "gweights_s": 1039.2
+   },
+   "PTQ1_0": {
+    "us": 388.1,
+    "bytes": 170168320,
+    "gbs": 438.5,
+    "roof_pct": 94.6,
+    "gweights_s": 2004.4
+   },
+   "Q4_0": {
+    "us": 1148.93,
+    "bytes": 437575680,
+    "gbs": 380.9,
+    "roof_pct": 82.2,
+    "gweights_s": 677.1
+   },
+   "KTQ3A": {
+    "us": 841.73,
+    "bytes": 340336640,
+    "gbs": 404.3,
+    "roof_pct": 87.2,
+    "gweights_s": 924.2
+   },
+   "ktq3_vs_ptq1_gbs": 1.0,
+   "ktq3a_vs_ptq1_gbs": 0.922
+  }
+ ],
+ "dequant": {
+  "rows": 151936,
+  "k": 5120,
+  "us": 6581.25,
+  "gbs": 286.3,
+  "roof_pct": 61.8
+ },
+ "grid_r15": {
+  "shape": [
+   2560,
+   9728
+  ],
+  "group": 128,
+  "torch_ms": 101.05,
+  "fused_ms": 23.88,
+  "speedup": 4.23
+ }
+}
