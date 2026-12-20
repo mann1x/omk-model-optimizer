@@ -173,10 +173,15 @@ def _table_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters:
         raise ValueError(f"grid table {table!r}: one of {sorted(GRID_TABLES)}")
     if table == "r15" and x.is_cuda and os.environ.get("OMK_QAD_GRID_KERNEL", "0") == "1":
         from .ktq3_cuda import (
-            table_quant_r15,  # bm-934: the rounding step fused, the same bits (test_ktq3_cuda)
+            table_quant_r15,  # bm-934: the whole search in one kernel; not these bits, no worse fit
         )
 
         return table_quant_r15(x, ready, iters, return_qd)
+    return _table_quant_torch(x, table, ready, iters, return_qd)
+
+
+def _table_quant_torch(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters: int, return_qd: bool):
+    """The torch path of :func:`_table_quant` (the reference; the default)."""
     rows, n = x.shape
     w = x.detach().float().reshape(rows, n // G, G)
     lv = torch.tensor(GRID_TABLES[table], dtype=torch.float32, device=w.device)

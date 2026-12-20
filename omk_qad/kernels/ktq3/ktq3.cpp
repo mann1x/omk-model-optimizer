@@ -67,35 +67,47 @@ void read_bw(at::Tensor p, at::Tensor sink) {
                                 c10::cuda::getCurrentCUDAStream()));
 }
 
-// w float32 [rows, ng, 128]; imp float32 [M, 128] (M groups, broadcast as grp % M) or empty; d float32 [rows, ng]
-std::tuple<at::Tensor, at::Tensor, at::Tensor> r15_round(at::Tensor w, at::Tensor imp, at::Tensor d, bool want_q) {
-  TORCH_CHECK(f32_cuda(w) && w.size(-1) == 128 && f32_cuda(d) && d.numel() * 128 == w.numel(),
-              "r15_round: float32 CUDA w [.., 128], d [..]");
-  const bool weighted = imp.numel() != 0;
-  TORCH_CHECK(!weighted || (f32_cuda(imp) && imp.numel() % 128 == 0 && (w.numel() / 128) % (imp.numel() / 128) == 0),
-              "r15_round: imp float32 CUDA [M, 128] with M dividing the group count");
-  const c10::cuda::CUDAGuard guard(w.device());
-  auto num = at::empty_like(w), den = at::empty_like(w);
-  auto q = want_q ? at::empty_like(w) : at::empty({0}, w.options());
-  C10_CUDA_CHECK(k::launch_r15_round(w.data_ptr<float>(), weighted ? imp.data_ptr<float>() : nullptr,
-                                     d.data_ptr<float>(), w.numel(), weighted ? static_cast<int>(imp.numel() / 128) : 0,
-                                     want_q ? q.data_ptr<float>() : nullptr, num.data_ptr<float>(),
-                                     den.data_ptr<float>(), c10::cuda::getCurrentCUDAStream()));
-  return {q, num, den};
+namespace {
+int dt_code(at::ScalarType t) {
+  TORCH_CHECK(t == at::kFloat || t == at::kHalf || t == at::kBFloat16, "r15_fused: float32 / float16 / bfloat16");
+  return t == at::kHalf ? k::kDtF16 : t == at::kBFloat16 ? k::kDtBF16 : k::kDtF32;
 }
+}  // namespace
 
-at::Tensor r15_err(at::Tensor w, at::Tensor imp, at::Tensor q, at::Tensor d) {
-  TORCH_CHECK(f32_cuda(w) && f32_cuda(q) && q.numel() == w.numel() && f32_cuda(d) && d.numel() * 128 == w.numel(),
-              "r15_err: float32 CUDA w, q [.., 128], d [..]");
+// The whole r15 grid search of ternary._table_quant in one kernel. w [rows, n] (n % 128 == 0) float32 / float16 /
+// bfloat16, contiguous, 16-byte aligned; imp float32 [M, 128] tiled over the groups (group g uses row g % M) or
+// empty = unweighted. want_qd: returns (q float32 [rows, n / 128, 128], d float32 [rows, n / 128]); else
+// (values [rows, n] in out_dtype, empty).
+std::tuple<at::Tensor, at::Tensor> r15_fused(at::Tensor w, at::Tensor imp, int64_t iters, bool want_qd,
+                                             at::ScalarType out_dtype) {
+  TORCH_CHECK(w.is_cuda() && w.is_contiguous() && w.dim() == 2 && w.size(1) % 128 == 0,
+              "r15_fused: contiguous CUDA w [rows, n], n % 128 == 0");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0, "r15_fused: w must be 16-byte aligned");
+  TORCH_CHECK(iters >= 0, "r15_fused: iters >= 0");
+  const int64_t ngroups = w.numel() / 128;
   const bool weighted = imp.numel() != 0;
-  TORCH_CHECK(!weighted || (f32_cuda(imp) && (w.numel() / 128) % (imp.numel() / 128) == 0), "r15_err: imp");
+  if (weighted) {
+    TORCH_CHECK(f32_cuda(imp) && imp.numel() % 128 == 0 && ngroups % (imp.numel() / 128) == 0 &&
+                    reinterpret_cast<uintptr_t>(imp.data_ptr()) % 16 == 0,
+                "r15_fused: imp float32 CUDA [M, 128], 16-byte aligned, M dividing the group count");
+    TORCH_CHECK(imp.device() == w.device(), "r15_fused: imp on w's device");
+  }
   const c10::cuda::CUDAGuard guard(w.device());
-  auto err = at::empty_like(w);
-  C10_CUDA_CHECK(k::launch_r15_err(w.data_ptr<float>(), weighted ? imp.data_ptr<float>() : nullptr,
-                                   q.data_ptr<float>(), d.data_ptr<float>(), w.numel(),
-                                   weighted ? static_cast<int>(imp.numel() / 128) : 0, err.data_ptr<float>(),
-                                   c10::cuda::getCurrentCUDAStream()));
-  return err;
+  const auto fo = w.options().dtype(at::kFloat);
+  at::Tensor a, b;
+  if (want_qd) {
+    a = at::empty({w.size(0), w.size(1) / 128, 128}, fo);
+    b = at::empty({w.size(0), w.size(1) / 128}, fo);
+  } else {
+    a = at::empty({w.size(0), w.size(1)}, w.options().dtype(out_dtype));
+    b = at::empty({0}, fo);
+  }
+  C10_CUDA_CHECK(k::launch_r15_fused(dt_code(w.scalar_type()), dt_code(out_dtype), w.data_ptr(),
+                                     weighted ? imp.data_ptr<float>() : nullptr, ngroups,
+                                     weighted ? imp.numel() / 128 : 1, static_cast<int>(iters),
+                                     want_qd ? a.data_ptr<float>() : nullptr, want_qd ? b.data_ptr<float>() : nullptr,
+                                     want_qd ? nullptr : a.data_ptr(), c10::cuda::getCurrentCUDAStream()));
+  return {a, b};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -103,6 +115,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mmv", &mmv);
   m.def("dequant_ktq3", &dequant_ktq3);
   m.def("read_bw", &read_bw);
-  m.def("r15_round", &r15_round);
-  m.def("r15_err", &r15_err);
+  m.def("r15_fused", &r15_fused);
 }

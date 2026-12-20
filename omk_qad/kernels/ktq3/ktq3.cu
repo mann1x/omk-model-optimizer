@@ -6,7 +6,7 @@
 //   * KTQ3_0 -> fp16 dequant (one warp per 128-block, 4 weights per lane, coalesced 8-byte stores);
 //   * q8 activation quantizer (ggml quantize_row_q8_1 values, plus the EXACT integer sum of each 32-block);
 //   * a streaming-read kernel (the measured memory roofline);
-//   * the fused r15 rounding step of ternary._table_quant (same IEEE ops as the torch expression, no FMA).
+//   * the fully fused r15 grid quant of ternary._table_quant (8 lanes per 128-group, the whole search in registers).
 //
 // Activation block (36 B, block_q8_1's size): half d; int16 isum (exact sum of the 32 int8, as opencoti's PT layout
 // stores it in the s slot); int8 qs[32].
@@ -19,6 +19,7 @@
 // -5 * isum per 32-block is one integer FMA. The integer per 32-block is exact; the float epilogue is
 // acc += d_w * d_a * sumi in the order of the 32-blocks, as the block_q8_1 kernels do.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -329,56 +330,203 @@ cudaError_t launch_read(const void *p, int64_t n16, uint32_t *sink, int sms, cud
   return cudaGetLastError();
 }
 
-// ---------------------------------------------------------------- fused r15 rounding step (ternary._table_quant)
-// Per element, with the torch expression's ops in its order, each correctly rounded (no contraction):
-//   a = w / d;  lvl = bucketize(|a|, mids = {0.5, 1.5, 2.5, 4.0}) -> {0, 1, 2, 3, 5}  (right=False: |a| <= mid -> lower)
-//   q = lvl * sign(a);  num = (imp * q) * w;  den = (imp * q) * q
-// The two sums stay in torch (a float32 sum depends on its order). imp: [ng_imp, 128] broadcast over rows
-// (ng_imp = groups per row, or 0 = unweighted: imp = 1 exactly, and 1 * q == q).
+// ---------------------------------------------------------------- fully fused r15 grid quant (ternary._table_quant)
+// One 128-group per 8 lanes (4 groups per warp), 16 weights per lane in registers -- lane `sub` of a group holds the
+// 4-weight chunks at elements 32 k + 4 sub (k = 0..3), so every load / store instruction covers whole 128 B lines.
+// For each GRID_STARTS start s0:
+//   d = max(amax * s0 / 5, tiny); iters + 1 x [q = nearest r15 level of w / d; d = max(sum(imp q w) /
+//   max(sum(imp q q), tiny), tiny)]; d = fp16(d); q = 0 where d == 0; e = sum(imp (q d - w)^2)
+// and the start with the lowest e is kept (strict <: the first start wins ties).
+// Nearest level, ties to the smaller magnitude (torch.bucketize(|a|, {0.5, 1.5, 2.5, 4}), right=False), WITHOUT a
+// division: |w| <= m d for the midpoints m (0.5 d, 4 d exact; 1.5 d, 2.5 d correctly rounded) -- the same as
+// comparing w / d up to the last ulp at an exact midpoint. The search runs on |w| (q w = lvl |w|, q q = lvl^2) with
+// fused multiply-adds (__fmaf_rn: explicit, so --fmad=false does not change them). Every sum: per lane in element
+// order, then a fixed
+// xor-butterfly over the group's 8 lanes (IEEE add commutes, so the 8 lanes hold the same bits): deterministic, but
+// NOT torch's order or division (owner's ruling: the format fixes decode, not encode; the trainer serves and the
+// exporter writes whatever this returns). imp: [mimp, 128] tiled over the groups (group g uses row g % mimp), or
+// none (= 1, and 1 * q == q).
 
-__global__ void r15_round_kernel(const float *__restrict__ w, const float *__restrict__ imp,
-                                 const float *__restrict__ d, int64_t n, int ng, float *__restrict__ q_out,
-                                 float *__restrict__ num, float *__restrict__ den) {
-  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  const int64_t grp = i >> 7;
-  const float x = w[i];
-  const float a = __fdiv_rn(x, d[grp]);
-  const float m = fabsf(a);
-  const float lvl = m <= 0.5f ? 0.0f : m <= 1.5f ? 1.0f : m <= 2.5f ? 2.0f : m <= 4.0f ? 3.0f : 5.0f;
-  const float sg = static_cast<float>((0.0f < a) - (a < 0.0f));
-  const float q = __fmul_rn(lvl, sg);
-  const float im = ng ? imp[(grp % ng) * 128 + (i & 127)] : 1.0f;
-  const float iq = __fmul_rn(im, q);
-  num[i] = __fmul_rn(iq, x);
-  den[i] = __fmul_rn(iq, q);
-  if (q_out) q_out[i] = q;
+__device__ __forceinline__ void ld4(const float *p, float (&v)[4]) {
+  const float4 t = *reinterpret_cast<const float4 *>(p);
+  v[0] = t.x;
+  v[1] = t.y;
+  v[2] = t.z;
+  v[3] = t.w;
+}
+__device__ __forceinline__ void ld4(const __half *p, float (&v)[4]) {
+  const uint2 t = *reinterpret_cast<const uint2 *>(p);
+  const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&t.x));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&t.y));
+  v[0] = a.x;
+  v[1] = a.y;
+  v[2] = b.x;
+  v[3] = b.y;
+}
+__device__ __forceinline__ void ld4(const __nv_bfloat16 *p, float (&v)[4]) {
+  const uint2 t = *reinterpret_cast<const uint2 *>(p);
+  v[0] = __uint_as_float(t.x << 16);
+  v[1] = __uint_as_float(t.x & 0xFFFF0000u);
+  v[2] = __uint_as_float(t.y << 16);
+  v[3] = __uint_as_float(t.y & 0xFFFF0000u);
+}
+__device__ __forceinline__ void st4(float *p, const float (&v)[4]) {
+  *reinterpret_cast<float4 *>(p) = make_float4(v[0], v[1], v[2], v[3]);
+}
+__device__ __forceinline__ void st4(__half *p, const float (&v)[4]) {
+  __half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+  uint2 t;
+  t.x = *reinterpret_cast<uint32_t *>(&a);
+  t.y = *reinterpret_cast<uint32_t *>(&b);
+  *reinterpret_cast<uint2 *>(p) = t;
+}
+__device__ __forceinline__ void st4(__nv_bfloat16 *p, const float (&v)[4]) {
+  __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]), b = __floats2bfloat162_rn(v[2], v[3]);
+  uint2 t;
+  t.x = *reinterpret_cast<uint32_t *>(&a);
+  t.y = *reinterpret_cast<uint32_t *>(&b);
+  *reinterpret_cast<uint2 *>(p) = t;
 }
 
-// err = imp * ((q * d - w) ** 2): q * d, minus w, squared as t * t (torch's pow(t, 2)), times imp
-__global__ void r15_err_kernel(const float *__restrict__ w, const float *__restrict__ imp,
-                               const float *__restrict__ q, const float *__restrict__ d, int64_t n, int ng,
-                               float *__restrict__ err) {
-  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  const int64_t grp = i >> 7;
-  const float t = __fsub_rn(__fmul_rn(q[i], d[grp]), w[i]);
-  const float im = ng ? imp[(grp % ng) * 128 + (i & 127)] : 1.0f;
-  err[i] = __fmul_rn(im, __fmul_rn(t, t));
+constexpr int kR15Lanes = 8;                  // lanes per 128-group
+constexpr int kR15Chunks = 128 / 4 / kR15Lanes;  // 4-weight chunks per lane (4)
+constexpr int kR15Per = 4 * kR15Chunks;          // weights per lane (16)
+
+__device__ __forceinline__ float group_sum(float v) {
+#pragma unroll
+  for (int m = kR15Lanes / 2; m > 0; m >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
+  return v;
+}
+__device__ __forceinline__ float group_max(float v) {
+#pragma unroll
+  for (int m = kR15Lanes / 2; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
+  return v;
 }
 
-cudaError_t launch_r15_round(const float *w, const float *imp, const float *d, int64_t n, int ng, float *q,
-                             float *num, float *den, cudaStream_t s) {
-  if (n == 0) return cudaSuccess;
-  r15_round_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(w, imp, d, n, ng, q, num, den);
+// QD: write q (float32 [G, 128]) and d (float32 [G]); else write the values q * d in TOut.
+template <typename TIn, typename TOut, bool kWeighted, bool kQD>
+__global__ void __launch_bounds__(256) r15_fused_kernel(const TIn *__restrict__ w, const float *__restrict__ imp,
+                                                        int64_t ngroups, int64_t mimp, int iters,
+                                                        float *__restrict__ q_out, float *__restrict__ d_out,
+                                                        TOut *__restrict__ v_out) {
+  const int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kR15Lanes;
+  const bool live = g < ngroups;  // dead lanes still shuffle (full-warp masks), never load / store
+  const int sub = threadIdx.x % kR15Lanes;
+  const int64_t base = g * 128 + 4 * sub;
+  float x[kR15Per], im[kR15Per];
+#pragma unroll
+  for (int k = 0; k < kR15Chunks; ++k) {
+    float t[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (live) {
+      ld4(w + base + 32 * k, t);
+      if (kWeighted) ld4(imp + (g % mimp) * 128 + 4 * sub + 32 * k, u);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      x[4 * k + j] = t[j];
+      im[4 * k + j] = u[j];
+    }
+  }
+  // the search runs on magnitudes: q w = lvl |w| and q q = lvl lvl, so only the level depends on d; the sign is
+  // applied to the kept levels at the store.
+  uint32_t neg = 0;
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kR15Per; ++i) {
+    neg |= (x[i] < 0.0f ? 1u : 0u) << i;
+    x[i] = fabsf(x[i]);
+    amax = fmaxf(amax, x[i]);
+  }
+  amax = group_max(amax);
+  const float tiny = 1.17549435082228750797e-38f;  // torch.finfo(float32).tiny
+  float bl[kR15Per], bd = 0.0f, be = 0.0f;
+  float l[kR15Per];
+#pragma unroll 1
+  for (int s = 0; s < 3; ++s) {
+    const float s0 = s == 0 ? 1.0f : s == 1 ? 0.9f : 0.8f;  // ternary.GRID_STARTS
+    float d = fmaxf(__fdiv_rn(__fmul_rn(amax, s0), 5.0f), tiny);
+#pragma unroll 1
+    for (int it = 0; it <= iters; ++it) {
+      const float t1 = __fmul_rn(0.5f, d), t2 = __fmul_rn(1.5f, d), t3 = __fmul_rn(2.5f, d), t4 = __fmul_rn(4.0f, d);
+      float num = 0.0f, den = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kR15Per; ++i) {
+        const float m = x[i];
+        l[i] = m <= t1 ? 0.0f : m <= t2 ? 1.0f : m <= t3 ? 2.0f : m <= t4 ? 3.0f : 5.0f;
+        const float il = kWeighted ? __fmul_rn(im[i], l[i]) : l[i];
+        num = __fmaf_rn(il, m, num);
+        den = __fmaf_rn(il, l[i], den);
+      }
+      num = group_sum(num);
+      den = group_sum(den);
+      d = fmaxf(__fdiv_rn(num, fmaxf(den, tiny)), tiny);
+    }
+    d = __half2float(__float2half_rn(d));
+    float e = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kR15Per; ++i) {
+      if (d == 0.0f) l[i] = 0.0f;
+      const float t = __fmaf_rn(l[i], d, -x[i]);
+      e = kWeighted ? __fmaf_rn(__fmul_rn(im[i], t), t, e) : __fmaf_rn(t, t, e);
+    }
+    e = group_sum(e);
+    if (s == 0 || e < be) {
+      be = e;
+      bd = d;
+#pragma unroll
+      for (int i = 0; i < kR15Per; ++i) bl[i] = l[i];
+    }
+  }
+  if (!live) return;
+#pragma unroll
+  for (int k = 0; k < kR15Chunks; ++k) {
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = 4 * k + j;
+      const float qi = (neg >> i) & 1u ? -bl[i] : bl[i];
+      v[j] = kQD ? qi : __fmul_rn(qi, bd);
+    }
+    if (kQD) st4(q_out + base + 32 * k, v);
+    else st4(v_out + base + 32 * k, v);
+  }
+  if (kQD && sub == 0) d_out[g] = bd;
+}
+
+template <typename TIn, typename TOut>
+static cudaError_t r15_fused_dispatch(const void *w, const float *imp, int64_t ngroups, int64_t mimp, int iters,
+                                      float *q, float *d, void *v, cudaStream_t s) {
+  const unsigned blocks = static_cast<unsigned>((ngroups + 256 / kR15Lanes - 1) / (256 / kR15Lanes));
+  const TIn *wi = static_cast<const TIn *>(w);
+  TOut *vo = static_cast<TOut *>(v);
+  if (imp) {
+    if (q) r15_fused_kernel<TIn, TOut, true, true><<<blocks, 256, 0, s>>>(wi, imp, ngroups, mimp, iters, q, d, vo);
+    else r15_fused_kernel<TIn, TOut, true, false><<<blocks, 256, 0, s>>>(wi, imp, ngroups, mimp, iters, q, d, vo);
+  } else {
+    if (q) r15_fused_kernel<TIn, TOut, false, true><<<blocks, 256, 0, s>>>(wi, imp, ngroups, 1, iters, q, d, vo);
+    else r15_fused_kernel<TIn, TOut, false, false><<<blocks, 256, 0, s>>>(wi, imp, ngroups, 1, iters, q, d, vo);
+  }
   return cudaGetLastError();
 }
 
-cudaError_t launch_r15_err(const float *w, const float *imp, const float *q, const float *d, int64_t n, int ng,
-                           float *err, cudaStream_t s) {
-  if (n == 0) return cudaSuccess;
-  r15_err_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(w, imp, q, d, n, ng, err);
-  return cudaGetLastError();
+template <typename TIn>
+static cudaError_t r15_fused_out(int out_dt, const void *w, const float *imp, int64_t ngroups, int64_t mimp,
+                                 int iters, float *q, float *d, void *v, cudaStream_t s) {
+  switch (out_dt) {
+    case kDtF16: return r15_fused_dispatch<TIn, __half>(w, imp, ngroups, mimp, iters, q, d, v, s);
+    case kDtBF16: return r15_fused_dispatch<TIn, __nv_bfloat16>(w, imp, ngroups, mimp, iters, q, d, v, s);
+    default: return r15_fused_dispatch<TIn, float>(w, imp, ngroups, mimp, iters, q, d, v, s);
+  }
+}
+
+cudaError_t launch_r15_fused(int in_dt, int out_dt, const void *w, const float *imp, int64_t ngroups, int64_t mimp,
+                             int iters, float *q, float *d, void *v, cudaStream_t s) {
+  if (ngroups == 0) return cudaSuccess;
+  switch (in_dt) {
+    case kDtF16: return r15_fused_out<__half>(out_dt, w, imp, ngroups, mimp, iters, q, d, v, s);
+    case kDtBF16: return r15_fused_out<__nv_bfloat16>(out_dt, w, imp, ngroups, mimp, iters, q, d, v, s);
+    default: return r15_fused_out<float>(out_dt, w, imp, ngroups, mimp, iters, q, d, v, s);
+  }
 }
 
 }  // namespace ktq3

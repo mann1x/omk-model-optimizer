@@ -132,14 +132,52 @@ Reading:
 - **The 2-byte alignment costs nothing**: the 4-byte-aligned 56 B KTQ3A is equal or slower everywhere, so the
   54 B layout (planes byte-identical to PTQ1_0) stays.
 - dequant to fp16 (2560 x 9728): 214 us, 282 GB/s (61 %).
-- fused r15 training rounding (2560 x 9728, group 128): 101.0 ms torch -> 23.9 ms fused = **4.23 x**, bit-identical.
+- fused r15 training rounding (2560 x 9728, group 128): 101.0 ms torch -> 23.9 ms fused = **4.23 x**, bit-identical
+  (the earlier per-element kernel; superseded by the one-kernel search of section 7).
 
 ## 7. Training-side rounding
 
-`ktq3_cuda.table_quant_r15` = `grid_quant(table="r15")` with the per-element step (division, nearest level, sign,
-the two LS terms, the error term) fused into one kernel each; the float32 sums stay torch's (their order decides the
-bits). Bit-identical to the torch path on random, edge, real-shaped and the 4B arm's own seed tensors
-(`tests/test_ktq3_cuda.py`). Opt-in: `OMK_QAD_GRID_KERNEL=1`.
+`ktq3_cuda.table_quant_r15` = `grid_quant(table="r15")` as **one kernel** (`r15_fused` in `kernels/ktq3/ktq3.cu`,
+opt-in `OMK_QAD_GRID_KERNEL=1`; the torch path `ternary._table_quant_torch` stays the default and the reference).
+8 lanes per 128-group, 16 weights per lane in registers: amax, then the whole search -- 3 `GRID_STARTS` x
+(`iters` + 1) least-squares alternations, fp16 d, `q = 0` where `d == 0`, weighted error, the lowest-error start kept
+(strict `<`, first wins) -- with no temporaries. The latent is read in its own dtype (fp32 / fp16 / bf16, no fp32
+copy); outputs are the torch path's contract (`q` float32 `[rows, n/128, 128]` + `d` float32 holding fp16 values, or
+the values `q * d` -- float32 by default, or any of fp32 / fp16 / bf16 for a fake-quant forward). `ready` is passed
+as a `[M, 128]` tile (group g uses row g % M): `[ng, 128]` and the serve's batched `[rows, ng, 128]` without a copy.
+
+**Contract (owner's ruling 2026-12-20: the format fixes decode, not encode).** The bits need not equal the torch
+path's: the kernel sums per lane then over a fixed xor-butterfly (deterministic run to run, not torch's order) and
+picks the level by `|w| <= m d` against the midpoints m instead of dividing. The trainer serves, and the exporter
+writes, whatever the kernel returns, so an export decodes to exactly what training served. Acceptance
+(`tests/test_ktq3_cuda.py`):
+- validity: every q in {0, +-1, +-2, +-3, +-5}; `d == fp16(d)`; `d == 0` groups have `q == 0`; no NaN / inf;
+- determinism: two runs bit-identical; values output `== q * d` in every out dtype;
+- optimality vs torch (float64 error of the returned q, d per group): `e_fused <= e_torch (1 + 1e-5) + 1e-30` on
+  >= 99.9 % of groups, and total fused error <= total torch error x (1 + 1e-6);
+- export round trip: a tiny qwen35 student trained and exported on CUDA with the kernel on -> the GGUF's KTQ3_0
+  bytes = `Latent.grid_payloads()` and decode + unfold to exactly `Latent.served()`.
+
+Measured 2026-12-20, RTX 3090 (idle; training paused), all 176 tensors of the 4B r15 arm's K-FAC seed latents
+(`ktq3_4b/seeds/r15`, fp16, 3.31 G weights, 25.9 M groups), `iters` = 4, weighted = a fixed heavy-tailed per-column
+importance (`ktq3_cuda.seed_importance`); `python -m omk_qad.ktq3_cuda r15 --seeds DIR --json OUT`:
+
+| | plain | weighted |
+|---|---|---|
+| torch path, s per full pass | 14.69 | 13.53 |
+| fused (q, d), s per full pass | **0.061** | **0.072** |
+| fused values (q * d in the latent dtype), s | 0.062 | 0.070 |
+| groups whose (q, d) differ from torch | 1.0e-6 | 7.7e-4 |
+| groups with e_fused <= e_torch (1 + 1e-5) | 99.99996 % | 99.99972 % |
+| groups strictly better than torch | 4.2e-7 | 3.8e-4 |
+| max / mean relative error gap (fused - torch) / torch | 7.0e-4 / 2.7e-11 | 0.218 / 1.4e-8 |
+| total error torch / fused | 10490.7114257 / 10490.7114264 | 1959.41351 / 1959.41354 |
+| total ratio fused / torch | 1 + 5.8e-11 | 1 + 1.4e-8 |
+
+~210 x the torch path; 46-54 G weights/s, i.e. ~0.5-0.6 s per rounding pass of a 27 B student (27 G weights,
+torch ~120 s). The kernel is ALU-bound (15 alternation passes x 16 weights per lane), not memory-bound: the memory
+floor is ~4 B / weight (fp16 in, fp16 out: ~0.015 s for the 4B set), the measured pass ~4x that. The rare worse
+groups are the alternation landing on a different fp16 d from a near-tie, both ways (as many groups come out better).
 
 ## 8. ggml type id
 

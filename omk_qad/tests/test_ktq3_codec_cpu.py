@@ -197,11 +197,12 @@ def test_grid_r15_student_exports_ktq3_0_gguf(setup):  # noqa: F811  (the test_q
 
 @pytest.mark.parametrize("weighted", [False, True])
 def test_fused_r15_orchestration_equals_torch_on_cpu(weighted):
-    """ktq3_cuda.table_quant_r15 with the kernels' steps in torch (TorchSteps) == _table_quant, bit for bit (CPU).
+    """ktq3_cuda.table_quant_r15 with the kernel's contract in torch (TorchFused) == _table_quant, bit for bit (CPU).
 
-    The CUDA kernels themselves are checked against the torch path in test_ktq3_cuda.py.
+    Checks the wrapper (the ready -> tiled importance mapping, every ready shape the callers pass); the CUDA kernel
+    itself is checked for validity / optimality / determinism in test_ktq3_cuda.py.
     """
-    from omk_qad.ktq3_cuda import TorchSteps, table_quant_r15
+    from omk_qad.ktq3_cuda import TorchFused, table_quant_r15
     from omk_qad.ternary import _table_quant
 
     g = torch.Generator().manual_seed(11)
@@ -212,11 +213,15 @@ def test_fused_r15_orchestration_equals_torch_on_cpu(weighted):
         x[2, :G] = torch.tensor([0.5, 1.5, 2.5, 4.0] * 32) * 0.01
         ready = clamped_importance(torch.rand(n, generator=g) ** 4, rows, n) if weighted else None
         q0, d0 = _table_quant(x, "r15", ready, 4, True)
-        q1, d1 = table_quant_r15(x, ready, 4, True, ext=TorchSteps)
+        q1, d1 = table_quant_r15(x, ready, 4, True, ext=TorchFused)
         assert torch.equal(q0, q1) and torch.equal(d0.view(torch.int32), d1.view(torch.int32))
+        assert torch.equal(table_quant_r15(x, ready, 4, False, ext=TorchFused), _table_quant(x, "r15", ready, 4, False))
+        if ready is not None:  # [1, ng, 128] and a fully expanded [rows, ng, 128]: the same tiles
+            for r in (ready[None], ready.expand(rows, *ready.shape)):
+                assert torch.equal(table_quant_r15(x, r, 4, True, ext=TorchFused)[0], q0)
     ready = torch.stack([clamped_importance(torch.rand(512, generator=g), 16, 512) for _ in range(3)])
     ready = ready[:, None].expand(3, 16, 4, G).reshape(48, 4, G)
     x = torch.randn(48, 512, generator=g)
     q0, d0 = _table_quant(x, "r15", ready, 4, True)
-    q1, d1 = table_quant_r15(x, ready, 4, True, ext=TorchSteps)
+    q1, d1 = table_quant_r15(x, ready, 4, True, ext=TorchFused)
     assert torch.equal(q0, q1) and torch.equal(d0.view(torch.int32), d1.view(torch.int32))
