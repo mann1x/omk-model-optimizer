@@ -1,0 +1,33 @@
+#!/bin/bash
+# bm-926 (owner 2026-12-21 21:55 CET "can we eval at step400 run6 also with n-gram at quality level iq4_nl?"):
+# score a run6 checkpoint with ANOTHER frozen n-gram table: a stage-2 start from CKPT (weights only) with TABLE, whose
+# step-0 EVAL is the measurement; the runner drains the trainer right after that EVAL (no training step is kept).
+#   bs2_eval_run6_table.sh CKPT TABLE TAG      -> trainer log $V/run6_eval_TAG.train.log, lines ET_* in $V/run6_eval.log
+# Needs both GPUs free (run6 drained first, by the operator). Claims (bs2/gpu0 + gpu1) are the operator's.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); R=$(dirname "$HERE")
+export OMK=${OMK:-$(cd "$R/../../.." && pwd)}
+CK=${1:?checkpoint}; TBL=${2:?table}; TAG=${3:?tag}
+Q=/mnt/sdc/ml/qwen4; V=$Q/ternary_v2; W=$V/windows_27b_razor_16384
+B=$V/run6_eval_$TAG; BL=$V/run6_eval_$TAG.train.log; L=$V/run6_eval.log; DRAIN=$V/run6_eval_$TAG.drain
+export RUN=$V CORPUS=$Q/corpus_27b_razor WINDOWS=$W CACHE=$V/cache_27b_razor LAYOUT=$V/layout/layout_v2_experts_ptq1_mtp.pt
+export TABLE=$TBL CACHE_EPOCHS=2 OMK_DRAIN_FILE=$DRAIN OMK_QAD_TERNARY_FUSED=1
+N_TRAIN=$(wc -l < "$W/train.roles.jsonl" 2>/dev/null || echo 0); N_EVAL=$(wc -l < "$W/eval.roles.jsonl" 2>/dev/null || echo 0)
+export N_TRAIN N_EVAL
+say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$L"; }
+[ -s "$CK" ] && [ -s "$TBL" ] || { say "ET_FAIL $TAG missing $CK or $TBL"; exit 1; }
+m=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)
+echo "$m" | awk '$1 > 1024 {b=1} END {exit !b}' && { say "ET_FAIL $TAG GPUs busy ($m)"; exit 1; }
+rm -f "$DRAIN"; cd "$OMK" || exit 1
+say "ET_START $TAG ckpt $CK table $TBL tree $(cat "$OMK/COMMIT" 2>/dev/null)"
+env OUT="$B" LOG="$BL" WANDB_NAME=q4tern_v3b_run6_eval_$TAG \
+  TRAIN_EXTRA="--train-classes routed_experts,shared_experts,attention,linear_attn,hyper_conn,small_proj,embedding,lm_head,mtp --stage 2 --branch evaltbl --init-from $CK" \
+  bash "$R/run.sh" train < /dev/null >> "$BL" 2>&1 &
+CHILD=$!; t0=$SECONDS
+while kill -0 "$CHILD" 2>/dev/null; do
+  grep -aq '^EVAL {"tag": "init"' "$BL" 2>/dev/null && [ ! -e "$DRAIN" ] && { touch "$DRAIN"; say "ET_EVAL $TAG $(grep -a '^EVAL {"tag": "init"' "$BL" | tail -n 1 | cut -c1-200)"; }
+  [ $((SECONDS - t0)) -gt 5400 ] && [ ! -e "$DRAIN" ] && { touch "$DRAIN"; say "ET_FAIL $TAG no init EVAL in 90 min, draining"; }
+  sleep 20
+done
+wait "$CHILD"
+grep -aq '^EVAL {"tag": "init"' "$BL" && say "ET_DONE $TAG" || say "ET_FAIL $TAG trainer ended without an init EVAL ($(grep -a "Error\|Traceback\|SystemExit" "$BL" | tail -n 1 | cut -c1-200))"

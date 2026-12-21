@@ -215,7 +215,7 @@ def _add_ple_table(model, targets: dict, real_add, codec, gguf, report: dict) ->
     Its type is the layout's ternary type (PTQ1_0 when the layout has none or more than one). Returns
     ``{gguf name: (type, sha256 of the bytes)}`` for the read-back check; ``{}`` for a model without such a table.
     """
-    from .ple_table import FrozenRows, Q2Rows, TernaryRows, table_modules
+    from .ple_table import FrozenRows, IQ4NLRows, Q2Rows, TernaryRows, table_modules
     from .ternary import register_gguf_types
 
     tables = {n: getattr(p, a) for n, (p, a) in table_modules(model).items()}
@@ -223,15 +223,16 @@ def _add_ple_table(model, targets: dict, real_add, codec, gguf, report: dict) ->
     if not tables:
         return {}
     if len(tables) == 1 and isinstance(next(iter(tables.values())), Q2Rows):
-        # bm-926: the Q2_0 table the student was trained with, written back byte for byte (served = trained)
+        # bm-926: the Q2_0 (or IQ4_NL) table the student was trained with, written back byte for byte
         (src, table), = tables.items()
+        qt = "IQ4_NL" if isinstance(table, IQ4NLRows) else "Q2_0"
         register_gguf_types(gguf)
         raw = table.raw.cpu().numpy()
-        real_add(PLE_GGUF_NAME, raw, raw_dtype=codec.qtype("Q2_0"))
-        report["tensors"][PLE_GGUF_NAME] = {"type": "Q2_0", "how": "ple-table", "src": src + ".weight",
+        real_add(PLE_GGUF_NAME, raw, raw_dtype=codec.qtype(qt))
+        report["tensors"][PLE_GGUF_NAME] = {"type": qt, "how": "ple-table", "src": src + ".weight",
                                             "folded": False}
-        report["ple_table"] = {"type": "Q2_0", "rows": int(raw.shape[0]), "bytes": int(raw.nbytes)}
-        return {PLE_GGUF_NAME: ("Q2_0", hashlib.sha256(np.ascontiguousarray(raw).tobytes()).hexdigest())}
+        report["ple_table"] = {"type": qt, "rows": int(raw.shape[0]), "bytes": int(raw.nbytes)}
+        return {PLE_GGUF_NAME: (qt, hashlib.sha256(np.ascontiguousarray(raw).tobytes()).hexdigest())}
     if len(tables) > 1 or not all(isinstance(m, TernaryRows) for m in tables.values()):
         raise SystemExit(f"export: {sorted(tables)} must be one per-row ternary table (--ple-table tern or a file); "
                          "a dense host table or several tables have no GGUF form here")

@@ -189,6 +189,39 @@ class Q2Rows(nn.Module):
         return self.decode(self.raw[ids]).to(self.out_dtype)
 
 
+class IQ4NLRows(Q2Rows):
+    """A row table served as GGML ``IQ4_NL`` (type 20): the file's exact block bytes, decoded at lookup.
+
+    bm-926 (owner 2026-12-21 21:55 "eval at step400 run6 also with n-gram at quality level iq4_nl"): the IQ4_NL table
+    sliced from the IQ2_M donor GGUF (``ple_iq4_nl.from_IQ2_M.raw``), held like :class:`Q2Rows`. A 32-wide block is
+    fp16 d + 16 bytes of 4-bit indices into ``kvalues_iq4nl``; values 0..15 are the low nibbles, 16..31 the high.
+    """
+
+    BLOCK = 18  # fp16 d + 16 bytes of 4-bit codes, 32 values
+    QK = 32
+    KVALUES = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+
+    def __init__(self, raw: torch.Tensor, dim: int, dtype: torch.dtype = torch.bfloat16):
+        """``raw`` uint8 [rows, dim / 32 * 18]; lookups return ``dtype``."""
+        nn.Module.__init__(self)
+        nb = dim // self.QK
+        if raw.dtype != torch.uint8 or raw.dim() != 2 or dim % self.QK or raw.shape[1] != nb * self.BLOCK:
+            raise ValueError(f"IQ4_NL rows: raw {raw.dtype} {tuple(raw.shape)} for dim {dim}")
+        self.num_embeddings, self.embedding_dim, self.nb = raw.shape[0], dim, nb
+        self.out_dtype = dtype
+        self.register_buffer("raw", raw, persistent=False)
+        self.register_buffer("kv", torch.tensor(self.KVALUES, dtype=torch.float32), persistent=False)
+
+    def decode(self, raw: torch.Tensor) -> torch.Tensor:
+        """float32 [..., dim] of rows' bytes [..., nb * 18] (``dequantize_row_iq4_nl``)."""
+        b = raw.reshape(*raw.shape[:-1], self.nb, self.BLOCK)
+        d = b[..., :2].contiguous().view(torch.float16).to(torch.float32)  # [..., nb, 1]
+        qs = b[..., 2:].long()
+        idx = torch.cat([qs & 15, qs >> 4], dim=-1)  # [..., nb, 32]
+        vals = self.kv.to(raw.device)[idx] * d
+        return vals.reshape(*raw.shape[:-1], self.embedding_dim)
+
+
 def read_q2_table(path: str | Path) -> tuple[torch.Tensor, dict]:
     """(raw uint8 [rows, row_bytes], metadata) of an ``omk_qad.ple_q2_0 build`` file (``.raw`` + ``.raw.json``)."""
     import numpy as np
@@ -202,6 +235,25 @@ def read_q2_table(path: str | Path) -> tuple[torch.Tensor, dict]:
         raise SystemExit(f"{p}: {p.stat().st_size} bytes, the metadata says {rows} x {rb}")
     raw = torch.from_numpy(np.fromfile(p, dtype=np.uint8).reshape(rows, rb))
     return raw, meta
+
+
+def read_row_table(path: str | Path) -> tuple[torch.Tensor, dict, str]:
+    """(raw uint8 [rows, row_bytes], metadata, "q2_0" | "iq4_nl") of a ``.raw`` n-gram table + its ``.raw.json``."""
+    import numpy as np
+
+    p = Path(path)
+    meta = json.loads(Path(str(p) + ".json").read_text())
+    if meta.get("format") == "omk_ple_q2_0_v1":
+        raw, meta = read_q2_table(p)
+        return raw, meta, "q2_0"
+    if int(meta.get("type", -1)) == 20:  # IQ4_NL slice of a donor GGUF (dims [dim, rows], 18 bytes per 32 values)
+        dim, rows = (int(x) for x in meta["dims"])
+        rb = dim // IQ4NLRows.QK * IQ4NLRows.BLOCK
+        if p.stat().st_size != rows * rb or int(meta.get("bytes", rows * rb)) != rows * rb:
+            raise SystemExit(f"{p}: {p.stat().st_size} bytes, IQ4_NL {rows} x {rb} expected")
+        meta = {**meta, "rows": rows, "row_bytes": rb}
+        return torch.from_numpy(np.fromfile(p, dtype=np.uint8).reshape(rows, rb)), meta, "iq4_nl"
+    raise SystemExit(f"{p}: unknown .raw table (format {meta.get('format')!r}, type {meta.get('type')!r})")
 
 
 def table_modules(model: nn.Module) -> dict[str, tuple[nn.Module, str]]:
@@ -256,7 +308,7 @@ def install(model: nn.Module, policy: str, dtype: torch.dtype, log=print) -> dic
         return {}
     q2 = policy not in POLICIES and str(policy).endswith(".raw")
     if q2:
-        q2_raw, q2_meta = read_q2_table(policy)
+        q2_raw, q2_meta, q2_kind = read_row_table(policy)
         from_file = None
     else:
         from_file = None if policy in POLICIES else read_table_file(policy)[0]
@@ -269,10 +321,10 @@ def install(model: nn.Module, policy: str, dtype: torch.dtype, log=print) -> dic
         elif q2:
             if len(tables) != 1 or (q2_meta.get("table") and q2_meta["table"] != name):
                 raise SystemExit(f"{policy}: holds table {q2_meta.get('table')!r}, the model has {sorted(tables)}")
-            new = Q2Rows(q2_raw, weight.shape[1], dtype)
+            new = (IQ4NLRows if q2_kind == "iq4_nl" else Q2Rows)(q2_raw, weight.shape[1], dtype)
             if new.num_embeddings != weight.shape[0]:
                 raise SystemExit(f"{policy}: {new.num_embeddings} rows, the model's table has {weight.shape[0]}")
-            info = {"policy": "q2_0", "file": str(policy), "sha256": q2_meta.get("sha256")}
+            info = {"policy": q2_kind, "file": str(policy), "sha256": q2_meta.get("sha256")}
         elif from_file is None:
             new, rel = TernaryRows.from_dense(weight, dtype)
             info = {"policy": "tern", "rel_err": round(rel, 6)}

@@ -86,3 +86,35 @@ def test_seed_census_skips_the_ngram_table():
     c = ternary_census(index, layout)
     assert c["file_ternary_kept_nonternary"] == {"per_layer_token_embd.weight": "not in layout"}
     assert c["ternary"] == 1
+
+
+def _iq4nl_ref(raw: np.ndarray, dim: int) -> np.ndarray:
+    """Ggml dequantize_row_iq4_nl, written out from the block layout (fp16 d, 16 bytes; low nibbles first)."""
+    kv = np.array(ple_table.IQ4NLRows.KVALUES, dtype=np.float32)
+    b = raw.reshape(*raw.shape[:-1], dim // 32, 18)
+    d = b[..., :2].copy().view(np.float16).astype(np.float32)
+    qs = b[..., 2:]
+    vals = np.concatenate([kv[qs & 15], kv[qs >> 4]], axis=-1) * d
+    return vals.reshape(*raw.shape[:-1], dim)
+
+
+def test_iq4nl_lookup_equals_ggml_decode(tmp_path):
+    """IQ4NLRows serves dequantize_row_iq4_nl of the stored bytes (bm-926 eval with the IQ4_NL n-gram).
+
+    The reader accepts the donor-slice ``.raw`` + json (type 20, dims [dim, rows]).
+    """
+    rng = np.random.default_rng(0)
+    rows, dim = 97, 128
+    raw = rng.integers(0, 256, size=(rows, dim // 32 * 18), dtype=np.uint8)
+    d = (rng.standard_normal((rows, dim // 32)) * 0.01).astype(np.float16)
+    raw.reshape(rows, dim // 32, 18)[..., :2] = d.view(np.uint8).reshape(rows, dim // 32, 2)
+    mod = ple_table.IQ4NLRows(torch.from_numpy(raw.copy()), dim, dtype=torch.float32)
+    ids = torch.tensor([[0, 5, 96], [3, 3, 50]])
+    ref = _iq4nl_ref(raw[ids.flatten().numpy()], dim).reshape(2, 3, dim)
+    assert torch.equal(mod(ids), torch.from_numpy(ref))
+    p = tmp_path / "t.ple_iq4_nl.raw"
+    raw.tofile(p)
+    (tmp_path / "t.ple_iq4_nl.raw.json").write_text(json.dumps({"type": 20, "dims": [dim, rows],
+                                                                "bytes": int(raw.nbytes)}))
+    got, meta, kind = ple_table.read_row_table(p)
+    assert kind == "iq4_nl" and meta["rows"] == rows and torch.equal(got, torch.from_numpy(raw))
