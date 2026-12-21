@@ -46,6 +46,7 @@ BS=$(cat "$W/BS" 2>/dev/null || echo 2)
 ACCUM=$(cat "$W/ACCUM" 2>/dev/null || echo 4)
 SDT=$(cat "$W/STATE_DTYPE" 2>/dev/null || echo fp32)   # --state-dtype of the --accum gradient sum (fp32 = 14.3 GB here)
 BFCL_TPL=$OMK/omk_qad/recipes/ktq3/templates/agentic_bfcl_composite_k4b.yaml
+# cohort order: $W/ORDER overrides (one line of variants, e.g. owner 2026-12-21: q4_k_m q3_k_m first)
 # cohort templates: $W/TEMPLATES overrides (one line, space separated), e.g. humanevalplus_full_think for HE+ with thinking
 # an entry TEMPLATE:off = served with omk_eval's llama default (--reasoning off) into evals/<model>_reasoning_off; plain
 # HE+ entries get thinking ON (THINK_META). BF16 smoke 2026-12-19: HE+15 off 13/15, thinking-on 5/15 with 7/15 stuck at
@@ -276,7 +277,10 @@ chain() {
   local -A GG=([bf16]=$BASE [q6_k]=$W/gguf/Qwen3.5-4B-Q6_K.gguf [q5_k_m]=$W/gguf/Qwen3.5-4B-Q5_K_M.gguf
                [q4_k_m]=$W/gguf/Qwen3.5-4B-Q4_K_M.gguf [q3_k_m]=$W/gguf/Qwen3.5-4B-Q3_K_M.gguf
                [ptq1_qad]=$W/gguf/Qwen3.5-4B-ptq1-qad-F16.gguf [r15_qad]=$W/gguf/Qwen3.5-4B-r15-qad-F16.gguf)
-  for v in r15_qad ptq1_qad bf16 q4_k_m q3_k_m q5_k_m q6_k; do
+  local order=(r15_qad ptq1_qad bf16 q4_k_m q3_k_m q5_k_m q6_k)  # $W/ORDER (one line) overrides; unknown names refuse
+  [ -s "$W/ORDER" ] && read -r -a order < "$W/ORDER"
+  for v in "${order[@]}"; do [ -n "${GG[$v]:-}" ] || { say "K4B_CHAIN FAIL ORDER names unknown variant $v"; exit 1; }; done
+  for v in "${order[@]}"; do
     for tm in "${TEMPLATES[@]}"; do
       local t=${tm%%:*} rd="$W/evals/$v" tag meta=()
       tag=$(tname "$t")
