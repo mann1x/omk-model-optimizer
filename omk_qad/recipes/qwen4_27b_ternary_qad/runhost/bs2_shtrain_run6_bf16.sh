@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# bm-926 ternary "v3b" FROM BF16 (owner 2026-12-21 19:06 CET: "stop v3, doesnt make sense. re-start like v2 from bf16,
+# not from the ternary"): same step 0 as run3/v2 — sequential K-FAC seeds $V/seeds_seqa_full over the BF16 model, run3's
+# corpus/windows/cache, 2 epochs — with today's owner format rules: EVERY quantized tensor TRAINS in its export type
+# (routed PTQ1_0, shared experts / hyper-connection / ssm_alpha,beta Q8_0, attention / linear attention / embedding /
+# lm_head Q6_K, MTP head), frozen only the n-gram (held at the Q2_0 table that ships, ple_q2_0.raw) and the exact
+# F32/F16 tensors. Export: NO --small-float. Run dir $V/run6 (run3/run4/run6 untouched).
+#
+#   bs2_shtrain_run6_bf16.sh          run / resume (run6 resumes from last.pt)
+#   bs2_shtrain_run6_bf16.sh drain    the trainer checkpoints at its next step and exits; rerun = resume. SIGTERM = drain.
+#   bs2_shtrain_run6_bf16.sh status
+# Waits (bounded): both GPUs < 1 GiB, /mnt/sdc >= 130 GB free. Claims (bs2/gpu0 + gpu1) are the operator's.
+# Log lines R6_*, log $V/run6_runner.log; trainer log $V/run6.train.log.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); R=$(dirname "$HERE")
+export OMK=${OMK:-$(cd "$R/../../.." && pwd)}
+Q=/mnt/sdc/ml/qwen4; V=$Q/ternary_v2; PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python
+SEEDS=$V/seeds_seqa_full; B=$V/run6; BL=$V/run6.train.log; L=$V/run6_runner.log; DRAIN=$V/run6.drain
+W=$V/windows_27b_razor_16384
+export RUN=$V CORPUS=$Q/corpus_27b_razor WINDOWS=$W CACHE=$V/cache_27b_razor LAYOUT=$V/layout/layout_v2_experts_ptq1_mtp.pt
+export TABLE=$V/ple_table/Qwen4-27B-A3B-Coder.ple_q2_0.raw CACHE_EPOCHS=2 OMK_DRAIN_FILE=$DRAIN
+export OMK_QAD_TERNARY_FUSED=1   # 5b6a706cb fused PTQ1_0 encode/unfold, bit-identical to the bm-930 path (owner 12:47 CET)
+N_TRAIN=$(wc -l < "$W/train.roles.jsonl" 2>/dev/null || echo 0); N_EVAL=$(wc -l < "$W/eval.roles.jsonl" 2>/dev/null || echo 0)
+export N_TRAIN N_EVAL
+CTL=(env PYTHONPATH="$OMK" "$PY" -m omk_qad.runctl)
+POLL=30; T_GPU=${R6_WAIT_GPU_S:-21600}; FLOOR=${R6_DISK_FLOOR_G:-130}
+say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$L"; }
+die() { say "R6_FAIL $*"; exit 1; }
+drained() { [ -e "$DRAIN" ]; }
+case "${1:-}" in
+  drain)  touch "$DRAIN"; [ -e "$B/stage1" ] && "${CTL[@]}" drain "$B" > /dev/null 2>&1
+          echo "drain requested; the runner logs R6_DRAINED when the trainer has stopped"; exit 0 ;;
+  status) tail -n 6 "$L" 2>/dev/null; [ -e "$B/stage1" ] && "${CTL[@]}" status "$B" 2>&1 | tail -n 3; exit 0 ;;
+  "")     ;;
+  *)      sed -n 2,13p "$0"; exit 2 ;;
+esac
+rm -f "$DRAIN"; CHILD=""
+trap 'say "R6_DRAIN_REQUESTED by signal"; touch "$DRAIN"; [ -e "$B/stage1" ] && "${CTL[@]}" drain "$B" > /dev/null 2>&1' TERM INT
+cd "$OMK" || die "no tree $OMK"
+[ "$(find "$SEEDS" -maxdepth 1 -name 'layer_*.pt' | wc -l)" -ge 40 ] || die "$SEEDS holds < 40 seed files"
+grep -aq "QAD_DONE" "$BL" 2>/dev/null && { say "R6_SKIP already finished ($(grep -a QAD_DONE "$BL" | tail -n 1 | cut -c1-120))"; exit 0; }
+say "R6_START tree $(cat "$OMK/COMMIT" 2>/dev/null || echo "?") n_train $N_TRAIN n_eval $N_EVAL seeds $SEEDS"
+f=$(df -BG --output=avail "$V" | tail -n 1 | tr -dc '0-9'); [ "$f" -ge "$FLOOR" ] || die "/mnt/sdc ${f}G free < ${FLOOR}G"
+t0=$SECONDS
+until m=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) && ! echo "$m" | awk '$1 > 1024 {b=1} END {exit !b}'; do
+  drained && { say "R6_DRAINED waiting for the GPUs"; exit 0; }
+  [ $((SECONDS - t0)) -ge "$T_GPU" ] && die "GPUs not free after ${T_GPU}s ($m)"; sleep $POLL; done
+OFF=$(stat -c %s "$BL" 2>/dev/null || echo 0)
+say "R6_TRAIN_START $B$([ -e "$B/stage1/last.pt" ] && echo ' RESUME from last.pt') classes routed_experts,shared_experts,attention,linear_attn,hyper_conn,small_proj,embedding,lm_head,mtp"
+env OUT="$B" LOG="$BL" WANDB_NAME=q4tern_v3b_run6_bf16 \
+  TRAIN_EXTRA="--train-classes routed_experts,shared_experts,attention,linear_attn,hyper_conn,small_proj,embedding,lm_head,mtp --init-latents $SEEDS" \
+  bash "$R/run.sh" train < /dev/null >> "$BL" 2>&1 &
+CHILD=$!
+while kill -0 "$CHILD" 2>/dev/null; do drained && "${CTL[@]}" drain "$B" > /dev/null 2>&1; sleep $POLL; done
+wait "$CHILD"; RC=$?
+new=$(tail -c +$((OFF + 1)) "$BL")
+if echo "$new" | grep -aq QAD_DONE; then say "R6_DONE $(echo "$new" | grep -a QAD_DONE | tail -n 1 | cut -c1-160)"
+elif echo "$new" | grep -aq "PAUSED at step"; then say "R6_DRAINED $(echo "$new" | grep -a "PAUSED at step" | tail -n 1 | grep -o 'step [0-9]*') (rerun resumes)"
+else die "trainer rc $RC without QAD_DONE/PAUSED ($(echo "$new" | grep -a "Error\|Traceback\|SystemExit" | tail -n 1 | cut -c1-200))"; fi
