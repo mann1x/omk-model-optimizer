@@ -1,0 +1,25 @@
+{
+ "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+ "weights": 24159191040,
+ "out_dtype": "torch.bfloat16",
+ "seconds": {
+  "fused:plain:encode": 0.0924,
+  "fused:plain:unfold": 0.0579,
+  "fused:weighted:encode": 0.0999,
+  "fused:weighted:unfold": 0.0582,
+  "two_kernel:plain:encode": 0.5441,
+  "two_kernel:plain:unfold": 0.2726,
+  "two_kernel:weighted:encode": 0.5868,
+  "two_kernel:weighted:unfold": 0.2662
+ },
+ "gweights_per_s": {
+  "fused:plain:encode": 261.5,
+  "fused:plain:unfold": 417.14,
+  "fused:weighted:encode": 241.78,
+  "fused:weighted:unfold": 415.36,
+  "two_kernel:plain:encode": 44.4,
+  "two_kernel:plain:unfold": 88.61,
+  "two_kernel:weighted:encode": 41.17,
+  "two_kernel:weighted:unfold": 90.77
+ }
+}

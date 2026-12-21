@@ -1,0 +1,8 @@
+{
+ "tensors": 10,
+ "weights": 204472320,
+ "calls": 20,
+ "groups": 3194880,
+ "mismatch": [],
+ "bit_identical": true
+}

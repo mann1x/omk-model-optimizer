@@ -234,9 +234,13 @@ class Codec:
     def to_bytes(self, qtype: str, packed, rows: int) -> np.ndarray:
         """Payload as numpy uint8 [rows, row_bytes] (GGUF row layout)."""
         if qtype == "PTQ1_0":
+            from . import tern_cuda
             from .ternary import pack, unpack
 
-            packed = pack("PTQ1_0", *unpack("PQ2_0", packed.cpu(), packed.shape[-1] // 34 * 128))
+            # OMK_QAD_TERNARY_FUSED=1 (bm-934): repack where the payload lives (integer ops: the same bytes on any
+            # device; on the GPU the 27B export's ~25 G weights stop costing minutes of CPU)
+            src = packed if tern_cuda.FUSED and isinstance(packed, torch.Tensor) else packed.cpu()
+            packed = pack("PTQ1_0", *unpack("PQ2_0", src, packed.shape[-1] // 34 * 128))
         arr = packed.detach().cpu().numpy() if isinstance(packed, torch.Tensor) else packed
         return np.ascontiguousarray(arr, dtype=np.uint8).reshape(rows, -1)
 
@@ -598,6 +602,7 @@ class Latent:
 
         dev, k, cap = self.dev, 0, max(1, SERVE_BATCH_ELEMS // self.cols)
         kernel = tern_cuda.usable(dev, self.codec.ternary_method)  # CUDA: two kernels, the torch path's bits
+        fused = kernel and tern_cuda.FUSED and dtype in (torch.float32, torch.float16, torch.bfloat16)
         if kernel and self._kernel_args is None:
             self._kernel_args = (self.basis.signs.to(dev), None if self.colperm is None else self.colperm.to(dev))
 
@@ -608,8 +613,9 @@ class Latent:
             if pend[0][4] is None:
                 imps = [self._ready_importance(seg, e, n) for _, _, _, e, _ in pend]
                 ready = None if imps[0] is None else torch.stack(imps)[:, None]
-                if kernel:
-                    payload = tern_cuda.encode(w[rows].to(dev).float(), self.codec.ternary_method, ready, b)
+                if kernel:  # fused (OMK_QAD_TERNARY_FUSED=1): the latent's own dtype, one kernel, the same bytes
+                    x = w[rows].to(dev) if fused else w[rows].to(dev).float()
+                    payload = tern_cuda.encode(x, self.codec.ternary_method, ready, b)
                     if tern_cuda.verifying():
                         tern_cuda.check(f"encode {self.name}",
                                         self.codec.encode_decode_ternary(w[rows].to(dev), ready, b)[0], payload)
@@ -623,10 +629,11 @@ class Latent:
                 if not kernel:
                     d = self.codec.decode(seg.qtype, payload, b * n, self.cols, dev)
             if kernel:
-                u = tern_cuda.unfold(payload, b * n, self.cols, self.basis.block, *self._kernel_args)
+                od = dtype if fused else torch.float32  # fused: rounded to the serve dtype in the kernel (== .to)
+                u = tern_cuda.unfold(payload, b * n, self.cols, self.basis.block, *self._kernel_args, out_dtype=od)
                 if tern_cuda.verifying():
-                    tern_cuda.check(f"unfold {self.name}",
-                                    self._to_model(self.codec.decode(seg.qtype, payload, b * n, self.cols, dev)), u)
+                    tern_cuda.check(f"unfold {self.name}", self._to_model(
+                        self.codec.decode(seg.qtype, payload, b * n, self.cols, dev)).to(od), u)
                 out[rows] = u.to(dtype)
             else:
                 out[rows] = self._to_model(d).to(dtype)

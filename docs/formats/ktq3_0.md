@@ -221,3 +221,55 @@ benchmark and the torch-vs-fused sweep in one command.
 52-141 unused; `GGML_TYPE_COUNT` = 151). Upstream llama.cpp ends at Q2_0 = 42 (COUNT 43). `general.file_type`
 (`LLAMA_FTYPE_MOSTLY_KTQ3_0`): 151 provisional (opencoti uses 141-143). Both are constants in
 `ktq3_codec.TYPE_ID_TBD` / `FILE_TYPE_TBD`; a final id is one edit there plus a re-export.
+
+## 9. The same work on PTQ1_0 / PQ2_0 (bm-934, owner 2026-12-21)
+
+"Make sure all the fixes and optimizations done for KTQ3 are implemented for PTQ1/PQ2 kernels and pipeline." The
+ternary path already had CUDA kernels (bm-930, `omk_qad/tern_cuda.py`, default on: `tern_mask` = threshold + codes +
+the TERMS of the scale sums, torch's own `sum` for the sums, torch ops for the fp16 scale and the block layout;
+`tern_unfold` = decode + Hadamard unfold + signs + column gather in shared memory). Training encodes every trained
+ternary latent once per step and unfolds it twice (forward + checkpoint recompute); the export re-reads the payloads
+and repacks PQ2_0 -> PTQ1_0 on the CPU. `top:K` is the only ternarizer any run uses (`opt` stays torch-only).
+
+| KTQ3_0 fix / optimisation | PTQ1_0 / PQ2_0 | done |
+|---|---|---|
+| whole encode in ONE kernel, no temporaries | applies: `tern_encode` = threshold, codes, both sums, division, fp16 d, the PQ2_0 block | yes |
+| fixed-order (deterministic) reductions | applies, stronger: the sums run in **torch's own order** (lane l = elements 4l..4l+3 left to right, then the halving tree; `python -m omk_qad.tern_cuda order`), so the bytes are the torch path's | yes |
+| reads the latent in its own dtype (fp16 / bf16 / fp32) | applies (exact conversion; no float32 copy) | yes |
+| values out in the serve dtype | applies to the unfold: rounded once in the kernel, `== .to(dtype)` | yes |
+| warp-uniform exact early exit | no alternation in `top:K`; the exact analogue: the radix select skips the float32 bits every fp16 / bf16 value has zero (18 / 15 steps instead of 31; th is always one of the values) | yes |
+| branch-free level ladder | no levels (sign x keep); the threshold is a 31-step bitwise radix select by warp ballots (was a 128 x 4 compare-count loop) | yes |
+| lanes per group 4 / 8 / 16 | no: the bit-identity pins torch's 32-lane order; the kernel is no longer the cost | no |
+| acceptance: validity / error <= torch / determinism | stronger: **bit-identical** to `pack("PQ2_0", *ternarize(...))` | yes |
+| export round trip | the fused export writes the same GGUF bytes as the default path (`test_fused_ptq1_export_is_the_default_paths_file`); the PTQ1_0 repack runs on the payload's GPU | yes |
+| codec, golden vectors, spec | exist since T1 (`ternary.pack/unpack`, C-port and shipped-GGUF tests) | n/a |
+| one-warp unfold (new here) | `tern_unfold` for Hadamard blocks 128..1024: lane l holds columns l + 32 j, stages 1..16 by `shfl_xor`, the rest in registers, coalesced I/O, no shared memory | yes |
+
+Everything is behind **`OMK_QAD_TERNARY_FUSED=1`** (default off; `OMK_QAD_TERNARY_KERNEL_VERIFY=N` cross-checks the
+first N calls of a run against torch as before). Acceptance: `tests/test_tern_cuda.py` (238 tests: every bm-930 case
+also on the fused encode at fp32 / fp16 / bf16 input, every group count 1..80, both unfold kernels at every block
+and out dtype, the 4B ptq1 arm's seed latents layers 0-1, the GPU repack, the CUDA PTQ1_0 export round trip) and
+`tests/test_ternary_serve_batch_cpu.py` on CUDA (served fp32 / bf16 / fp16 == the default path). On real tensors:
+`python -m omk_qad.tern_cuda identity --seeds DIR`, every serve call plain and weighted, fused == two-kernel == torch
+byte for byte and both unfolds == `.to(dtype)`: the Qwen4-27B ternary v2 seeds (`seeds_seqa_full`, all 120 routed-
+expert tensors, 24.16 G weights, 5760 calls, 377 M groups) and the 4B ptq1 seeds layers 0-1: **0 mismatches**.
+
+Measured 2026-12-21, bs2 RTX PRO 6000 Blackwell (sm_120, CUDA 12.8, torch 2.10; host CPU busy with a build),
+`python -m omk_qad.tern_cuda bench --seeds DIR` (raw JSON: `omk_qad/recipes/ktq3/bench/tern_fused_bs2_20261221_*.json`): seconds per full pass, the serve's batched calls (8 experts a call),
+fp16 latents, bf16 out; torch extrapolated from 6 tensors (1.21 G weights, same per-weight rate on 4B layers 0-1):
+
+| 27B routed experts, 24.16 G weights | torch | bm-930 two-kernel (default) | fused | fused vs default |
+|---|---|---|---|---|
+| encode plain / weighted, s | 2.54 / 2.36 | 0.544 / 0.587 | **0.092 / 0.100** | 5.9x |
+| unfold to bf16, s | 1.64 | 0.273 / 0.266 | **0.058 / 0.058** | 4.6x |
+| one training step (1 encode + 2 unfolds, weighted), s | 5.6 | 1.12 | **0.22** | 5.2x |
+
+So the 27B ternary v2 run's ~26.5 s step spent ~1.1 s (~4 %) in ternary rounding + unfold per rank with the bm-930
+kernels; fused it is ~0.2 s (~0.9 s, ~3.5 % of a step, saved). Rates: encode 242-262 G weights/s, unfold 415 G
+weights/s (~0.95 TB/s moved). 4B ptq1 layers 0-1 (0.2 G weights, one call per tensor): encode 0.0056 -> 0.0007 s,
+unfold 0.0022 -> 0.0004 s (weighted).
+
+Not ported (report only): the inference mat-vec kernels (llama.cpp / opencoti own them); the KTQ3_0 grid serve
+(`Latent._served_grid`) still unfolds with torch's `HadamardBasis.unfold` (~15 G weights/s here) -- the one-warp
+unfold would take ~4x off it if r15 training ever matters at 27B (it needs a float-values entry, not a PQ2_0
+payload).

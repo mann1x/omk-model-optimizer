@@ -6,7 +6,8 @@ Experts of one tensor are encoded + unfolded in one call. Checked against the pr
 served weight, cached payloads and the encode count, with and without an imatrix, with a column permutation, for a
 fresh encode and for a cache hit, at several batch sizes (one chunk, part of the segment, the whole segment).
 Device: OMK_TEST_DEVICE (default cpu), so the same test runs on a GPU -- where the batched path uses the CUDA kernels
-of omk_qad.tern_cuda, so both it and the torch batched path (kernels off) are held to the chunk path's bits.
+of omk_qad.tern_cuda, so both it and the torch batched path (kernels off) are held to the chunk path's bits; the
+one-kernel encode + serve-dtype unfold of OMK_QAD_TERNARY_FUSED=1 (bm-934) too, served as float32 and as bfloat16.
 """
 
 import os
@@ -65,11 +66,12 @@ def test_batched_serving_is_the_chunk_path_bit_for_bit(weighted, permuted, monke
     assert ref[3] == E and torch.equal(ref[0], ref[2])
     monkeypatch.setattr(tern_cuda, "_checked", {"calls": 0, "values": 0})
     monkeypatch.setattr(tern_cuda, "VERIFY", 5)  # the in-process cross-check runs on the first kernel calls
-    for kernel in (True, False):
+    for kernel, fused in ((True, False), (True, True), (False, False)):  # fused: OMK_QAD_TERNARY_FUSED (bm-934)
         monkeypatch.setattr(tern_cuda, "ENABLED", kernel)
+        monkeypatch.setattr(tern_cuda, "FUSED", fused)
         for elems in (R * C, 2 * R * C, 4 * R * C + 1, 1 << 25):  # 1, 2, 4 chunks a call, the whole segment
             got = _serve(lat, elems, monkeypatch)
-            assert got[3] == E, (kernel, elems)
+            assert got[3] == E, (kernel, fused, elems)
             for a, b in zip(ref[:3], got[:3], strict=True):
                 assert a.dtype == b.dtype and torch.equal(a.view(torch.int32) if a.is_floating_point() else a,
                                                           b.view(torch.int32) if b.is_floating_point() else b), elems
@@ -92,3 +94,20 @@ def test_track_move_keeps_the_chunk_path(monkeypatch):
     lat.ctl.track_move = True
     monkeypatch.setattr(lat, "_served_folded_batched", lambda *a: (_ for _ in ()).throw(AssertionError("batched")))
     lat.served(torch.float32)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_serve_in_the_compute_dtype(dtype, monkeypatch):
+    """OMK_QAD_TERNARY_FUSED=1 serving bf16 / fp16 (the unfold rounds in the kernel) == the default path's."""
+    lat = _latent(9, True, True)
+    monkeypatch.setattr(fakequant, "SERVE_BATCH_ELEMS", 1 << 25)
+    monkeypatch.setattr(tern_cuda, "FUSED", False)
+    lat.touch()
+    ref = lat.served(dtype).clone()
+    monkeypatch.setattr(tern_cuda, "FUSED", True)
+    lat.touch()
+    got = lat.served(dtype)
+    hit = lat.served(dtype)
+    assert got.dtype == ref.dtype == dtype
+    assert torch.equal(ref.view(torch.int16), got.view(torch.int16)) and torch.equal(got.view(torch.int16),
+                                                                                       hit.view(torch.int16))
