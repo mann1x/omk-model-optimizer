@@ -118,7 +118,8 @@ train_args() {  # ARM -> the trainer flags of that arm (preflight and the real r
 
 maybe_reexec() {  # a newer code tree in $W/CODE (pushed fix) takes over at the next stage boundary
   local cur; cur=$(cat "$W/CODE" 2>/dev/null)
-  if [ -n "$cur" ] && [ "$cur" != "$OMK" ] && [ -f "$cur/COMMIT" ]; then
+  local me; me=$(readlink -f "$0")  # a relaunch through an older script copy (e.g. a watcher that cached its path) counts too
+  if [ -n "$cur" ] && [ -f "$cur/COMMIT" ] && { [ "$cur" != "$OMK" ] || [ "$me" != "$(readlink -f "$cur/omk_qad/recipes/ktq3/solidpc_4b_qad.sh")" ]; }; then
     say "K4B_CHAIN REEXEC $(cat "$OMK/COMMIT") -> $(cat "$cur/COMMIT")"
     exec 9>&-
     exec bash "$cur/omk_qad/recipes/ktq3/solidpc_4b_qad.sh" chain
