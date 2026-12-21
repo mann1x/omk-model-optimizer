@@ -418,9 +418,16 @@ _SIGN_TAG = "seeded"
 
 
 def table_tag(table: dict[int, torch.Tensor]) -> str:
-    """``prism:<sha16>`` of a sign table (widths + signs): the basis identity recorded in layouts and imatrices."""
+    """``prism:<sha16>`` of a sign table (widths + signs): the basis identity recorded in layouts and imatrices.
+
+    A table equal at every width to the seeded generator (what our own exports write into prism.hadamard) IS the
+    seeded basis and is tagged ``seeded``, so statistics folded in that basis stay valid (bm-926 run5g: the warm start
+    from run3's own PTQ1_0 GGUF carries exactly the seeded signs).
+    """
     import hashlib
 
+    if table and all(torch.equal(table[w].to(torch.int8).cpu(), _seeded_generator(w).to(torch.int8)) for w in table):
+        return "seeded"
     h = hashlib.sha256()
     for w in sorted(table):
         h.update(struct.pack("<Q", w))
@@ -564,8 +571,13 @@ def seeded_signs(width: int, device=None) -> torch.Tensor:
         if width not in _SIGN_TABLE:
             raise KeyError(f"installed Hadamard sign table ({_SIGN_TAG}) has no width {width}")
         return _SIGN_TABLE[width].to(device)
+    return _seeded_generator(width).to(device)
+
+
+def _seeded_generator(width: int) -> torch.Tensor:
+    """The fixed per-width +-1 generator of the seeded basis (no installed table consulted)."""
     g = torch.Generator().manual_seed(1234 + width)
-    return (torch.randint(0, 2, (width,), generator=g) * 2 - 1).float().to(device)
+    return (torch.randint(0, 2, (width,), generator=g) * 2 - 1).float()
 
 
 class HadamardBasis:
