@@ -1939,7 +1939,7 @@ def ternary_census(index: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTER
             types[(tgt[g]["type"], inv.get(index[g]["type"], str(index[g]["type"])))] += 1
     ftypes = collections.Counter(inv[index[g]["type"]] for g in file_t - set(kept))
     return {"ternary": len(lay_t), "file_ternary_types": dict(ftypes),
-            "file_ternary_kept_nonternary": {g: tgt[g]["type"] for g in kept},
+            "file_ternary_kept_nonternary": {g: tgt[g]["type"] if g in tgt else "not in layout" for g in kept},
             "common": len(set(tgt) & set(index)), "layout_only": len(absent), "layout_only_eg": absent[:6],
             "file_only": len(set(index) - set(tgt)), "file_only_eg": sorted(set(index) - set(tgt))[:6],
             "nonternary_type_pairs": {f"{a}<-{b}": n for (a, b), n in sorted(types.items())}}

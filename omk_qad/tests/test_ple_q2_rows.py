@@ -74,3 +74,15 @@ def test_q2_table_is_a_held_table():
     ple.ple_embedding.ngram_embedding = ple_table.Q2Rows(torch.from_numpy(raw.copy()), 128)
     assert ple_table.trainable_tables(model) == []
     assert ple_table.param_shapes(model)["ple.ple_embedding.ngram_embedding.weight"] == [32, 128]
+
+
+def test_seed_census_skips_the_ngram_table():
+    """A warm-start GGUF's n-gram table (not a layout target) is kept, not fatal and not a KeyError (bm-926 run5g)."""
+    from omk_qad.train import ternary_census
+
+    index = {"blk.0.ffn_up_exps.weight": {"type": 143, "shape": [128, 4]},
+             "per_layer_token_embd.weight": {"type": 143, "shape": [128, 10]}}
+    layout = {"targets": {"blk.0.ffn_up_exps.weight": {"type": "PTQ1_0", "shape": [4, 128]}}}
+    c = ternary_census(index, layout)
+    assert c["file_ternary_kept_nonternary"] == {"per_layer_token_embd.weight": "not in layout"}
+    assert c["ternary"] == 1
