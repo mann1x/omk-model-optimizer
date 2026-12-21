@@ -666,6 +666,13 @@ def register_gguf_types(gguf) -> None:
         qt._value2member_map_[val] = member
         qt._member_names_.append(name)
         gguf.GGML_QUANT_SIZES[member] = (G, sizes[name])
+    if 42 not in qt._value2member_map_:  # GGML Q2_0 (block_q2_0: 64 values, 18 bytes), the n-gram table's type (bm-926)
+        member = int.__new__(qt, 42)
+        member._name_, member._value_ = "Q2_0", 42
+        qt._member_map_["Q2_0"] = member
+        qt._value2member_map_[42] = member
+        qt._member_names_.append("Q2_0")
+        gguf.GGML_QUANT_SIZES[member] = (64, 18)
 
 
 def main(argv=None) -> None:

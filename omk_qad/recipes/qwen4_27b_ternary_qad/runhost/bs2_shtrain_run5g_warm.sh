@@ -5,7 +5,8 @@
 # TRAINS in its export type: routed PTQ1_0, shared experts / hyper-connection / ssm_alpha,beta Q8_0, attention /
 # linear attention / embedding / lm_head Q6_K, MTP head (from the base, its own types). Frozen: the n-gram (ple class)
 # and the exact F32/F16 tensors (router, indexer, norms, conv1d: no quantization to recover). Export: NO --small-float
-# (every Q8_0 latent ships as the Q8_0 it trained as). 1 epoch.
+# (every Q8_0 latent ships as the Q8_0 it trained as). n-gram held at the Q2_0 table that ships (owner 14:53:
+# TABLE = ple_q2_0.raw, ple_table.Q2Rows; the export writes the same bytes). 1 epoch.
 # Plan: docs/plans/plan_qwen4_27b_ternary_v3_shared_trained.md (backup_models). Run dir $V/run5g (run3/run4 untouched).
 #
 #   bs2_shtrain_run5g_warm.sh          run / resume (run5g resumes from last.pt)
@@ -20,7 +21,7 @@ Q=/mnt/sdc/ml/qwen4; V=$Q/ternary_v2; PY=/mnt/sdc/envs/omk-modelopt-q4/bin/pytho
 INIT=$V/export_final/Qwen4-27B-A3B-Coder-Ternary-v2-final-PTQ1_0.gguf; B=$V/run5g; BL=$V/run5g.train.log; L=$V/run5g_runner.log; DRAIN=$V/run5g.drain
 W=$V/windows_27b_razor_16384
 export RUN=$V CORPUS=$Q/corpus_27b_razor WINDOWS=$W CACHE=$V/cache_27b_razor LAYOUT=$V/layout/layout_v2_experts_ptq1_mtp_run3signs.pt
-export TABLE=host CACHE_EPOCHS=1 OMK_DRAIN_FILE=$DRAIN
+export TABLE=$V/ple_table/Qwen4-27B-A3B-Coder.ple_q2_0.raw CACHE_EPOCHS=1 OMK_DRAIN_FILE=$DRAIN
 export OMK_QAD_TERNARY_FUSED=1   # 5b6a706cb fused PTQ1_0 encode/unfold, bit-identical to the bm-930 path (owner 12:47 CET)
 N_TRAIN=$(wc -l < "$W/train.roles.jsonl" 2>/dev/null || echo 0); N_EVAL=$(wc -l < "$W/eval.roles.jsonl" 2>/dev/null || echo 0)
 export N_TRAIN N_EVAL

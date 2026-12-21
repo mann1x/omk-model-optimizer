@@ -149,6 +149,61 @@ class TernaryRows(nn.Module):
         return cls(packed, scale, dtype), (err / ref) ** 0.5 if ref else 0.0
 
 
+class Q2Rows(nn.Module):
+    """A row table served as GGML ``Q2_0`` (omk_qad.ple_q2_0): the file's exact block bytes, decoded at lookup.
+
+    bm-926 (owner 2026-12-21 14:53 "use q2_0"): the frozen n-gram is held during training at EXACTLY the table the
+    export ships, so the bytes are kept as they are (uint8 [rows, 36] = two ``block_q2_0`` per 128-wide row) and a
+    lookup applies ``dequantize_row_q2_0``: value = (code - 1) x d, d the block's fp16 scale. The export writes the
+    same bytes back (type 42), so served = trained by construction.
+    """
+
+    BLOCK = 18  # fp16 d + 16 bytes of 2-bit codes, 64 values
+
+    def __init__(self, raw: torch.Tensor, dim: int, dtype: torch.dtype = torch.bfloat16):
+        """``raw`` uint8 [rows, dim / 64 * 18]; lookups return ``dtype``."""
+        super().__init__()
+        nb = dim // 64
+        if raw.dtype != torch.uint8 or raw.dim() != 2 or dim % 64 or raw.shape[1] != nb * self.BLOCK:
+            raise ValueError(f"Q2_0 rows: raw {raw.dtype} {tuple(raw.shape)} for dim {dim}")
+        self.num_embeddings, self.embedding_dim, self.nb = raw.shape[0], dim, nb
+        self.out_dtype = dtype
+        self.register_buffer("raw", raw, persistent=False)
+        self.register_buffer("shifts", torch.tensor([0, 2, 4, 6], dtype=torch.uint8), persistent=False)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        """The raw table (transformers reads its device to place the lookup); not the dense values."""
+        return self.raw
+
+    def decode(self, raw: torch.Tensor) -> torch.Tensor:
+        """float32 [..., dim] of rows' bytes [..., nb * 18] (``dequantize_row_q2_0``)."""
+        b = raw.reshape(*raw.shape[:-1], self.nb, self.BLOCK)
+        d = b[..., :2].contiguous().view(torch.float16).to(torch.float32)  # [..., nb, 1]
+        codes = (b[..., 2:].unsqueeze(-1) >> self.shifts) & 3  # [..., nb, 16, 4]: value j in bits 2*(j%4) of byte j/4
+        vals = (codes.reshape(*b.shape[:-1], 64).to(torch.float32) - 1.0) * d
+        return vals.reshape(*raw.shape[:-1], self.embedding_dim)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        """De-quantized rows of ``ids`` [...] -> [..., dim]."""
+        return self.decode(self.raw[ids]).to(self.out_dtype)
+
+
+def read_q2_table(path: str | Path) -> tuple[torch.Tensor, dict]:
+    """(raw uint8 [rows, row_bytes], metadata) of an ``omk_qad.ple_q2_0 build`` file (``.raw`` + ``.raw.json``)."""
+    import numpy as np
+
+    p = Path(path)
+    meta = json.loads(Path(str(p) + ".json").read_text())
+    if meta.get("format") != "omk_ple_q2_0_v1":
+        raise SystemExit(f"{p}: not an omk_ple_q2_0_v1 table (format {meta.get('format')!r})")
+    rows, rb = int(meta["rows"]), int(meta["row_bytes"])
+    if p.stat().st_size != rows * rb:
+        raise SystemExit(f"{p}: {p.stat().st_size} bytes, the metadata says {rows} x {rb}")
+    raw = torch.from_numpy(np.fromfile(p, dtype=np.uint8).reshape(rows, rb))
+    return raw, meta
+
+
 def table_modules(model: nn.Module) -> dict[str, tuple[nn.Module, str]]:
     """{module path: (parent module, attribute)} of every n-gram table of ``model`` (none for other models)."""
     mods = dict(model.named_modules())
@@ -198,13 +253,25 @@ def install(model: nn.Module, policy: str, dtype: torch.dtype, log=print) -> dic
     tables = table_modules(model)
     if not tables or policy == "dense":
         return {}
-    from_file = None if policy in POLICIES else read_table_file(policy)[0]
+    q2 = policy not in POLICIES and str(policy).endswith(".raw")
+    if q2:
+        q2_raw, q2_meta = read_q2_table(policy)
+        from_file = None
+    else:
+        from_file = None if policy in POLICIES else read_table_file(policy)[0]
     done = {}
     for name, (parent, attr) in tables.items():
         emb = getattr(parent, attr)
         weight = emb.weight.detach()
         if policy == "host":
             new, info = FrozenRows(weight), {"policy": "host"}
+        elif q2:
+            if len(tables) != 1 or (q2_meta.get("table") and q2_meta["table"] != name):
+                raise SystemExit(f"{policy}: holds table {q2_meta.get('table')!r}, the model has {sorted(tables)}")
+            new = Q2Rows(q2_raw, weight.shape[1], dtype)
+            if new.num_embeddings != weight.shape[0]:
+                raise SystemExit(f"{policy}: {new.num_embeddings} rows, the model's table has {weight.shape[0]}")
+            info = {"policy": "q2_0", "file": str(policy), "sha256": q2_meta.get("sha256")}
         elif from_file is None:
             new, rel = TernaryRows.from_dense(weight, dtype)
             info = {"policy": "tern", "rel_err": round(rel, 6)}
@@ -231,7 +298,7 @@ def to_device(model: nn.Module, device: str | torch.device) -> nn.Module:
     the pruned 27B would hold 5 GiB a 16,384-token training step needs (bm-926, owner 2026-12-16).
     """
     held = {n: (p, a, getattr(p, a)) for n, (p, a) in table_modules(model).items()
-            if isinstance(getattr(p, a), (FrozenRows, TernaryRows))}
+            if isinstance(getattr(p, a), (FrozenRows, TernaryRows, Q2Rows))}
     for parent, attr, _ in held.values():
         setattr(parent, attr, nn.Identity())
     model.to(device)

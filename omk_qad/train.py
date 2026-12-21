@@ -1897,7 +1897,8 @@ def check_folded_basis(rec: dict, path) -> None:
                          "(recompute it under this layout, or point --imatrix at a dir without imatrix.folded.pt)")
 
 
-CENSUS_KEEP_NONTERNARY = ("token_embd.weight",)  # export-only embedding: PrismML folds it (inverse lookup); v6 Q2_K
+CENSUS_KEEP_NONTERNARY = ("token_embd.weight",  # export-only embedding: PrismML folds it (inverse lookup); v6 Q2_K
+                          "per_layer_token_embd.weight")  # Qwen4 n-gram table: --ple-table supplies it, never seeded
 
 
 def ternary_census(index: dict, layout: dict, keep_nonternary=CENSUS_KEEP_NONTERNARY) -> dict:
@@ -2558,7 +2559,7 @@ def small_float_layout(ty: str, latents, layout: dict, keep: str = "") -> dict:
         raise SystemExit(f"--small-float {ty}: BF16 or F32")
     out = copy.deepcopy(layout)
     n_lat = n_par = n_keep = 0
-    keep_re = re.compile(keep) if keep else None  # --small-float-keep: these Q8_0 latents stay Q8_0 (bm-926 owner 12-21)
+    keep_re = re.compile(keep) if keep else None  # --small-float-keep: these stay Q8_0 (bm-926)
     for n, lat in latents.items():
         gs = layout["by_param"].get(n, [])
         if not gs or any(layout["targets"][g]["type"] != "Q8_0" for g in gs):

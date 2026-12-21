@@ -61,6 +61,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_resume_unmap_cpu.py": ("qad", "runctl"),  # bm-930: a resume keeps no mapping of the checkpoint
     "test_gguf_reteach_cpu.py": ("qad",),  # bm-931: an eval set re-taught by a reference GGUF
     "test_ternary.py": ("ternary",),
+    "test_ple_q2_rows.py": ("ternary", "export"),
     "test_ternary_fold_chunk.py": ("ternary",),
     "test_ternary_serve_batch_cpu.py": ("ternary",),
     "test_tern_cuda.py": ("kernels", "ternary"),  # the ternary serve kernels (bm-930), CUDA only
