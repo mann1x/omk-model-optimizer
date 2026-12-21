@@ -4370,9 +4370,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grid-levels", type=int, default=1, help="ternary latents trained on the symmetric integer "
                     "grid {-L..L} x d (same folded basis and 128-groups as PTQ1_0, so ternary is a nested subset; "
                     "training only, never exported). 1 = the ternary codec. bm-926 progressive test, phase 1")
-    ap.add_argument("--grid-table", default="", choices=["", "r15"], help="bm-934 KTQ3_0: ternary latents trained on a "
+    ap.add_argument("--grid-table", default="", choices=["", "r15", "r15s16"],
+                    help="bm-934 KTQ3_0: ternary latents trained on a "
                     "fixed integer level table x d per 128-group (r15 = {0,+-1,+-2,+-3,+-5}, the 3*t1 + 2*t2 two-trit "
-                    "code), same folded basis as PTQ1_0; exported only as served weights (--phase export --out-hf)")
+                    "code), same folded basis as PTQ1_0; r15s16 = the same levels, fp16 per 256 x 3-bit per 16; "
+                    "exported only as served weights (--phase export --out-hf)")
     ap.add_argument("--data-skip", type=int, default=0, help="fresh run: start the data cursor this many rows into the "
                     "order (a resume continues from the checkpoint's rows_done). bm-926 progressive test: phase 3 of "
                     "a two-phase arm trains on the rows after phase 1's, as one run of the summed steps would")

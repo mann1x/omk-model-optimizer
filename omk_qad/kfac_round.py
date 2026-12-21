@@ -126,7 +126,7 @@ GGML_TYPES = ("IQ1_S", "IQ1_M")
 KERNEL_TYPES = ("IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q8_0",
                 "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1")  # project kernels
 TERNARY_TYPES = ("PTQ1_0", "PQ2_0")  # bm-926 v2: rounded in the folded (Hadamard) basis, see TernaryNative
-GRID_TYPES = ("R15",)  # bm-934 KTQ3_0: a fixed-table grid of a ternary layout target (training grid), see GridNative
+GRID_TYPES = ("R15", "R15S16")  # bm-934 KTQ3_0: fixed-table grids of a ternary target (training grid), see GridNative
 FOLDED_TYPES = (*TERNARY_TYPES, *GRID_TYPES)  # rounded in the student layout's folded basis, saved as folded seeds
 QTYPES = (*KERNEL_TYPES, *GGML_TYPES, *FOLDED_TYPES)
 AUTO = "auto"  # --qtype auto: each layer takes the type its --ref gate_up tensor carries (a mixed ladder tier)
@@ -172,11 +172,16 @@ class GridNative:
     @staticmethod
     def encode(qtype: str, x: torch.Tensor, importance: torch.Tensor | None = None) -> torch.Tensor:
         """uint8 [rows, cols / 128, 130] of float32 ``x`` [rows, cols] (folded basis)."""
-        from .ternary import G, clamped_importance, grid_quant
+        from .ternary import SUBSCALE_TABLES, G, clamped_importance, grid_quant
 
         rows, cols = x.shape
         ready = None if importance is None else clamped_importance(importance, rows, cols, x.device)
         q, d = grid_quant(x.float(), 0, ready, return_qd=True, table=qtype.lower())
+        if qtype.lower() in SUBSCALE_TABLES:  # per super-group: int8 codes + the float32 per-sub scales (exact)
+            sup = SUBSCALE_TABLES[qtype.lower()][0]
+            codes = q.reshape(rows, cols // sup, sup).to(torch.int8).view(torch.uint8)
+            dd = d.float().contiguous().view(torch.uint8).reshape(rows, cols // sup, -1)
+            return torch.cat([codes, dd], -1)
         codes = q.to(torch.int8).view(torch.uint8)  # [rows, cols / G, G]
         dd = d.half().contiguous().view(torch.uint8).reshape(rows, cols // G, 2)
         return torch.cat([codes, dd], -1)
@@ -185,8 +190,14 @@ class GridNative:
     def decode(qtype: str, packed: torch.Tensor, rows: int, cols: int,
                dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """[rows, cols] served values (folded basis) of a payload."""
-        from .ternary import G
+        from .ternary import SUBSCALE_TABLES, G
 
+        if qtype.lower() in SUBSCALE_TABLES:
+            sup, sub, _ = SUBSCALE_TABLES[qtype.lower()]
+            p = packed.reshape(rows, cols // sup, sup + 4 * (sup // sub))
+            q = p[..., :sup].contiguous().view(torch.int8).float().reshape(rows, cols // sup, sup // sub, sub)
+            d = p[..., sup:].contiguous().view(torch.float32).reshape(rows, cols // sup, sup // sub, 1)
+            return (q * d).reshape(rows, cols).to(dtype)
         p = packed.reshape(rows, cols // G, G + 2)
         q = p[..., :G].contiguous().view(torch.int8).float()
         d = p[..., G:].contiguous().view(torch.float16).float()  # [rows, cols / G, 1]
@@ -808,6 +819,8 @@ def main(argv=None) -> None:
                     help="which MLP tensors are rounded: gate_up (routed gate_up only, the default), routed (+ the "
                          "routed down, needs dn_A in the factors), all (+ the dense gate/up/down, needs --dense "
                          "factors); more than gate_up needs --qtype auto")
+    ap.add_argument("--skip-stems", default="", help="comma list of stems of --stems NOT to round (bm-934: the "
+                    "tensors a recipe protects at a llama type, e.g. ffn_down,attn_v,attn_output)")
     ap.add_argument("--method", default="gptq", choices=METHODS)
     ap.add_argument("--damp", type=float, default=0.01, help="GPTQ damping, fraction of mean diag(A)")
     ap.add_argument("--ste", type=int, default=0, help="STE refinement steps after the method (0 = none)")
@@ -863,6 +876,10 @@ def main(argv=None) -> None:
         base = HfExperts(a.base_hf)
     ref = Gguf(a.ref) if a.ref else None
     stems = STEM_SETS[a.stems]
+    skip = [x for x in getattr(a, "skip_stems", "").split(",") if x]  # bm-934 recipes: protected stems are not
+    if sorted(set(skip) - set(stems)):  # rounded here (their layout type is a llama type, frozen in the QAD)
+        raise SystemExit(f"KFACR_FAIL --skip-stems {sorted(set(skip) - set(stems))} not in --stems {a.stems}")
+    stems = [st for st in stems if st not in skip]
     qtypes = layer_qtypes(a.qtype, ref, layers, stems)
     for qt in sorted(set(qtypes.values())):
         native(qt)  # fail early on an unsupported type (or a libggml type without --llama-cpp)
@@ -1074,9 +1091,10 @@ def main(argv=None) -> None:
                 w0_all = w0_all[None]
             group = group_of(w0_all.shape[2])
             if qt in FOLDED_TYPES:  # every 128-column ternary group is solved alone: the finest exact error feedback
+                from .ternary import SUBSCALE_TABLES
                 from .ternary import G as TERN_G
 
-                group = TERN_G
+                group = SUBSCALE_TABLES.get(qt.lower(), (TERN_G,))[0]  # a sub-scale grid: its fp16 super-group
             n_exp = w0_all.shape[0] if not a.experts else min(a.experts, w0_all.shape[0])
             if routed:
                 w_e = (fac["n"] / n_scored).tolist()  # weight of each expert's quadratic in the per-scored-token mean

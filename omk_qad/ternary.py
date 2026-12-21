@@ -118,7 +118,15 @@ GRID_TABLES = {
     # +-3, +-5} x d, one fp16 d per 128-group, folded basis as PTQ1_0. Normalised {0, .2, .4, .6, 1}: the Gaussian
     # Lloyd-Max 9-level code the screen learned on every tensor (omk_qad/recipes/ktq3/screen.py, arm r15_kfac).
     "r15": (0, 1, 2, 3, 5),
+    # bm-934 "r15S256s16" (owner 2026-12-21 20:37 CET, grid-shaping research +1.24 dB median kfac over r15 on the 12
+    # screen tensors): the same trit code on r15's levels, scaled per 16 weights by d_j = D x k_j / 8 with ONE fp16 D
+    # per 256 and a 3-bit k_j in 1..8 per 16 (3.17 + 16/256 + 3/16 -> the same 3.5 bpw as r15's two fp16 per 256).
+    # Training / export (served values) only; no GGUF codec yet. See SUBSCALE_TABLES and _subscale_quant.
+    "r15s16": (0, 1, 2, 3, 5),
 }
+SUBSCALE_TABLES = {"r15s16": (256, 16, 3)}  # table -> (weights per fp16 super-scale, weights per sub-scale, bits)
+SUBSCALE_STARTS = (0.45, 0.6, 0.75, 0.9, 1.05)  # per-16 fit: initial s = absmax / max(table) x these (the sim's)
+SUBSCALE_SUPER = (1.0, 0.94, 0.88)  # D = fp16(f x max s_j): the f with the lowest weighted error is kept
 GRID_STARTS = (1.0, 0.9, 0.8)  # table grids: initial d = absmax / max(table) x these, the best weighted fit is kept
 
 
@@ -171,6 +179,10 @@ def _table_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters:
     """
     if table not in GRID_TABLES:
         raise ValueError(f"grid table {table!r}: one of {sorted(GRID_TABLES)}")
+    if table in SUBSCALE_TABLES:  # its own contract (per-16 scales); r15's path below is untouched
+        q, d, _, _ = _subscale_quant(x, table, ready, iters)
+        rows, n = x.shape
+        return (q, d) if return_qd else (q * d[..., None]).reshape(rows, n)
     if table == "r15" and x.is_cuda and os.environ.get("OMK_QAD_GRID_KERNEL", "0") == "1":
         from .ktq3_cuda import (
             table_quant_r15,  # bm-934: the whole search in one kernel; not these bits, no worse fit
@@ -207,6 +219,64 @@ def _table_quant_torch(x: torch.Tensor, table: str, ready: torch.Tensor | None, 
     if return_qd:
         return best_q, best_d
     return (best_q * best_d[..., None]).reshape(rows, n)
+
+
+def _subscale_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters: int):
+    """Two-level-scale table grid (``SUBSCALE_TABLES``): (q [rows, n/sub, sub], d [rows, n/sub], D, k).
+
+    Per sub-group of ``sub`` weights: an importance-weighted least-squares scale s_j by alternation from each of
+    ``SUBSCALE_STARTS`` (the lowest weighted error kept). Stored: D = fp16(f x max_j s_j) per ``sup`` weights and
+    k_j = clamp(round(s_j / D x 2^bits), 1, 2^bits); served scale d_j = D x k_j / 2^bits (exact in float32), the codes
+    re-rounded to the nearest level at d_j. Of the ``SUBSCALE_SUPER`` factors f the one with the lowest weighted error
+    of the served values is kept. ``ready``: [n/128, 128] or [rows, n/128, 128] (as :func:`grid_quant`).
+    Returns q (signed table levels, float32), d (float32), D (fp16 values in float32) [rows, n/sup], k (int64 1..2^bits)
+    [rows, n/sub]. ``iters`` + 2 alternations per start (the sim's 6 at the default 4).
+    """
+    sup, sub, bits = SUBSCALE_TABLES[table]
+    rows, n = x.shape
+    if n % sup:
+        raise ValueError(f"{table}: row length {n} is not a multiple of {sup}")
+    lv = torch.tensor(GRID_TABLES[table], dtype=torch.float32, device=x.device)
+    w = x.detach().float().reshape(rows, n // sub, sub)
+    if ready is None:
+        imp = torch.ones_like(w)
+    else:
+        r = ready.to(w.device).float()
+        imp = (r.expand(rows, n // G, G) if r.dim() == 2 else r).reshape(rows, n // sub, sub)
+    tiny = torch.finfo(torch.float32).tiny
+    amax = w.abs().amax(-1).clamp_min(tiny)
+    best_s = amax / lv[-1]
+    best_e = torch.full_like(amax, float("inf"))
+    for f0 in SUBSCALE_STARTS:
+        s = amax * f0 / lv[-1]
+        for _ in range(iters + 2):
+            q = _table_round(w / s[..., None], lv)
+            s_new = (imp * q * w).sum(-1) / (imp * q * q).sum(-1).clamp_min(tiny)
+            s = torch.where(s_new > 0, s_new, s)
+        q = _table_round(w / s[..., None], lv)
+        e = (imp * (q * s[..., None] - w) ** 2).sum(-1)
+        k = e < best_e
+        best_e, best_s = torch.where(k, e, best_e), torch.where(k, s, best_s)
+    per, lvl = sup // sub, 2 ** bits
+    sb = best_s.reshape(rows, n // sup, per)
+    out = None
+    for f in SUBSCALE_SUPER:
+        big = (sb.amax(-1) * f).half().float().clamp_min(tiny)
+        k = (sb / big[..., None] * lvl).round().clamp(1, lvl)
+        d = (big[..., None] * k / lvl).reshape(rows, n // sub)
+        q = _table_round(w / d[..., None], lv)
+        e = (imp * (q * d[..., None] - w) ** 2).reshape(rows, n // sup, -1).sum(-1)
+        if out is None:
+            out = [q, d, big, k, e]
+        else:
+            m = e < out[4]
+            ms = m[..., None].expand(rows, n // sup, per).reshape(rows, n // sub)
+            out = [torch.where(ms[..., None], q, out[0]), torch.where(ms, d, out[1]), torch.where(m, big, out[2]),
+                   torch.where(m[..., None], k, out[3]), torch.where(m, e, out[4])]
+    q, d, big, k, _ = out
+    zero = (big <= tiny)[..., None].expand(rows, n // sup, per).reshape(rows, n // sub)
+    q[zero] = 0
+    return q, d, big, k.reshape(rows, n // sub).long()
 
 
 def decode(trits: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
