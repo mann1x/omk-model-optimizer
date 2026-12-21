@@ -2542,7 +2542,7 @@ def protect_export_layout(a, plan: dict, teacher: dict, latents, layout: dict) -
     return out
 
 
-def small_float_layout(ty: str, latents, layout: dict) -> dict:
+def small_float_layout(ty: str, latents, layout: dict, keep: str = "") -> dict:
     """``--small-float BF16|F32``: the export's Q8_0 non-ternary tensors written as float (opencoti 57.127, #2977).
 
     Every latent whose targets are all Q8_0 (the hyper-connection mixers, linear-attention a / b, the n-gram key /
@@ -2557,10 +2557,14 @@ def small_float_layout(ty: str, latents, layout: dict) -> dict:
     if ty not in ("BF16", "F32"):
         raise SystemExit(f"--small-float {ty}: BF16 or F32")
     out = copy.deepcopy(layout)
-    n_lat = n_par = 0
+    n_lat = n_par = n_keep = 0
+    keep_re = re.compile(keep) if keep else None  # --small-float-keep: these Q8_0 latents stay Q8_0 (bm-926 owner 12-21)
     for n, lat in latents.items():
         gs = layout["by_param"].get(n, [])
         if not gs or any(layout["targets"][g]["type"] != "Q8_0" for g in gs):
+            continue
+        if keep_re is not None and keep_re.search(n):
+            n_keep += 1
             continue
         w = lat.served(torch.float32).detach().to("cpu").clone()
         lat.protect, lat._protected = w, None
@@ -2571,7 +2575,10 @@ def small_float_layout(ty: str, latents, layout: dict) -> dict:
     conv = [g for g, t in out["targets"].items() if "ple_conv1d" in g and t["type"] in FLOAT_TYPES]
     for g in conv:
         out["targets"][g]["type"] = ty
-    say(f"EXPORT_SMALL_FLOAT {n_lat} Q8_0 latents ({n_par} weights, served values) + {len(conv)} n-gram conv1d -> {ty}")
+    say(f"EXPORT_SMALL_FLOAT {n_lat} Q8_0 latents ({n_par} weights, served values) + {len(conv)} n-gram conv1d -> {ty}"
+        + (f"; {n_keep} Q8_0 latents kept at Q8_0 (--small-float-keep {keep!r})" if keep else ""))
+    if keep and not n_keep:
+        raise SystemExit(f"--small-float-keep {keep!r}: matched no Q8_0 latent")
     if not n_lat:
         raise SystemExit("--small-float: no Q8_0 latent in this layout")
     return out
@@ -4169,7 +4176,7 @@ def phase_export(a) -> None:
     if getattr(a, "small_float", ""):
         if plan or a.ref_ids:
             raise SystemExit("--small-float is an export of its own (no --protect, no --ref-ids)")
-        layout = small_float_layout(a.small_float, latents, layout)
+        layout = small_float_layout(a.small_float, latents, layout, getattr(a, "small_float_keep", ""))
     if plan:
         layout = protect_export_layout(a, plan, teacher, latents, layout)
     elif a.init_latents:  # the untrained seed itself: the gate that a seeded run starts where the rounding ended
@@ -4290,6 +4297,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "of every ternary matmul in the folded basis, as a CPU runtime does (opencoti #2960)")
     ap.add_argument("--small-float", default="", help="export: write the Q8_0 non-ternary tensors (served values) "
                     "and the n-gram conv1d as BF16 or F32 instead (opencoti 57.127 #2977)")
+    ap.add_argument("--small-float-keep", default="", help="export --small-float: regex of latent names whose Q8_0 "
+                    "targets stay Q8_0 (e.g. '\\.shared_expert\\.': the shared experts exactly as trained)")
     ap.add_argument("--ref-gguf-small", default="", help="export --ref-ids --ref-q8-act: this export manifest's "
                     "Q8_0 / F16 non-ternary tensors served as the GGUF stores them, Q8_0 ones with q8_0 inputs (#2975)")
     ap.add_argument("--ref-mtp-logits", default="", help="export --ref-ids: also the MTP head's logits, one row per "
