@@ -5,6 +5,8 @@
   (:func:`quantize_q8x`: ggml's quantize_row_q8_1 values + the exact integer sum per 32). All three formats share
   one thread geometry, so the timings compare per byte read. Not opencoti's kernel: a reference for its port.
 * :func:`dequant` -- KTQ3_0 -> fp16, equal to ``float16(ktq3_codec.decode(...))``.
+* :func:`table_quant_r15s16` -- ``ternary.grid_quant(table="r15s16")`` in one kernel, BIT-EXACT with the torch path
+  (torch's own CUDA sum order; ``tests/test_ktq3_r15s16_cuda.py``). Used with ``OMK_QAD_GRID_KERNEL=1``.
 * :func:`table_quant_r15` -- ``ternary.grid_quant(table="r15")`` in ONE kernel (one warp per 128-group, the whole
   3-start alternation search in registers, fixed-order warp sums: deterministic, memory-bound). Not torch's bits
   (the format fixes decode, not encode); valid, deterministic, and at least as good per group as the torch path
@@ -27,13 +29,13 @@ BYTES = {"KTQ3_0": 54, "PTQ1_0": 28, "Q4_0": 72, "KTQ3A": 56}
 _TINY = torch.finfo(torch.float32).tiny
 
 
-def _build(name: str, src: Path):
-    """Build / load the ktq3 extension ``name`` from ``src`` (ktq3.cpp + ktq3.cu + ktq3_launch.h)."""
+def _build(name: str, src: Path, stem: str = "ktq3"):
+    """Build / load the extension ``name`` from ``src`` (``stem``.cpp + ``stem``.cu + ``stem``_launch.h)."""
     from modelopt.torch.utils.cpp_extension import load_cpp_extension
 
     return load_cpp_extension(
         name=name,
-        sources=[src / "ktq3.cpp", src / "ktq3.cu"],
+        sources=[src / f"{stem}.cpp", src / f"{stem}.cu"],
         cuda_version_specifiers=">=11.8",
         fail_msg="omk_qad KTQ3_0 CUDA kernels are unavailable.",
         extra_cuda_cflags=["-O3", "--fmad=false"],
@@ -148,6 +150,44 @@ def table_quant_r15(x: torch.Tensor, ready: torch.Tensor | None, iters: int, ret
     imp = _tiled_importance(ready, rows, n // G, w.device)
     a, b = ext.r15_fused(w, imp, int(iters), bool(return_qd), out_dtype, int(starts), int(lpg or R15_LPG))
     return (a, b) if return_qd else a
+
+
+def _ext_s16():
+    """The r15s16 extension (``kernels/ktq3/r15s16.*``, its own build: the r15 extension is untouched)."""
+    if not hasattr(_ext_s16, "mod"):
+        _ext_s16.mod = _build("omk_cuda_ext_ktq3_r15s16", Path(__file__).parent / "kernels" / "ktq3", "r15s16")
+    return _ext_s16.mod
+
+
+def table_quant_r15s16(x: torch.Tensor, ready: torch.Tensor | None, iters: int, return_qd: bool,
+                       full: bool = False):
+    """``ternary._table_quant(x, "r15s16", ready, iters, return_qd)`` in ONE CUDA kernel, bit-exact with torch.
+
+    Same bits as ``ternary._subscale_quant`` on CUDA: codes, scales d, fp16 D, 3-bit k (``kernels/ktq3/r15s16.cu``).
+    ``x`` [rows, n] (n % 256 == 0) float32 / float16 / bfloat16 on CUDA (read as is). ``ready`` as
+    :func:`ternary.grid_quant` ([n / 128, 128] or [rows, n / 128, 128]; None = unweighted). Returns the values q * d
+    float32 [rows, n], or with ``return_qd`` (q float32 [rows, n / 16, 16], d float32 [rows, n / 16]), or with
+    ``full`` (q, d, D float32 [rows, n / 256], k int64 [rows, n / 16]) = ``_subscale_quant``'s tuple.
+    """
+    from .ternary import GRID_TABLES, SUBSCALE_STARTS, SUBSCALE_SUPER, SUBSCALE_TABLES
+
+    if GRID_TABLES["r15s16"] != (0, 1, 2, 3, 5) or SUBSCALE_TABLES["r15s16"] != (256, 16, 3):
+        raise ValueError("r15s16 kernel: built for levels (0, 1, 2, 3, 5), 256 / 16 / 3 bits")
+    rows, n = x.shape
+    if n % 256:
+        raise ValueError(f"r15s16: row length {n} is not a multiple of 256")
+    w = x.detach()
+    if w.dtype not in _IN_DTYPES:
+        w = w.float()
+    w = w.contiguous()
+    if w.data_ptr() % 16:
+        w = w.clone()
+    imp = _tiled_importance(ready, rows, n // 128, w.device)
+    q, d, big, k = _ext_s16().r15s16_quant(w, imp, int(iters), bool(return_qd or full),
+                                           list(SUBSCALE_STARTS), list(SUBSCALE_SUPER))
+    if full:
+        return q, d, big, k.long()
+    return (q, d) if return_qd else q
 
 
 # ------------------------------------------------------------------------------------------------ microbenchmark

@@ -180,6 +180,12 @@ def _table_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, iters:
     if table not in GRID_TABLES:
         raise ValueError(f"grid table {table!r}: one of {sorted(GRID_TABLES)}")
     if table in SUBSCALE_TABLES:  # its own contract (per-16 scales); r15's path below is untouched
+        if table == "r15s16" and x.is_cuda and os.environ.get("OMK_QAD_GRID_KERNEL", "0") == "1":
+            from .ktq3_cuda import (
+                table_quant_r15s16,  # bm-934: one kernel, bit-exact with _subscale_quant
+            )
+
+            return table_quant_r15s16(x, ready, iters, return_qd)
         q, d, _, _ = _subscale_quant(x, table, ready, iters)
         rows, n = x.shape
         return (q, d) if return_qd else (q * d[..., None]).reshape(rows, n)
