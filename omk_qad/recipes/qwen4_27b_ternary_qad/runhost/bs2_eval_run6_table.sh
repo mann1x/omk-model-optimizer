@@ -30,4 +30,7 @@ while kill -0 "$CHILD" 2>/dev/null; do
   sleep 20
 done
 wait "$CHILD"
+# the drain leaves a full checkpoint (~61 GB: the scored weights + one step on TABLE); it has no use, and it pushed
+# /mnt/sdc under run6's 130 GB resume floor on 2026-12-21. The measurement is the EVAL line in $BL.
+E=$B/stage2/evaltbl; grep -q '"status": "drained"' "$E/state.json" 2>/dev/null && rm -f "$E/last.pt" && say "ET_CLEAN $TAG removed the drain checkpoint"
 grep -aq '^EVAL {"tag": "init"' "$BL" && say "ET_DONE $TAG" || say "ET_FAIL $TAG trainer ended without an init EVAL ($(grep -a "Error\|Traceback\|SystemExit" "$BL" | tail -n 1 | cut -c1-200))"
