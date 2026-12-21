@@ -218,14 +218,15 @@ def param_shapes(model: nn.Module) -> dict[str, list[int]]:
     out = {n: list(p.shape) for n, p in model.named_parameters()}
     for name, (parent, attr) in table_modules(model).items():
         mod = getattr(parent, attr)
-        if isinstance(mod, (FrozenRows, TernaryRows)):
+        if isinstance(mod, (FrozenRows, TernaryRows, Q2Rows)):
             out[name + ".weight"] = [mod.num_embeddings, mod.embedding_dim]
     return out
 
 
 def trainable_tables(model: nn.Module) -> list[str]:
     """Tables still held as an ``nn.Embedding`` parameter (a student must have none: it would train 20B weights)."""
-    return [n for n, (p, a) in table_modules(model).items() if not isinstance(getattr(p, a), (FrozenRows, TernaryRows))]
+    held = (FrozenRows, TernaryRows, Q2Rows)
+    return [n for n, (p, a) in table_modules(model).items() if not isinstance(getattr(p, a), held)]
 
 
 def read_table_file(path: str | Path) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], dict]:

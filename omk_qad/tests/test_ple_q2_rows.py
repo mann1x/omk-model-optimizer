@@ -60,3 +60,17 @@ def test_gguf_q2_0_registered():
     register_gguf_types(gguf)
     qt = gguf.GGMLQuantizationType["Q2_0"]
     assert int(qt) == 42 and gguf.GGML_QUANT_SIZES[qt] == (64, 18)
+
+
+def test_q2_table_is_a_held_table():
+    """A Q2Rows table is no trainable parameter and keeps its shape in param_shapes (the RUN_REFUSED gate)."""
+    raw, _ = _table(rows=32)
+    ple = torch.nn.Module()
+    ple.ple_embedding = torch.nn.Module()
+    ple.ple_embedding.ngram_embedding = torch.nn.Embedding(32, 128)
+    model = torch.nn.Module()
+    model.ple = ple
+    assert ple_table.trainable_tables(model) == ["ple.ple_embedding.ngram_embedding"]
+    ple.ple_embedding.ngram_embedding = ple_table.Q2Rows(torch.from_numpy(raw.copy()), 128)
+    assert ple_table.trainable_tables(model) == []
+    assert ple_table.param_shapes(model)["ple.ple_embedding.ngram_embedding.weight"] == [32, 128]
