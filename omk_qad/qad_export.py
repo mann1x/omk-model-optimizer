@@ -560,4 +560,14 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
                          f"{len(not_exported)} {not_exported[:5]}, extra {len(not_in_source)} {not_in_source[:5]}")
     if not eog["ok"]:
         raise SystemExit(f"EXPORT VERIFY FAILED: end-of-generation metadata: {eog['problems']}")
+    if counts.get("KTQ3_0"):
+        # bm-926 (owner 2026-12-22 22:32 "Ok to ktq3 merged"): KTQ3_0 files ship the merged shared-input layout
+        # (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject), a byte-for-byte rejoin of the tensors verified above
+        # (merge_layout re-checks every tensor against this split file). PTQ1_0 and the rest stay split.
+        from .gguf_merge import merge_layout
+
+        report["merged_layout"] = merge_layout(out)
+        report["size_bytes"] = out.stat().st_size
+        log.info("merged layout %s", report["merged_layout"])
+        out.with_suffix(".export.json").write_text(json.dumps(report, indent=1))
     return report

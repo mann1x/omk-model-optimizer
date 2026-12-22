@@ -109,6 +109,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_grpo_merge_cpu.py": ("recovery",),  # omk-grpo env: no pytest, run as a module (bm-898)
     "test_runctl_cpu.py": ("runctl",),
     "test_gguf_score_cpu.py": ("gguf",),  # bm-921: GGUF vs the cache eval set (was a run-dir script)
+    "test_gguf_merge_cpu.py": ("gguf",),  # bm-926: KTQ3_0 exports in the merged layout (owner 2026-12-22)
     "test_gguf_unmerge_cpu.py": ("gguf",),  # bm-921: qwen35 shared-input split (was runs/v6_kfac/scripts/v6_unmerge.py)
     "test_gguf_swap_cpu.py": ("gguf",),  # bm-905: donor tensor swap (ssm_a of Bonsai 2.5 into the s1350 GGUF)
     "test_gguf_swap_tensor_cpu.py": ("gguf",),  # bm-926: one tensor retyped (Q2_0 n-gram table into a ternary export)
