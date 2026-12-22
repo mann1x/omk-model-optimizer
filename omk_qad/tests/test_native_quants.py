@@ -18,7 +18,15 @@ import numpy as np
 import pytest
 import torch
 
-from omk_qad.tests.test_qad_cpu import LLAMA_CPP, TRAIN, WORK, _args, _flat, _run, setup  # noqa: F401
+from omk_qad.tests.test_qad_cpu import (  # noqa: F401
+    LLAMA_CPP,
+    TRAIN,
+    WORK,
+    _args,
+    _flat,
+    _run,
+    setup,
+)
 
 QTYPES = ("IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_S")
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
@@ -149,12 +157,23 @@ def _cache_on(device: str, setup) -> Path:  # noqa: F811
     """
     if device == "cpu":
         return setup["cache"]
+    import transformers
+
     model, lay = setup["moe"]
     cache = WORK / "cache_moe_cuda"
+    # the sharp tiny teacher amplifies any change of the CUDA numerics: a cache kept across a torch / transformers /
+    # CUDA / GPU change failed the lossless gate (klk 0.053, top-k logits off by up to 3.9; bm-926 2026-12-22, cache
+    # of 2026-10-22). The cache records the stack it was built on and is rebuilt when that differs.
+    stack = {"torch": torch.__version__, "cuda": torch.version.cuda, "transformers": transformers.__version__,
+             "gpu": torch.cuda.get_device_name(0)}
+    stamp = cache / "stack.json"
+    if cache.exists() and (not stamp.exists() or json.loads(stamp.read_text()) != stack):
+        shutil.rmtree(cache)
     if not all((cache / f).exists() for f in ("cache.json", "imatrix.pt")):
         _run_on("cuda", "omk_qad.train", "--phase", "cache", "--model", str(model), "--cache", str(cache), "--layout",
                 str(lay), "--device", "cuda", "--data", str(setup["text"]), "--eval-data", str(setup["text"]),
                 "--n-seq", "8", "--n-eval", "2", "--seq", "64", "--shard", "4", "--llama-cpp", str(LLAMA_CPP))
+        stamp.write_text(json.dumps(stack))
     return cache
 
 
