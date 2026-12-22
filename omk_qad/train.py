@@ -2434,6 +2434,43 @@ def _owned(x):
     return x
 
 
+def keep_init_snapshot(a, layout: dict, latents: dict, student, say) -> dict:
+    """--keep-init-classes: copy (CPU) this student's initial values of those classes before a stage-2 load.
+
+    bm-926 (owner 2026-12-22 08:18 CET): score a trained checkpoint with some classes (attention, linear_attn) put
+    back to their untrained start, to measure what training those classes did. Returns {name: (kind, tensor)}.
+    """
+    want = {c for c in (getattr(a, "keep_init_classes", "") or "").split(",") if c}
+    if not want:
+        return {}
+    classes = layout["classes"]
+    unknown = sorted(want - set(classes.values()))
+    if unknown:
+        raise SystemExit(f"--keep-init-classes: unknown class {unknown}")
+    out = {}
+    for n, p in student.named_parameters():
+        if classes.get(n) in want:
+            src = latents[n].param.data if n in latents else p.data
+            out[n] = ("latent" if n in latents else "fp", src.detach().to("cpu", copy=True))
+    say(f"KEEP_INIT snapshot {len(out)} tensors of {sorted(want)} "
+        f"({sum(t.numel() for _, t in out.values()) / 1e9:.3f}B values) before the stage-2 load")
+    return out
+
+
+def keep_init_restore(keep: dict, latents: dict, student, say) -> None:
+    """Put the :func:`keep_init_snapshot` values back after the load (latents re-encode on their next use)."""
+    if not keep:
+        return
+    named = dict(student.named_parameters())
+    for n, (kind, t) in keep.items():
+        if kind == "latent":
+            latents[n].param.data.copy_(t)
+            latents[n].touch()
+        else:
+            named[n].data.copy_(t)
+    say(f"KEEP_INIT restored {len(keep)} tensors to their untrained start")
+
+
 def load_state(path: str, latents, student, opt, ctl=None, weights_only: bool = False, device: str | None = None,
                mmap: bool = False) -> dict:
     """Restore a checkpoint written by :func:`save_state`; ``weights_only`` keeps optimizer/RNG/step fresh.
@@ -3373,7 +3410,9 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             src = a.init_from or str(Path(a.out) / "stage1" / "final.pt")
             if not Path(src).exists():
                 raise SystemExit(f"stage 2 needs a finished stage 1: {src} not found")
+            keep = keep_init_snapshot(a, layout, latents, student, say)
             load_state(src, latents, student, None, weights_only=True)
+            keep_init_restore(keep, latents, student, say)
             origin["init_from"] = src
         elif a.init_latents:  # a QAD that starts at a K-FAC rounding, not at W0 (the export gate must reproduce it)
             origin["init_from"] = seed_latents(a.init_latents, latents, say, layout)
@@ -4442,6 +4481,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stage", type=int, choices=[1, 2], default=1)
     ap.add_argument("--branch", default="", help="stage-2 branch name (each variant of stage 2 is its own branch)")
     ap.add_argument("--init-from", default="", help="stage 2: stage-1 final.pt (default <out>/stage1/final.pt)")
+    ap.add_argument("--keep-init-classes", default="",
+                    help="stage 2: comma list of layout classes kept at their untrained start (not loaded from "
+                         "--init-from): scores a checkpoint with those classes reset (bm-926 attention test)")
     ap.add_argument("--init-latents", default="", help="train (fresh run) / export (no --load): directory of "
                     "omk_qad.kfac_round --save-latents files; the routed gate_up latents start from that rounding's "
                     "W_adj instead of W0 (bm-892 seeded QAD)")
