@@ -600,6 +600,7 @@ def _phase_cache(a, dtype, st: State, control: RunControl) -> None:
               "teacher_ppl": math.exp(sum(q[2] for q in parts) / (len(ex) * (a.seq - 1))),
               "family": torch.tensor(fam, dtype=torch.int32), "families": names, "identity": isha,
               **({"role": ev_role} if ev_role is not None else {})}
+        ev = families_from_row_ids(ev, fams, say)  # one roles file: families = the row ids' sources
         atomic_torch_save(ev, ev_p)
         say(f"eval: {len(ex)} x {a.seq} tokens ({a.n_eval} per family {names}); teacher ppl "
             f"{ev['teacher_ppl']:.3f}; top-{a.topk} mass {ev['val'].float().exp().sum(-1).mean().item():.4f}")
@@ -739,6 +740,59 @@ def cache_ref(cache) -> str | dict:
     """What identifies a finished cache to its eval sets: its identity hash, or (before identity) its cache.json."""
     meta = json.loads((Path(cache) / "cache.json").read_text())
     return meta["identity"] if "identity" in meta else file_id(Path(cache) / "cache.json")
+
+
+SESSION_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]+")
+
+
+def family_of_row_id(rid: str) -> str:
+    """Eval family of a ``.roles.jsonl`` row id ``<source>/<hash>``: its source.
+
+    Capture-session ids (``20261218-035434-e1db19/...``) are one family, ``sessions``.
+    """
+    src = str(rid).split("/", 1)[0]
+    return "sessions" if SESSION_ID.fullmatch(src) else src
+
+
+def families_from_row_ids(ev: dict, eval_files: list, say=None) -> dict:
+    """Per-source eval families for an eval set built from ONE ``.roles.jsonl`` file (bm-926, owner 2026-12-22).
+
+    A cache names one family per --eval-data file, so the 27B caches (all sources windowed into one
+    ``eval.roles.jsonl``) reported a single family and no per-source KL since the recipe began. The source of every
+    row is in its ``id``: rows are matched to the file by their tokens (all of them must match, in order), then
+    ``family`` / ``families`` are replaced by the sources. Anything else (several files, rows without ids, a row
+    that does not match) leaves ``ev`` as it is and says why.
+    """
+    names = ev.get("families") or []
+    if len(names) != 1 or len(eval_files) != 1 or not str(eval_files[0]).endswith(".roles.jsonl"):
+        return ev
+    path, n = Path(eval_files[0]), len(ev["x"])
+    if not path.exists():
+        say and say(f"EVAL_FAMILIES kept 1 family: {path} not found")
+        return ev
+    ids = []
+    with open(path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if "id" not in row:
+                say and say(f"EVAL_FAMILIES kept 1 family: {path.name} rows carry no id")
+                return ev
+            if not torch.equal(torch.tensor(row["ids"], dtype=torch.int32), ev["x"][len(ids)].to(torch.int32)):
+                say and say(f"EVAL_FAMILIES kept 1 family: eval row {len(ids)} is not row {len(ids)} of {path.name}")
+                return ev
+            ids.append(row["id"])
+            if len(ids) == n:
+                break
+    if len(ids) != n:
+        say and say(f"EVAL_FAMILIES kept 1 family: {path.name} has {len(ids)} rows, the eval set {n}")
+        return ev
+    fams = [family_of_row_id(i) for i in ids]
+    order = sorted(set(fams), key=lambda q: (-fams.count(q), q))
+    ev = {**ev, "family": torch.tensor([order.index(q) for q in fams], dtype=torch.int32), "families": order}
+    say and say("EVAL_FAMILIES " + json.dumps({q: fams.count(q) for q in order}))
+    return ev
 
 
 def evalset_path(cache, name: str) -> Path:
@@ -3264,6 +3318,11 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     # it needs only the cache's metadata, so it can be reproduced without the teacher pass that made eval.pt
     ev_p = Path(a.cache) / "eval.pt"
     ev = torch.load(ev_p) if ev_p.exists() or not sft else None
+    if ev is not None:  # per-source families of a one-file roles eval set (cache.json names the file)
+        cj = Path(a.cache) / "cache.json"
+        files = [q for q in json.loads(cj.read_text())["args"].get("eval_data", "").split(",") if q] if cj.exists() \
+            else []
+        ev = families_from_row_ids(ev, files, say)
     if ev is not None and getattr(a, "anchor_as_teacher", False) and ev.get("role") is not None:
         ev["role"] = anchor_as_teacher(ev["role"])
     sets = {}
