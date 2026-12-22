@@ -89,9 +89,10 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_qwen4_kfac_ternary_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926 v2: K-FAC ternary seed -> QAD
     "test_qwen4_progressive_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926: grid phase -> --base-ckpt -> ternary
     "test_ktq3_r15_cpu.py": ("kfac", "ternary"),  # bm-934: KTQ3_0 r15 table grid (trainer serve == kfac_round R15)
-    "test_ktq3_codec_cpu.py": ("ternary", "ktq3"),
+    "test_ktq3_codec_cpu.py": ("ternary", "ktq3"),  # bm-934: KTQ3_0 v2 (r15s16) codec + golden + GGUF export
+    "test_ktq3_r15_retired_cpu.py": ("ternary", "ktq3"),  # bm-934: the retired r15 54 B codec (v1 golden, mail #3083)
     "test_ktq3_r15s16_cpu.py": ("kfac", "ternary"),  # bm-934: r15s16 sub-scale grid (serve == kfac_round R15S16)
-    "test_ktq3_cuda.py": ("kernels", "ternary", "ktq3"),  # bm-934: KTQ3_0 CUDA prototype + fused r15 rounding
+    "test_ktq3_cuda.py": ("kernels", "ternary", "ktq3"),  # bm-934: r15 (v1) CUDA mat-vec prototype + fused r15
     "test_ktq3_r15s16_cuda.py": ("kernels", "ternary", "ktq3"),  # bm-934: r15s16 CUDA kernel, bit-exact vs torch
     "test_prog_runner_cpu.py": ("qwen4",),  # bm-926 test 3 runner: drain / resume of every stage (stub commands)
     "test_block_test_cpu.py": ("qwen4", "ternary"),  # bm-926 test 3 block-wise: capture + arms, drain/resume

@@ -946,13 +946,20 @@ def build_student(a, layout: dict):
             raise SystemExit("--grid-table and --grid-levels are exclusive")
         ctl.grid_table = a.grid_table
         ctl.grid_levels = max(GRID_TABLES[a.grid_table])  # > 1: the grid serve path
+    if any(t["type"] == "KTQ3_0" for t in layout["targets"].values()) and ctl.grid_table != "r15s16":
+        if ctl.grid_table == "r15":
+            raise SystemExit("KTQ3_0 is the r15s16 block (v2, 2026-12-22); the r15 54 B KTQ3_0 v1 block is retired and "
+                             "an r15 student has no GGUF type: export it as served weights (--phase export --mode qad "
+                             "--out-hf), or train on --grid-table r15s16")
+        raise SystemExit("KTQ3_0 targets hold the r15s16 grid: pass --grid-table r15s16 (the student trained on it)")
     if ctl.grid_levels > 1:
         # bm-934 (owner 2026-12-19): an export of the SERVED weights in the model basis (--phase export --mode qad
         # --out-hf, recovery.export_dense -> Latent.served) is exact for a grid; a GGUF codec export is not (no codec).
         grid_export = a.phase == "export" and getattr(a, "mode", "") == "qad" and bool(getattr(a, "out_hf", ""))
-        # bm-934: the r15 grid HAS a codec now, KTQ3_0 (omk_qad.ktq3_codec): a GGUF export of it is exact
+        # bm-934: the r15s16 grid HAS a codec, KTQ3_0 v2 (omk_qad.ktq3_codec): a GGUF export of it is exact. The
+        # r15 grid's 54 B block (v1) is retired (owner 2026-12-22 07:03 CET): refused above, never written.
         grid_export |= (a.phase == "export" and getattr(a, "ternary_type", "") == "KTQ3_0"
-                        and ctl.grid_table == "r15")
+                        and ctl.grid_table == "r15s16")
         if a.phase != "train" and not grid_export:
             raise SystemExit("--grid-levels / --grid-table is a training-only grid (no codec): --phase train, or "
                              "--phase export --mode qad --out-hf (served weights, model basis) only")
@@ -960,8 +967,6 @@ def build_student(a, layout: dict):
             + (f"the fixed table {a.grid_table} = +-{GRID_TABLES[a.grid_table]}" if ctl.grid_table else
                f"the symmetric grid {{-{ctl.grid_levels}..{ctl.grid_levels}}}")
             + " x d per 128-group (folded basis, importance-weighted least-squares d, fp16), not the ternary codec")
-    if any(t["type"] == "KTQ3_0" for t in layout["targets"].values()) and ctl.grid_table != "r15":
-        raise SystemExit("KTQ3_0 targets hold the r15 grid: pass --grid-table r15 (the student trained on it)")
     lc = Path(getattr(a, "llama_cpp", None) or layout["llama_cpp"])  # the CLI wins over the layout's record
     if str(lc) != str(layout["llama_cpp"]):
         print(f"codec llama.cpp: {lc} (layout recorded {layout['llama_cpp']})", flush=True)
@@ -4311,8 +4316,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--ternary-type", default="", choices=("", "PQ2_0", "PTQ1_0", "KTQ3_0"),
                     help="export: every ternary target of the layout at this type (PQ2_0 <-> PTQ1_0, same trits; "
-                    "KTQ3_0 = the bm-934 two-trit-plane GGUF type of a --grid-table r15 student, provisional ggml id "
-                    "151, omk_qad.ktq3_codec)")
+                    "KTQ3_0 = the bm-934 r15s16 GGUF type (v2, 112 B / 256) of a --grid-table r15s16 student, "
+                    "provisional ggml id 151, omk_qad.ktq3_codec; an r15 student has no GGUF type: the 54 B v1 block "
+                    "is retired)")
     ap.add_argument("--export-device", default="",
                     help="--phase export: device of the row encoder; the student stays on --device. --device cpu "
                          "--export-device cuda:0 = partial GPU offload: weights in RAM as bf16 + mmap'd checkpoint, "
@@ -4373,8 +4379,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grid-table", default="", choices=["", "r15", "r15s16"],
                     help="bm-934 KTQ3_0: ternary latents trained on a "
                     "fixed integer level table x d per 128-group (r15 = {0,+-1,+-2,+-3,+-5}, the 3*t1 + 2*t2 two-trit "
-                    "code), same folded basis as PTQ1_0; r15s16 = the same levels, fp16 per 256 x 3-bit per 16; "
-                    "exported only as served weights (--phase export --out-hf)")
+                    "code), same folded basis as PTQ1_0; r15s16 = the same levels, fp16 per 256 x 3-bit per 16. "
+                    "Export: served weights (--phase export --out-hf) for both; GGUF (--ternary-type KTQ3_0) for "
+                    "r15s16 only (KTQ3_0 v2)")
     ap.add_argument("--data-skip", type=int, default=0, help="fresh run: start the data cursor this many rows into the "
                     "order (a resume continues from the checkpoint's rows_done). bm-926 progressive test: phase 3 of "
                     "a two-phase arm trains on the rows after phase 1's, as one run of the summed steps would")

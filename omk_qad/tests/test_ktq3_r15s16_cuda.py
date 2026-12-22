@@ -8,14 +8,22 @@ blocks, outliers, subnormals, values on the level midpoints). It follows torch's
 pins that order, so a torch upgrade that changes it fails here instead of silently drifting.
 """
 
+import os
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA kernels", allow_module_level=True)
 
+from omk_qad import ktq3_codec as k
 from omk_qad import ktq3_cuda as kc
-from omk_qad.ternary import _subscale_quant, clamped_importance, grid_quant
+from omk_qad.ternary import _subscale_quant, clamped_importance, grid_quant, subscale_full
+from omk_qad.tests.test_qad_cpu import (
+    setup,  # noqa: F401  (tiny teachers + caches, the export test)
+)
 
 DEV = torch.device("cuda")
 
@@ -149,3 +157,115 @@ def test_grid_quant_hook(monkeypatch):
     q1, d1 = grid_quant(x, 0, ready, return_qd=True, table="r15s16")
     assert len(called) == 2
     assert torch.equal(_bits(v0), _bits(v1)) and torch.equal(_bits(q0), _bits(q1)) and torch.equal(d0, d1)
+
+
+def test_subscale_full_hook_and_codec(monkeypatch):
+    """subscale_full (the exporter's call) takes the kernel with OMK_QAD_GRID_KERNEL=1, bit-exact with torch.
+
+    Its (q, D, k) pack to KTQ3_0 v2 bytes that decode to exactly the served values (signed zeros aside).
+    """
+    g = torch.Generator(device=DEV).manual_seed(12)
+    rows, n = 16, 1024
+    x = torch.randn(rows, n, device=DEV, generator=g) * 0.02
+    x[0, :256] = 0
+    x[1, 16:32] = 0
+    ready = clamped_importance(torch.rand(n, device=DEV, generator=g) + 0.1, rows, n, DEV)
+    monkeypatch.setenv("OMK_QAD_GRID_KERNEL", "0")
+    ref = subscale_full(x, "r15s16", ready)
+    called = []
+    real = kc.table_quant_r15s16
+    monkeypatch.setattr(kc, "table_quant_r15s16", lambda *a, **kw: called.append(1) or real(*a, **kw))
+    monkeypatch.setenv("OMK_QAD_GRID_KERNEL", "1")
+    got = subscale_full(x, "r15s16", ready)
+    assert called and all(torch.equal(_bits(a), _bits(b)) for a, b in zip(ref, got, strict=True))
+    served = grid_quant(x, 0, ready, table="r15s16").cpu().numpy()
+    vals = k.decode(k.pack(*k.from_trainer(*got)), n)
+    assert np.array_equal(vals, served)
+    assert not ((vals.view(np.int32) != served.view(np.int32)) & (vals != 0)).any()
+
+
+def _export_check(model: str, layout: str, final: str, gguf_path: str, imatrix: str) -> None:
+    """In a FRESH process (test_grid_r15s16_export_round_trip_cuda): GGUF KTQ3_0 v2 bytes == the kernel serve's.
+
+    Fresh, because the extension's modelopt import pulls in a pip gguf, after which build_student's Codec refuses the
+    llama.cpp tree's gguf ("a different gguf is already imported", bug-973) -- a test-order trap only: the trainer
+    binds the tree's gguf before the first grid serve loads the extension.
+    """
+    import sys
+
+    from omk_qad import train as T
+    from omk_qad.tests.test_qad_cpu import LLAMA_CPP, _args
+
+    assert os.environ.get("OMK_QAD_GRID_KERNEL") == "1"
+    a = _args(Path(model), device="cuda", latent_dtype="fp16", loss="kl", imatrix=imatrix, grid_table="r15s16",
+              phase="train")
+    student, lats, _, _, _ = T.build_student(a, torch.load(layout, weights_only=False))
+    T.load_state(final, lats, student, None, weights_only=True)
+    sys.path.insert(0, str(LLAMA_CPP / "gguf-py"))
+    import gguf
+
+    from omk_qad.ternary import register_gguf_types
+
+    register_gguf_types(gguf)
+    ktq = {t.name: t for t in gguf.GGUFReader(gguf_path).tensors if t.tensor_type == k.TYPE_ID_TBD}
+    calls = []
+    real = kc.table_quant_r15s16
+    kc.table_quant_r15s16 = lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    seen = 0
+    for lat in lats.values():
+        if lat.basis is None:
+            continue
+        pays = lat.grid_payloads()
+        served = lat.served(torch.float32).reshape(lat.rows, lat.cols).cpu()
+        for seg in lat.segments:
+            raw = np.concatenate([p.numpy() for p in pays[seg.gguf]])
+            assert np.array_equal(raw.reshape(-1), np.asarray(ktq[seg.gguf].data).reshape(-1)), seg.gguf
+            vals = torch.from_numpy(k.decode(raw, lat.cols)).to(DEV)
+            a0 = 0
+            for rows, n, _ in seg.chunks:
+                assert torch.equal(lat._to_model(vals[a0 : a0 + n]).cpu(), served[rows]), seg.gguf
+                a0 += n
+            seen += 1
+    assert ktq and seen == len(ktq) and calls, (len(ktq), seen, len(calls))
+    print(f"EXPORT_CHECK_OK tensors={seen} fused_calls={len(calls)}")
+
+
+def test_grid_r15s16_export_round_trip_cuda(setup):  # noqa: F811  (test_qad_cpu's tiny teachers)
+    """--grid-table r15s16 trained AND exported on CUDA with the kernel on: KTQ3_0 v2 bytes = what training served.
+
+    The GGUF's KTQ3_0 bytes are the kernel serve's (Latent.grid_payloads -> ternary.subscale_full), and they decode
+    (numpy reference) and unfold to exactly Latent.served() with the kernel on (fresh process: :func:`_export_check`).
+    """
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    from omk_qad.tests.test_qad_cpu import TRAIN, WORK, _ternary_layout
+
+    env = {**os.environ, "WANDB_MODE": "disabled", "OMK_QAD_GRID_KERNEL": "1"}
+    torch.cuda.empty_cache()  # the earlier tests' cached blocks: the subprocesses need the room (a shared GPU)
+
+    def run(*args):
+        proc = subprocess.run([sys.executable, *args], capture_output=True, text=True, env=env, check=False)
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        return proc.stdout
+
+    model, lay = setup["dense_tied"]
+    tl = _ternary_layout(lay, WORK / "layout_tied_ktq3.pt", "PTQ1_0")
+    rd, out = WORK / "run_tied_ktq3v2_cuda", WORK / "tied_ktq3_0_v2_cuda.gguf"
+    if rd.exists():
+        shutil.rmtree(rd)
+    train = tuple("cuda" if a == "cpu" else a for a in TRAIN)
+    run("-m", "omk_qad.train", *train, "--model", str(model), "--layout", str(tl), "--cache",
+        str(setup["cache_tied"]), "--out", str(rd), "--steps", "2", "--eval-every", "2", "--save-every", "2",
+        "--lr", "6e-5", "--loss", "kl", "--grid-table", "r15s16")
+    final = rd / "stage1" / "final.pt"
+    run("-m", "omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cuda",
+        "--load", str(final), "--gguf", str(out), "--latent-dtype", "fp16", "--latent-min", "65536",
+        "--ternary-type", "KTQ3_0", "--grid-table", "r15s16")
+    rep = json.loads(out.with_suffix(".export.json").read_text())
+    assert rep["verify_failures"] == [] and rep["type_mismatches"] == [] and rep["type_counts"]["KTQ3_0"] > 0
+    args = [str(model), str(tl), str(final), str(out), str(setup["cache_tied"] / "imatrix.pt")]
+    stdout = run("-c", f"from omk_qad.tests.test_ktq3_r15s16_cuda import _export_check; _export_check(*{args!r})")
+    assert "EXPORT_CHECK_OK" in stdout

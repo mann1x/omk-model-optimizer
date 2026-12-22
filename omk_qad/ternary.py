@@ -117,11 +117,13 @@ GRID_TABLES = {
     # bm-934 KTQ3_0 "r15" (owner 2026-12-19): the ratio-1.5 two-plane code 3*t1 + 2*t2 (t1, t2 trits) = {0, +-1, +-2,
     # +-3, +-5} x d, one fp16 d per 128-group, folded basis as PTQ1_0. Normalised {0, .2, .4, .6, 1}: the Gaussian
     # Lloyd-Max 9-level code the screen learned on every tensor (omk_qad/recipes/ktq3/screen.py, arm r15_kfac).
+    # Its 54 B GGUF block is RETIRED (2026-12-22, omk_qad.ktq3_r15_codec): an r15 student exports only dense (--out-hf).
     "r15": (0, 1, 2, 3, 5),
     # bm-934 "r15S256s16" (owner 2026-12-21 20:37 CET, grid-shaping research +1.24 dB median kfac over r15 on the 12
     # screen tensors): the same trit code on r15's levels, scaled per 16 weights by d_j = D x k_j / 8 with ONE fp16 D
     # per 256 and a 3-bit k_j in 1..8 per 16 (3.17 + 16/256 + 3/16 -> the same 3.5 bpw as r15's two fp16 per 256).
-    # Training / export (served values) only; no GGUF codec yet. See SUBSCALE_TABLES and _subscale_quant.
+    # Its GGUF type is KTQ3_0 v2 (owner 2026-12-22 07:03 CET "replace the old one": omk_qad.ktq3_codec, 112 B / 256).
+    # See SUBSCALE_TABLES and _subscale_quant.
     "r15s16": (0, 1, 2, 3, 5),
 }
 SUBSCALE_TABLES = {"r15s16": (256, 16, 3)}  # table -> (weights per fp16 super-scale, weights per sub-scale, bits)
@@ -283,6 +285,22 @@ def _subscale_quant(x: torch.Tensor, table: str, ready: torch.Tensor | None, ite
     zero = (big <= tiny)[..., None].expand(rows, n // sup, per).reshape(rows, n // sub)
     q[zero] = 0
     return q, d, big, k.reshape(rows, n // sub).long()
+
+
+def subscale_full(x: torch.Tensor, table: str, ready: torch.Tensor | None = None, iters: int = 4):
+    """(q, d, D, k) of a ``SUBSCALE_TABLES`` grid by the SAME path :func:`grid_quant` serves it with.
+
+    The r15s16 CUDA kernel (``OMK_QAD_GRID_KERNEL=1`` on a CUDA tensor, bit-exact with the torch path) or
+    :func:`_subscale_quant`; shapes as :func:`_subscale_quant`. The KTQ3_0 exporter stores D and k from this call, so
+    its bytes decode to exactly the q * d the serve computed (bm-934, ``omk_qad.ktq3_codec``).
+    """
+    if table not in SUBSCALE_TABLES:
+        raise ValueError(f"grid table {table!r} has no sub-scales: one of {sorted(SUBSCALE_TABLES)}")
+    if table == "r15s16" and x.is_cuda and os.environ.get("OMK_QAD_GRID_KERNEL", "0") == "1":
+        from .ktq3_cuda import table_quant_r15s16
+
+        return table_quant_r15s16(x, ready, iters, True, full=True)
+    return _subscale_quant(x, table, ready, iters)
 
 
 def decode(trits: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
@@ -727,21 +745,28 @@ def model_block(widths) -> int:
 
 
 def register_gguf_types(gguf) -> None:
-    """Add PQ2_0 (142) / PTQ1_0 (143) / KTQ3_0 (151, provisional) to gguf-py's type enum and size table (idempotent)."""
+    """Add PQ2_0 (142) / PTQ1_0 (143) / KTQ3_0 v2 (151, provisional) to gguf-py's type enum and size table (idempotent).
+
+    gguf-py's size table is process-wide: a member already registered keeps its entry, so KTQ3_0's (256, 112) is set
+    even when the enum member exists (an older registration in the same process would otherwise keep (128, 54)).
+    """
     from .ktq3_codec import BLOCK_BYTES as KTQ3_BYTES
+    from .ktq3_codec import QK as KTQ3_QK
     from .ktq3_codec import TYPE_ID_TBD
 
     qt = gguf.GGMLQuantizationType
-    sizes = {**BLOCK_BYTES, "KTQ3_0": KTQ3_BYTES}
+    sizes = {**{k: (G, v) for k, v in BLOCK_BYTES.items()}, "KTQ3_0": (KTQ3_QK, KTQ3_BYTES)}  # KTQ3_0 v2: 256 -> 112 B
     for name, val in {**TYPES, "KTQ3_0": TYPE_ID_TBD}.items():
         if val in qt._value2member_map_:
+            if qt._value2member_map_[val].name == name:
+                gguf.GGML_QUANT_SIZES[qt._value2member_map_[val]] = sizes[name]
             continue
         member = int.__new__(qt, val)
         member._name_, member._value_ = name, val
         qt._member_map_[name] = member
         qt._value2member_map_[val] = member
         qt._member_names_.append(name)
-        gguf.GGML_QUANT_SIZES[member] = (G, sizes[name])
+        gguf.GGML_QUANT_SIZES[member] = sizes[name]
     if 42 not in qt._value2member_map_:  # GGML Q2_0 (block_q2_0: 64 values, 18 bytes), the n-gram table's type (bm-926)
         member = int.__new__(qt, 42)
         member._name_, member._value_ = "Q2_0", 42

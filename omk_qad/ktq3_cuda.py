@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""bm-934 KTQ3_0 CUDA prototype (``kernels/ktq3/``): mat-vec, dequant, microbenchmark, fused r15 training rounding.
+"""bm-934 KTQ3 CUDA prototype (``kernels/ktq3/``): mat-vec, dequant, microbenchmark, fused r15 / r15s16 rounding.
 
-* :func:`mmv` -- decode-phase mat-vec of KTQ3_0 / PTQ1_0 / Q4_0 rows with int8 dp4a on q8 activations
+The mat-vec / dequant / benchmark kernels read the RETIRED r15 54 B block (KTQ3_0 v1, ``omk_qad.ktq3_r15_codec``;
+labelled ``KTQ3_R15`` here since 2026-12-22): they are measurements of that layout, not KTQ3_0 v2 (r15s16,
+``omk_qad.ktq3_codec``, 112 B / 256), which has no mat-vec prototype here (opencoti owns the runtime kernels).
+
+* :func:`mmv` -- decode-phase mat-vec of KTQ3_R15 / PTQ1_0 / Q4_0 rows with int8 dp4a on q8 activations
   (:func:`quantize_q8x`: ggml's quantize_row_q8_1 values + the exact integer sum per 32). All three formats share
   one thread geometry, so the timings compare per byte read. Not opencoti's kernel: a reference for its port.
-* :func:`dequant` -- KTQ3_0 -> fp16, equal to ``float16(ktq3_codec.decode(...))``.
+* :func:`dequant` -- KTQ3_R15 -> fp16, equal to ``float16(ktq3_r15_codec.decode(...))``.
 * :func:`table_quant_r15s16` -- ``ternary.grid_quant(table="r15s16")`` in one kernel, BIT-EXACT with the torch path
   (torch's own CUDA sum order; ``tests/test_ktq3_r15s16_cuda.py``). Used with ``OMK_QAD_GRID_KERNEL=1``.
 * :func:`table_quant_r15` -- ``ternary.grid_quant(table="r15")`` in ONE kernel (one warp per 128-group, the whole
@@ -23,9 +27,10 @@ from pathlib import Path
 
 import torch
 
-FMT = {"KTQ3_0": 0, "PTQ1_0": 1, "Q4_0": 2, "KTQ3A": 3}
-# bytes per 128 weights (Q4_0: 4 blocks of 18 B; KTQ3A: benchmark-only 4-byte-aligned KTQ3_0 re-layout, 56 B)
-BYTES = {"KTQ3_0": 54, "PTQ1_0": 28, "Q4_0": 72, "KTQ3A": 56}
+# KTQ3_R15 = the retired 54 B r15 block (KTQ3_0 v1); KTQ3_R15A = its benchmark-only 4-byte-aligned re-layout (56 B)
+FMT = {"KTQ3_R15": 0, "PTQ1_0": 1, "Q4_0": 2, "KTQ3_R15A": 3}
+# bytes per 128 weights (Q4_0: 4 blocks of 18 B)
+BYTES = {"KTQ3_R15": 54, "PTQ1_0": 28, "Q4_0": 72, "KTQ3_R15A": 56}
 _TINY = torch.finfo(torch.float32).tiny
 
 
@@ -37,7 +42,7 @@ def _build(name: str, src: Path, stem: str = "ktq3"):
         name=name,
         sources=[src / f"{stem}.cpp", src / f"{stem}.cu"],
         cuda_version_specifiers=">=11.8",
-        fail_msg="omk_qad KTQ3_0 CUDA kernels are unavailable.",
+        fail_msg="omk_qad KTQ3 CUDA kernels are unavailable.",
         extra_cuda_cflags=["-O3", "--fmad=false"],
         raise_if_failed=True,
     )
@@ -64,7 +69,7 @@ def mmv(fmt: str, w: torch.Tensor, y: torch.Tensor, lpr: int | None = None) -> t
 
 
 def dequant(w: torch.Tensor) -> torch.Tensor:
-    """KTQ3_0 bytes uint8 [rows, K / 128 * 54] (CUDA) -> float16 [rows, K]."""
+    """KTQ3_R15 (retired r15 54 B) bytes uint8 [rows, K / 128 * 54] (CUDA) -> float16 [rows, K]."""
     return _ext().dequant_ktq3(w.contiguous())
 
 
@@ -197,15 +202,15 @@ def _rand_rows(fmt: str, rows: int, k: int, dev) -> torch.Tensor:
     """Valid random weight bytes of ``fmt`` (real codes, fp16 scales ~0.01)."""
     import numpy as np
 
-    from . import ktq3_codec
+    from . import ktq3_r15_codec
     from .ternary import pack
 
     g = np.random.default_rng(0)
     d = (g.random((rows, k // 128)) * 0.02 + 0.001).astype(np.float16).astype(np.float32)
-    if fmt in ("KTQ3_0", "KTQ3A"):
+    if fmt in ("KTQ3_R15", "KTQ3_R15A"):
         q = np.array([-5, -3, -2, -1, 0, 1, 2, 3, 5], np.int8)[g.integers(0, 9, (rows, k))]
-        raw = ktq3_codec.pack(q, d)
-        if fmt == "KTQ3A":
+        raw = ktq3_r15_codec.pack(q, d)
+        if fmt == "KTQ3_R15A":
             raw = to_ktq3a(raw)
     elif fmt == "PTQ1_0":
         t = torch.from_numpy(g.integers(-1, 2, (rows, k)).astype(np.int8))
@@ -219,7 +224,7 @@ def _rand_rows(fmt: str, rows: int, k: int, dev) -> torch.Tensor:
 
 
 def to_ktq3a(raw):
-    """KTQ3_0 rows [rows, nb * 54] -> the benchmark-only aligned layout: qs1, qs2, qh1, qh2, d, 2 pad bytes (56 B)."""
+    """KTQ3_R15 rows [rows, nb * 54] -> the benchmark-only aligned layout: qs1, qs2, qh1, qh2, d, 2 pad bytes (56 B)."""
     import numpy as np
 
     b = raw.reshape(raw.shape[0], -1, 54)
@@ -274,12 +279,12 @@ def bench(shapes=((4096, 4096), (2560, 9728), (9728, 2560)), reps: int = 200, ro
                         "roof_pct": round(100 * w1.numel() / best / 1e9 / roof, 1),
                         "gweights_s": round(rows * k / best / 1e9, 1)}
             del ws
-        res["ktq3_vs_ptq1_gbs"] = round(res["KTQ3_0"]["gbs"] / res["PTQ1_0"]["gbs"], 3)
-        res["ktq3a_vs_ptq1_gbs"] = round(res["KTQ3A"]["gbs"] / res["PTQ1_0"]["gbs"], 3)
+        res["ktq3_vs_ptq1_gbs"] = round(res["KTQ3_R15"]["gbs"] / res["PTQ1_0"]["gbs"], 3)
+        res["ktq3a_vs_ptq1_gbs"] = round(res["KTQ3_R15A"]["gbs"] / res["PTQ1_0"]["gbs"], 3)
         out["mmv"].append({"rows": rows, "k": k, **res})
-    # dequant KTQ3_0 -> fp16 on the largest shape (bytes read + written)
+    # dequant KTQ3_R15 -> fp16 on the largest shape (bytes read + written)
     rows, k = max(shapes, key=lambda s: s[0] * s[1])
-    w = _rand_rows("KTQ3_0", rows, k, dev)
+    w = _rand_rows("KTQ3_R15", rows, k, dev)
     t = min(_time(lambda: dequant(w), reps) for _ in range(rounds))
     moved = w.numel() + rows * k * 2
     out["dequant"] = {"rows": rows, "k": k, "us": round(t * 1e6, 2), "gbs": round(moved / t / 1e9, 1),

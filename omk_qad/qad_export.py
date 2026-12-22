@@ -61,7 +61,7 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
 
     if t["mapping"] == "direct" and t["src"] in folded:
         lat = folded[t["src"]]
-        # KTQ3_0 (bm-934): the grid serve's own codes and scales (a --grid-table r15 latent keeps no payload cache)
+        # KTQ3_0 v2 (bm-934): the r15s16 grid serve's own codes, D and k (a grid latent keeps no payload cache)
         chunks = lat.grid_payloads()[name] if t["type"] == "KTQ3_0" else lat.payloads()[name]
         sizes = [rows.stop - rows.start if isinstance(rows, slice) else len(rows)
                  for seg in lat.segments if seg.gguf == name for rows, _, _ in seg.chunks]

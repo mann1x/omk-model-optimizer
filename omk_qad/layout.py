@@ -414,11 +414,13 @@ def _check_type(t: str, llama_cpp: Path) -> str:
     return name
 
 
-TERNARY_TYPES = ("PQ2_0", "PTQ1_0", "KTQ3_0")  # KTQ3_0 (bm-934): export-only, by --ternary-type with --grid-table r15
+TERNARY_TYPES = ("PQ2_0", "PTQ1_0", "KTQ3_0")  # KTQ3_0 v2 (bm-934): export-only, --ternary-type + --grid-table r15s16
 
 
 def _check_ternary(tern: dict[str, str], shapes: dict, sizes: dict | None = None) -> int | None:
     """Validate ternary targets against the runtime contract; correct the plan size; return the model's block."""
+    from .ktq3_codec import BLOCK_BYTES as KTQ3_BYTES
+    from .ktq3_codec import QK as KTQ3_QK
     from .ternary import BLOCK_BYTES, G, foldable, model_block
 
     if not tern:
@@ -431,7 +433,8 @@ def _check_ternary(tern: dict[str, str], shapes: dict, sizes: dict | None = None
     if odd:
         raise SystemExit(f"ternary needs 2-D+ weights with an input width a multiple of {G}: {odd[:5]}")
     if sizes is not None:  # the dry run counted IQ2_XXS (66 B / 256) for these tensors
-        delta = sum(int(np.prod(shapes[g])) * (BLOCK_BYTES[t] / G - 66 / 256) for g, t in tern.items())
+        bpw = {**{k: v / G for k, v in BLOCK_BYTES.items()}, "KTQ3_0": KTQ3_BYTES / KTQ3_QK}  # bytes per weight
+        delta = sum(int(np.prod(shapes[g])) * (bpw[t] - 66 / 256) for g, t in tern.items())
         sizes["quant"] = round(sizes["quant"] + delta / 2**20, 2)
     return model_block(shapes[g][-1] for g in tern)
 

@@ -76,7 +76,8 @@ NATIVE_TYPES = {"IQ4_XS": "iq4", "IQ4_NL": "iq4", "IQ3_XXS": "iq3", "IQ3_S": "iq
 GPU_TYPES = MODELOPT_TYPES | set(NATIVE_TYPES)  # encoded on the training device (``refresh``); the rest by libggml
 FLOAT_TYPES = {"F32", "F16", "BF16"}
 TERNARY_TYPES = {"PQ2_0", "PTQ1_0", "KTQ3_0"}  # Bonsai 2 (omk_qad.ternary) + KTQ3_0; latent in the folded basis
-# bm-934 KTQ3_0 (omk_qad.ktq3_codec): two PTQ1_0 trit planes, one d; served only as a --grid-table r15 latent
+# bm-934 KTQ3_0 v2 (omk_qad.ktq3_codec, 2026-12-22): the r15s16 grid (two trit planes, fp16 D / 256, 3-bit k / 16);
+# served only as a --grid-table r15s16 latent. The r15 54 B v1 block is retired (omk_qad.ktq3_r15_codec, no writer).
 CHUNK_ELEMS = 64 * 2**20  # rows are encoded / updated in chunks of about this many values
 # Ternary latents: consecutive chunks of a segment (the experts of one tensor) are encoded and unfolded in one call of
 # about this many values. One chunk is one expert (~2M values, ~60 torch ops): 24k chunks a step made a full QAD spend
@@ -168,14 +169,14 @@ class Codec:
 
         ``importance`` is the encoder-convention vector from :func:`omk_qad.imatrix.importance_for` (or None).
         """
-        if qtype == "KTQ3_0":  # bm-934: the r15 grid (grid_quant, the --grid-table r15 serve), packed as KTQ3_0
+        if qtype == "KTQ3_0":  # bm-934 v2: the r15s16 grid (the --grid-table r15s16 serve's encoder), packed as KTQ3_0
+            from .ktq3_codec import from_trainer
             from .ktq3_codec import pack as ktq3_pack
-            from .ternary import clamped_importance, grid_quant
+            from .ternary import clamped_importance, subscale_full
 
             rows, cols = x.shape
             ready = None if importance is None else clamped_importance(importance, rows, cols, x.device)
-            q, d = grid_quant(x.float(), 0, ready, return_qd=True, table="r15")
-            return torch.from_numpy(ktq3_pack(q.reshape(rows, cols).to(torch.int8).cpu().numpy(), d.cpu().numpy()))
+            return torch.from_numpy(ktq3_pack(*from_trainer(*subscale_full(x.float(), "r15s16", ready))))
         if qtype in TERNARY_TYPES:
             from .ternary import pack, ternarize
 
@@ -504,7 +505,7 @@ class Latent:
         if self.ctl.grid_levels > 1:  # bm-926 progressive test: a wider nested grid, recomputed at every serve
             return self._served_grid(w, out, dtype).reshape(self.shape)
         if any(seg.qtype == "KTQ3_0" for seg in self.segments):
-            raise ValueError(f"{self.name}: KTQ3_0 latents are served on the r15 grid only (--grid-table r15)")
+            raise ValueError(f"{self.name}: KTQ3_0 latents are served on the r15s16 grid only (--grid-table r15s16)")
         if SERVE_BATCH_ELEMS and not self.ctl.track_move:
             return self._served_folded_batched(w, out, dtype).reshape(self.shape)
         k = 0
@@ -526,23 +527,26 @@ class Latent:
 
     @torch.no_grad()
     def grid_payloads(self) -> dict[str, list]:
-        """KTQ3_0 bytes of every chunk per GGUF tensor, from the values the grid serve computes (bm-934 export).
+        """KTQ3_0 v2 bytes of every chunk per GGUF tensor, from the values the grid serve computes (bm-934 export).
 
-        The (codes, scales) are those of :meth:`_served_grid` on the current latent, with its batching and its
-        importance, so the bytes decode to exactly the served values (folded basis). Needs ``--grid-table r15``.
+        The (codes, D, k) are those of :meth:`_served_grid` on the current latent (``ternary.subscale_full``: the same
+        kernel / torch path as the serve, with its batching and its importance), so the bytes decode to exactly the
+        served values (folded basis). Needs ``--grid-table r15s16``; an r15 latent has no GGUF block (v1 retired).
         """
+        from .ktq3_codec import from_trainer
         from .ktq3_codec import pack as ktq3_pack
 
-        if self.ctl.grid_table != "r15" or self.basis is None:
-            raise ValueError(f"{self.name}: KTQ3_0 payloads need a folded latent served on --grid-table r15")
+        if self.ctl.grid_table != "r15s16" or self.basis is None:
+            raise ValueError(f"{self.name}: KTQ3_0 payloads need a folded latent served on --grid-table r15s16 "
+                             f"(got {self.ctl.grid_table!r}; the r15 54 B block is retired)")
         out: dict[str, list] = {}
 
-        def sink(seg, sizes, q, d):
-            q = q.reshape(q.shape[0], -1).to(torch.int8).cpu().numpy()
-            d = d.cpu().numpy()
+        def sink(seg, sizes, q, d, big, k):
+            q, d, big, k = (v.reshape(v.shape[0], -1) for v in (q, d, big, k))
             a = 0
             for n in sizes:
-                out.setdefault(seg.gguf, []).append(torch.from_numpy(ktq3_pack(q[a : a + n], d[a : a + n])))
+                c = from_trainer(q[a : a + n], d[a : a + n], big[a : a + n], k[a : a + n])
+                out.setdefault(seg.gguf, []).append(torch.from_numpy(ktq3_pack(*c)))
                 a += n
 
         w = self.param.data.reshape(self.rows, self.cols)
@@ -556,10 +560,10 @@ class Latent:
 
         No payload, no cache: a pure function of the latent, so the served weight always follows the latest update.
         Each chunk keeps its own importance (the 128-groups are solved alone), so batching changes no value.
-        ``sink(seg, chunk_rows, q, d)``: called with each batch's codes / scales instead of writing ``out``
-        (:meth:`grid_payloads`); the values are the same call's (grid_quant's values are q * d).
+        ``sink(seg, chunk_rows, q, d, D, k)``: called with each batch's codes / scales (``ternary.subscale_full``, the
+        r15s16 grid) instead of writing ``out`` (:meth:`grid_payloads`); grid_quant's values are q * d of that call.
         """
-        from .ternary import grid_quant
+        from .ternary import grid_quant, subscale_full
 
         dev, lv, tbl = self.dev, self.ctl.grid_levels, self.ctl.grid_table
         cap = max(1, SERVE_BATCH_ELEMS // self.cols)
@@ -571,8 +575,7 @@ class Latent:
             ready = None if imps[0] is None else torch.stack(imps)[:, None].expand(b, n, *imps[0].shape).reshape(
                 b * n, *imps[0].shape)
             if sink is not None:
-                q, d = grid_quant(w[rows].to(dev), lv, ready, return_qd=True, table=tbl)
-                sink(seg, [p[1] for p in pend], q, d)
+                sink(seg, [p[1] for p in pend], *subscale_full(w[rows].to(dev), tbl, ready))
                 return
             out[rows] = self._to_model(grid_quant(w[rows].to(dev), lv, ready, table=tbl)).to(dtype)
 

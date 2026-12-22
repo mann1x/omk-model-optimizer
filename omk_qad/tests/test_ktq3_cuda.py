@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""bm-934 KTQ3_0 CUDA prototype (CUDA only).
+"""bm-934 KTQ3 CUDA prototype on the RETIRED r15 54 B block (KTQ3_0 v1, labelled KTQ3_R15; CUDA only).
 
-Dequant / mat-vec against the numpy reference. Fused r15 grid quant (one kernel, its own sum order -- not the torch
-path's bits, by the owner's ruling): valid (levels, fp16 d, d == 0 -> q == 0, finite), deterministic, never a worse
-per-group fit than the torch path (>= 99.9 % of groups within 1e-5, total error within 1e-6), and the KTQ3_0 export
-of a CUDA-trained student decodes to exactly what training served.
+Dequant / mat-vec against the retired numpy reference (``omk_qad.ktq3_r15_codec``, golden set of mail #3083). Fused
+r15 grid quant (one kernel, its own sum order -- not the torch path's bits, by the owner's ruling): valid (levels,
+fp16 d, d == 0 -> q == 0, finite), deterministic, never a worse per-group fit than the torch path (>= 99.9 % of
+groups within 1e-5, total error within 1e-6). KTQ3_0 v2 (r15s16) export round trip: ``test_ktq3_r15s16_cuda.py``.
 """
 
 import os
@@ -17,15 +17,12 @@ import torch
 if not torch.cuda.is_available():
     pytest.skip("CUDA kernels", allow_module_level=True)
 
-from omk_qad import ktq3_codec as k
 from omk_qad import ktq3_cuda as kc
+from omk_qad import ktq3_r15_codec as k
 from omk_qad.ternary import G, _table_quant_torch, clamped_importance, grid_quant
-from omk_qad.tests.test_qad_cpu import (
-    setup,  # noqa: F401  (tiny teachers + caches, the export test)
-)
 
 DEV = torch.device("cuda")
-GOLD = Path(__file__).parent / "data" / "ktq3_0_golden.npz"
+GOLD = Path(__file__).parent / "data" / "ktq3_r15_retired" / "ktq3_r15_golden.npz"
 SEEDS = Path(os.environ.get("OMK_KTQ3_SEEDS", "/srv/dev-disk-by-uuid-f8b1803e-334f-4f4b-af3b-f802bb6883c5/"
                             "backup_models/ktq3_4b/seeds/r15"))
 
@@ -51,24 +48,24 @@ def test_golden_q8_dequant_and_mmv():
     assert np.array_equal(deq.view(np.uint16), g["values"].astype(np.float16).view(np.uint16))
     yt = torch.from_numpy(np.ascontiguousarray(y).reshape(-1)).to(DEV)
     for lpr in (8, 16, 32):
-        out = kc.mmv("KTQ3_0", raw, yt, lpr).cpu().numpy()
+        out = kc.mmv("KTQ3_R15", raw, yt, lpr).cpu().numpy()
         np.testing.assert_allclose(out, g["dot_ref"], rtol=2e-6, atol=1e-6 * float(np.abs(g["dot_ref"]).max()))
 
 
 @pytest.mark.parametrize(("rows", "kk"), [(64, 4096), (37, 2560), (16, 9728)])
 def test_mmv_all_formats_match_reference(rows, kk):
-    """KTQ3_0 / PTQ1_0 / Q4_0 mat-vec == the float64 reference to fp32 accumulation error; dequant exact."""
+    """KTQ3_R15 / PTQ1_0 / Q4_0 mat-vec == the float64 reference to fp32 accumulation error; dequant exact."""
     x = torch.randn(kk, device=DEV)
     x[5] = 9.0
     y = kc.quantize_q8x(x)
     for fmt in kc.FMT:
         w = kc._rand_rows(fmt, rows, kk, DEV)
         raw = w.cpu().numpy()
-        if fmt == "KTQ3A":
-            ref_w = kc._rand_rows("KTQ3_0", rows, kk, DEV)  # same codes / scales, the 54 B layout
-            assert torch.equal(kc.mmv(fmt, w, y), kc.mmv("KTQ3_0", ref_w, y))
+        if fmt == "KTQ3_R15A":
+            ref_w = kc._rand_rows("KTQ3_R15", rows, kk, DEV)  # same codes / scales, the 54 B layout
+            assert torch.equal(kc.mmv(fmt, w, y), kc.mmv("KTQ3_R15", ref_w, y))
             continue
-        if fmt == "KTQ3_0":
+        if fmt == "KTQ3_R15":
             vals = k.decode(raw, kk)
             assert np.array_equal(kc.dequant(w).cpu().numpy().view(np.uint16),
                                   vals.astype(np.float16).view(np.uint16))
@@ -264,90 +261,3 @@ def test_fused_r15_on_real_4b_seed_latents(weighted):
         ready = kc.seed_importance(x.shape[1], x.shape[0], DEV) if weighted else None
         _fused_vs_torch(x, ready, cmp)
     _check(cmp.report())
-
-
-def _export_check(model: str, layout: str, final: str, gguf_path: str, imatrix: str) -> None:
-    """In a FRESH process (test_grid_r15_export_round_trip_cuda): GGUF KTQ3_0 bytes == the fused serve's.
-
-    Fresh, because the extension's modelopt import pulls in a pip gguf, after which build_student's Codec refuses the
-    llama.cpp tree's gguf ("a different gguf is already imported", bug-973) -- a test-order trap only: the trainer
-    binds the tree's gguf before the first grid serve loads the extension.
-    """
-    import sys
-
-    from omk_qad import train as T
-    from omk_qad.tests.test_qad_cpu import LLAMA_CPP, _args
-
-    assert os.environ.get("OMK_QAD_GRID_KERNEL") == "1"
-    a = _args(Path(model), device="cuda", latent_dtype="fp16", loss="kl", imatrix=imatrix, grid_table="r15",
-              phase="train")
-    student, lats, _, _, _ = T.build_student(a, torch.load(layout, weights_only=False))
-    T.load_state(final, lats, student, None, weights_only=True)
-    sys.path.insert(0, str(LLAMA_CPP / "gguf-py"))
-    import gguf
-
-    from omk_qad.ternary import register_gguf_types
-
-    register_gguf_types(gguf)
-    ktq = {t.name: t for t in gguf.GGUFReader(gguf_path).tensors if t.tensor_type == k.TYPE_ID_TBD}
-    calls = []
-    real = kc.table_quant_r15
-    kc.table_quant_r15 = lambda *a, **kw: calls.append(1) or real(*a, **kw)
-    seen = 0
-    for lat in lats.values():
-        if lat.basis is None:
-            continue
-        pays = lat.grid_payloads()
-        served = lat.served(torch.float32).reshape(lat.rows, lat.cols).cpu()
-        for seg in lat.segments:
-            raw = np.concatenate([p.numpy() for p in pays[seg.gguf]])
-            assert np.array_equal(raw.reshape(-1), np.asarray(ktq[seg.gguf].data).reshape(-1)), seg.gguf
-            vals = torch.from_numpy(k.decode(raw, lat.cols)).to(DEV)
-            a0 = 0
-            for rows, n, _ in seg.chunks:
-                assert torch.equal(lat._to_model(vals[a0 : a0 + n]).cpu(), served[rows]), seg.gguf
-                a0 += n
-            seen += 1
-    assert ktq and seen == len(ktq) and calls, (len(ktq), seen, len(calls))
-    print(f"EXPORT_CHECK_OK tensors={seen} fused_calls={len(calls)}")
-
-
-def test_grid_r15_export_round_trip_cuda(setup):  # noqa: F811  (test_qad_cpu's tiny teachers)
-    """--grid-table r15 trained AND exported on CUDA with the fused kernel on: GGUF bytes = what training served.
-
-    The GGUF's KTQ3_0 bytes are the fused serve's (Latent.grid_payloads), and they decode (numpy reference) and
-    unfold to exactly Latent.served() with the fused kernel on (checked in a fresh process: :func:`_export_check`).
-    """
-    import json
-    import shutil
-    import subprocess
-    import sys
-
-    from omk_qad.tests.test_qad_cpu import TRAIN, WORK, _ternary_layout
-
-    env = {**os.environ, "WANDB_MODE": "disabled", "OMK_QAD_GRID_KERNEL": "1"}
-    torch.cuda.empty_cache()  # the earlier tests' cached blocks: the subprocesses need the room (a shared GPU)
-
-    def run(*args):
-        proc = subprocess.run([sys.executable, *args], capture_output=True, text=True, env=env, check=False)
-        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
-        return proc.stdout
-
-    model, lay = setup["dense_tied"]
-    tl = _ternary_layout(lay, WORK / "layout_tied_ktq3.pt", "PTQ1_0")
-    rd, out = WORK / "run_tied_ktq3_cuda", WORK / "tied_ktq3_0_cuda.gguf"
-    if rd.exists():
-        shutil.rmtree(rd)
-    train = tuple("cuda" if a == "cpu" else a for a in TRAIN)
-    run("-m", "omk_qad.train", *train, "--model", str(model), "--layout", str(tl), "--cache",
-        str(setup["cache_tied"]), "--out", str(rd), "--steps", "2", "--eval-every", "2", "--save-every", "2",
-        "--lr", "6e-5", "--loss", "kl", "--grid-table", "r15")
-    final = rd / "stage1" / "final.pt"
-    run("-m", "omk_qad.train", "--phase", "export", "--model", str(model), "--layout", str(tl), "--device", "cuda",
-        "--load", str(final), "--gguf", str(out), "--latent-dtype", "fp16", "--latent-min", "65536",
-        "--ternary-type", "KTQ3_0", "--grid-table", "r15")
-    rep = json.loads(out.with_suffix(".export.json").read_text())
-    assert rep["verify_failures"] == [] and rep["type_mismatches"] == [] and rep["type_counts"]["KTQ3_0"] > 0
-    args = [str(model), str(tl), str(final), str(out), str(setup["cache_tied"] / "imatrix.pt")]
-    stdout = run("-c", f"from omk_qad.tests.test_ktq3_cuda import _export_check; _export_check(*{args!r})")
-    assert "EXPORT_CHECK_OK" in stdout

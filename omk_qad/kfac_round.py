@@ -126,7 +126,7 @@ GGML_TYPES = ("IQ1_S", "IQ1_M")
 KERNEL_TYPES = ("IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q8_0",
                 "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1")  # project kernels
 TERNARY_TYPES = ("PTQ1_0", "PQ2_0")  # bm-926 v2: rounded in the folded (Hadamard) basis, see TernaryNative
-GRID_TYPES = ("R15", "R15S16")  # bm-934 KTQ3_0: fixed-table grids of a ternary target (training grid), see GridNative
+GRID_TYPES = ("R15", "R15S16")  # bm-934: fixed-table grids of a ternary target (R15S16 ships as KTQ3_0 v2), GridNative
 FOLDED_TYPES = (*TERNARY_TYPES, *GRID_TYPES)  # rounded in the student layout's folded basis, saved as folded seeds
 QTYPES = (*KERNEL_TYPES, *GGML_TYPES, *FOLDED_TYPES)
 AUTO = "auto"  # --qtype auto: each layer takes the type its --ref gate_up tensor carries (a mixed ladder tier)
