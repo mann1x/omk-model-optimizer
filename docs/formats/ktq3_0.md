@@ -136,9 +136,27 @@ super-block and a zero sub-block inside a non-zero super-block (rows 1, 5, 8), f
 
 ## 7. Reference export: Qwen3.5-4B r15s16 C2 step 800
 
-Pending (2026-12-22): `omk_qad/recipes/ktq3/export_4b_ktq3.sh c2 800` exports `ktq3_4b/gguf/Qwen3.5-4B-r15s16-c2-step800-KTQ3_0.gguf`
-on the CPU and checks it with `ktq3_ref_check.py` against the dense fp32 export and the F16 GGUF of the same checkpoint.
-Results are filled in when the check finishes.
+Exported 2026-12-22 on the CPU (torch path, no GPU): `ktq3_4b/gguf/Qwen3.5-4B-r15s16-c2-step800-KTQ3_0.gguf`
+(2 123 302 656 B, sha256 `481542e5f83fd81a001de86ae4d3e7883eb186f137ae5bce9b9ffe7d5a13beb6`; 152 KTQ3_0, 48 Q4_K, 48 Q8_0,
+1 Q5_K, 177 F32 tensors; the exporter's own read-back verify: 426 / 426). Checked with
+`ktq3_ref_check.py --hf <dense fp32 export> --ref-gguf Qwen3.5-4B-r15s16-c2-step800-F16.gguf --unfold-recip`
+(report `ktq3_4b/ktq3_v2/r15s16-c2-step800/ref_check.json`) against the same checkpoint's F16 twin, which
+`qad_rerun.sh select` produced on CUDA with `OMK_QAD_GRID_KERNEL=1`:
+
+- **Every non-KTQ3_0 tensor (274: Q4_K / Q5_K / Q8_0 / F32) is bit-identical** to the F16 twin after its fp16 rounding.
+- **KTQ3_0: 394 378 of 2 705 326 080 values (0.015 %) differ** after fp16 rounding (max |diff| 0.0051; 3 of 152
+  tensors exact). They are NOT unfold round-off: with the plain CPU unfold (`x / sqrt(512)`) 10^7 values differed;
+  unfolding with CUDA's `x * (1.0f / sqrt(512))` (torch's CUDA division by a scalar) leaves only whole 512-column
+  Hadamard blocks of single rows, i.e. weights whose folded sub-block was ENCODED differently: 1 140 of 169 M
+  sub-blocks differ from the folded dense export by more than 1 % of their scale (plus sub-blocks whose D / k choice
+  differs by less).
+- Cause: the export ran the encoder's torch path on the CPU, the F16 twin on CUDA (the bit-exact kernel = torch's CUDA
+  reduction order). `_subscale_quant`'s 16- and 256-sums round differently in the two orders, and near-ties in the
+  start / super-scale choice (strict `<`) then pick another (q, D, k). Both are valid fits of the same latent; the
+  codec itself is exact (decode == the serve's q * d bit for bit, signed zeros aside, on every path tested).
+- A bit-identical KTQ3_0 needs the export in the serve's order: `--device cuda` with `OMK_QAD_GRID_KERNEL=1` (as the
+  F16 twin), or a CPU re-encode in CUDA's order (`omk_qad/recipes/ktq3/r15s16_cuda_order_check.py` emulates it; its run
+  was deferred for a GPU measurement on the host).
 
 ## 8. ggml type id
 

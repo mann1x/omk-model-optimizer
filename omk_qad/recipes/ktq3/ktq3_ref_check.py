@@ -29,7 +29,13 @@ import numpy as np
 import torch
 
 from omk_qad import ktq3_codec
-from omk_qad.ternary import HadamardBasis, fold_colperm, gguf_tensor_index, install_layout_signs
+from omk_qad.ternary import (
+    HadamardBasis,
+    fold_colperm,
+    gdn_src,
+    gguf_tensor_index,
+    install_layout_signs,
+)
 
 
 def _fwht_recip(x: torch.Tensor, block: int) -> torch.Tensor:
@@ -109,12 +115,13 @@ def main(argv=None) -> int:
             rows = int(np.prod(info["shape"][1:]))
             nbytes = rows * cols // ktq3_codec.QK * ktq3_codec.BLOCK_BYTES
             raw = np.asarray(raw_all[info["offset"] : info["offset"] + nbytes]).reshape(rows, -1)
-            u = _unfold(torch.from_numpy(ktq3_codec.decode(raw, cols)), HadamardBasis(cols, block=block),
-                        a.unfold_recip)
+            y = torch.from_numpy(ktq3_codec.decode(raw, cols))
+            basis = HadamardBasis(cols, block=block)
+            uf = _unfold(y, basis, a.unfold_recip)  # GGUF column order, or the grouped order of a gdn ssm_out
+            src = gdn_src(layout, name)
+            vals = (uf if src is None else uf[:, torch.argsort(src.long())]).numpy()  # the GGUF tensor's column order
             perm = fold_colperm(layout, name)
-            if perm is not None:
-                u = u[:, torch.argsort(perm.long())]
-            vals = u.numpy()
+            u = uf if perm is None else uf[:, torch.argsort(perm.long())]  # HF column order
             if a.hf:
                 from safetensors import safe_open
 
@@ -127,6 +134,12 @@ def main(argv=None) -> int:
                 rel = float(diff.max()) / (float(h.abs().max()) or 1.0)
                 worst = max(worst, rel)
                 e.update(hf_src=key, hf_max_abs=float(diff.max()), hf_rel=rel, hf_n_diff=int((diff > 0).sum()))
+                # folded basis: the dense tensor folded back (float32 round-off ~1e-7 relative) vs the decoded codes,
+                # per 16-sub-block: a sub-block off by more than 1 % of its scale was ENCODED differently (other q/D/k)
+                hf_fold = basis.fold(h if perm is None else h[:, perm.long()])
+                d16 = torch.from_numpy(ktq3_codec.scales(*ktq3_codec.unpack(raw, cols)[2:])).reshape(rows, -1)
+                off = ((hf_fold - y).abs().reshape(rows, -1, ktq3_codec.SUB).amax(-1) > 0.01 * d16)
+                e.update(subblocks=int(off.numel()), subblocks_reencoded=int(off.sum()))
         else:
             vals = gguf.quants.dequantize(np.asarray(t.data), t.tensor_type).astype(np.float32)
         e["n"] = int(vals.size)
@@ -148,15 +161,17 @@ def main(argv=None) -> int:
                 if nd:
                     ref_bad.append(name)
         rep[name] = e
-        keys = ("type", "ref_type", "ref_n_diff", "ref_max_abs", "hf_n_diff", "hf_max_abs")
+        keys = ("type", "ref_type", "ref_n_diff", "ref_max_abs", "hf_n_diff", "hf_max_abs", "subblocks_reencoded")
         print(f"KTQ3_REF {name:44s} " + " ".join(f"{k} {e[k]}" for k in keys if k in e), flush=True)
     n_k = sum(1 for v in rep.values() if v["type"] == "KTQ3_0")
-    out = {"tensors": rep, "n_tensors": len(rep), "n_ktq3": n_k, "hf_worst_rel": worst if a.hf else None,
+    sb = [sum(v.get(k, 0) for v in rep.values()) for k in ("subblocks", "subblocks_reencoded")]
+    out = {"tensors": rep, "n_tensors": len(rep), "n_ktq3": n_k, "subblocks": sb[0], "subblocks_reencoded": sb[1],
+           "hf_worst_rel": worst if a.hf else None,
            "ref_gguf": a.ref_gguf or None, "ref_mismatch": ref_bad, "unfold_recip": a.unfold_recip,
            "ok": bool(n_k) and (not a.hf or worst <= 1e-6) and not ref_bad}
     Path(a.out).write_text(json.dumps(out, indent=1))
     print(f"KTQ3_REF_DONE {len(rep)} tensors ({n_k} KTQ3_0) hf worst rel {worst:.2e} ref mismatches "
-          f"{len(ref_bad)} ok {out['ok']}", flush=True)
+          f"{len(ref_bad)} sub-blocks re-encoded {sb[1]} / {sb[0]} ok {out['ok']}", flush=True)
     return 0 if out["ok"] else 1
 
 
