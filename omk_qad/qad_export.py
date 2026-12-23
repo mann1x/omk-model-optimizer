@@ -79,6 +79,23 @@ def _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded):
                                                                           "cpu").numpy()
 
 
+SAMPLE_STRIDE = 64  # verify decodes every 64th row of a quantized tensor (its bytes are checked in full)
+
+
+def _sample_rows(n: int) -> np.ndarray:
+    return np.arange(0, n, SAMPLE_STRIDE)
+
+
+def _quant_sha(raw: np.ndarray, decoded) -> tuple[str, str]:
+    """(sha256 of the packed bytes, sha256 of the decoded float32 values of the sampled rows) of a quantized tensor."""
+    r = np.asarray(raw)
+    r = r.reshape(-1, r.shape[-1])
+    d = np.asarray(decoded, dtype=np.float32)
+    d = d.reshape(r.shape[0], -1)
+    return (hashlib.sha256(np.ascontiguousarray(r).tobytes()).hexdigest(),
+            hashlib.sha256(np.ascontiguousarray(d[_sample_rows(d.shape[0])]).tobytes()).hexdigest())
+
+
 def _float_sha(data: np.ndarray, planned: str) -> str:
     """sha256 of a float tensor's values as the verify reads them back (gguf-py dequantizes to float32)."""
     if planned == "BF16" and data.dtype == np.uint16:  # raw bf16 bits
@@ -336,6 +353,15 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     names = list(named) + list(buffers)
     last_src = [None]  # the source tensor the converter read last (its add_tensor follows in the same step)
 
+    # bm-926 (owner 2026-12-23 "proceed with the opts"): a trained ternary latent's converter values are only
+    # compared with themselves (the GGUF gets the latent's own payloads), so they are unfolded once per source
+    # (memo: the converter's read + every target's mapping check) and with the blocked GEMM (not bit-identical).
+    check_only = {n for n in folded
+                  if all(t["type"] in TERNARY_TYPES and t["mapping"] == "direct"
+                         for t in layout["targets"].values() if t.get("src") == n)
+                  and any(t.get("src") == n for t in layout["targets"].values())}
+    memo: dict = {}
+
     def tensor_of(name):
         last_src[0] = name
         if name in buffers:  # integer buffers keep their type (Qwen4's int64 PLE hash constants are GGUF metadata)
@@ -346,7 +372,10 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
             w = lat.model_weight() if lat.protect is True else lat.protect
             return w.detach().to("cpu", torch.float32).reshape(layout["params"][name])
         if name in folded:  # a ternary latent is stored folded: the converter must see the model's basis
-            return folded[name].model_weight().to("cpu", torch.float32)
+            if memo.get("name") != name:
+                memo.clear()
+                memo.update(name=name, w=folded[name].model_weight(fast=name in check_only).to("cpu", torch.float32))
+            return memo["w"]
         return named[name].detach().to("cpu", torch.float32)
 
     class LiveModel(base_cls):  # type: ignore[misc, valid-type]
@@ -395,7 +424,7 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
     real_add = writer.add_tensor
     targets = layout["targets"]
     report: dict = {"out": str(out), "ftype": ftype_name, "imatrix_kv": imatrix_kv, "tensors": {}}
-    expected: dict[str, str] = {}
+    expected: dict[str, str | tuple[str, str]] = {}
     from_buffers: set[str] = set()
 
     def add_tensor(name, tensor, raw_shape=None, raw_dtype=None, tensor_endianess=None):
@@ -443,7 +472,7 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
         if t["type"] in TERNARY_TYPES:
             raw, decoded = _ternary_tensor(name, t, x, how, folded, codec, layout, imatrix_folded)
             real_add(name, raw.reshape(*data.shape[:-1], -1), raw_dtype=codec.qtype(t["type"]))
-            expected[name] = hashlib.sha256(np.ascontiguousarray(decoded).tobytes()).hexdigest()
+            expected[name] = _quant_sha(raw, decoded)
             report["tensors"][name] = {"type": t["type"], "how": how, "imatrix": "folded" if
                                        (t["src"] in folded and folded[t["src"]].msq is not None) else False}
             return
@@ -459,7 +488,7 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
         raw = raw.reshape(*data.shape[:-1], -1)
         report["tensors"].setdefault(name, {})["imatrix"] = msq is not None
         real_add(name, raw, raw_dtype=codec.qtype(t["type"]))
-        expected[name] = hashlib.sha256(np.ascontiguousarray(decoded).tobytes()).hexdigest()
+        expected[name] = _quant_sha(raw, decoded)
         report["tensors"][name] = {"type": t["type"], "how": how, "imatrix": msq is not None}
 
     writer.add_tensor = add_tensor
@@ -508,19 +537,34 @@ def _export_gguf(model: torch.nn.Module, layout: dict, out: Path, llama_cpp: Pat
             wrong_type.append(f"{t.name}: {t.tensor_type.name} != plan {planned}")
         if t.name not in expected:
             continue
+        checked += 1
+        want = expected[t.name]
+        if isinstance(want, str):  # float targets: values as gguf-py reads them
+            values = gguf.quants.dequantize(np.asarray(t.data), t.tensor_type).astype(np.float32)
+            if hashlib.sha256(np.ascontiguousarray(values).tobytes()).hexdigest() != want:
+                bad.append(t.name)
+            continue
+        # quantized: the file's bytes are exactly the encoder's (sha of the packed bytes, not of 4 B/weight decoded
+        # values), and an independent decode of every SAMPLE_STRIDE-th row of the FILE equals the encoder's decoded
+        # values (keeps the packer/decoder cross-check at ~1.6 % of the cost)
+        raw = np.asarray(t.data)
+        raw = raw.reshape(-1, raw.shape[-1])
+        if hashlib.sha256(np.ascontiguousarray(raw).tobytes()).hexdigest() != want[0]:
+            bad.append(t.name)
+            continue
+        sub = np.ascontiguousarray(raw[_sample_rows(raw.shape[0])])
+        n = int(t.shape[0])
         if t.tensor_type.name == "KTQ3_0":  # bm-934: the numpy reference codec
             from .ktq3_codec import decode as ktq3_decode
 
-            values = ktq3_decode(np.asarray(t.data).reshape(-1, t.data.shape[-1]), int(t.shape[0]))
+            values = ktq3_decode(sub, n)
         elif t.tensor_type.name in TERNARY_TYPES:  # gguf-py has no decoder for these: ours (bit-exact, T1)
             from .ternary import decode, unpack
 
-            raw = np.asarray(t.data).reshape(-1, t.data.shape[-1])
-            values = decode(*unpack(t.tensor_type.name, raw, int(t.shape[0]))).numpy()
+            values = decode(*unpack(t.tensor_type.name, sub, n)).numpy()
         else:
-            values = gguf.quants.dequantize(np.asarray(t.data), t.tensor_type).astype(np.float32)
-        checked += 1
-        if hashlib.sha256(np.ascontiguousarray(values).tobytes()).hexdigest() != expected[t.name]:
+            values = gguf.quants.dequantize(sub, t.tensor_type).astype(np.float32).reshape(sub.shape[0], n)
+        if hashlib.sha256(np.ascontiguousarray(values, dtype=np.float32).tobytes()).hexdigest() != want[1]:
             bad.append(t.name)
     counts: dict[str, int] = {}
     for v in report["tensors"].values():

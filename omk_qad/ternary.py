@@ -496,6 +496,26 @@ def fwht(x: torch.Tensor, block: int) -> torch.Tensor:
     return x.reshape(shape) / math.sqrt(block)
 
 
+_H_MATS: dict = {}
+
+
+def fwht_matmul(x: torch.Tensor, block: int) -> torch.Tensor:
+    """:func:`fwht` as one blocked GEMM (x @ H / sqrt(block), Sylvester order): ~3x faster on CPU.
+
+    NOT bit-identical (fp32 summation order; max |diff| ~2e-6 on unit-scale rows). For consumers that only compare it
+    with itself, e.g. the export's converter-mapping check of a trained ternary latent, never for quantized values.
+    """
+    key = (block, x.device)
+    h = _H_MATS.get(key)
+    if h is None:
+        h = torch.ones(1, 1)
+        while h.shape[0] < block:
+            h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+        h = _H_MATS[key] = (h / math.sqrt(block)).to(x.device)
+    shape = x.shape
+    return (x.reshape(-1, block) @ h).reshape(shape)
+
+
 def hadamard_block(width: int) -> int:
     """Block for an input width: 1024 where it divides, else 512 (PrismML / bonsai rule), else 256 (tiny models)."""
     for b in (1024, 512, 256):
@@ -708,10 +728,11 @@ class HadamardBasis:
         s = self.signs.to(w.device)
         return self._rows(w, lambda c: fwht(c.float() * s, self.block))
 
-    def unfold(self, y: torch.Tensor) -> torch.Tensor:
-        """Latent basis -> model basis (float32)."""
+    def unfold(self, y: torch.Tensor, fast: bool = False) -> torch.Tensor:
+        """Latent basis -> model basis (float32); ``fast``: :func:`fwht_matmul` (not bit-identical, see there)."""
         s = self.signs.to(y.device)
-        return self._rows(y, lambda c: fwht(c.float(), self.block) * s)
+        f = fwht_matmul if fast else fwht
+        return self._rows(y, lambda c: f(c.float(), self.block) * s)
 
 
 # --- runtime contract (opencoti 0588 / upstream #29600 loader) -----------------------------------------------------

@@ -465,9 +465,9 @@ class Latent:
             w = w[:, self.colperm.to(w.device)]
         self.param.data = self.basis.fold(w).reshape(self.shape).to(self.latent_dtype)
 
-    def _to_model(self, y: torch.Tensor) -> torch.Tensor:
+    def _to_model(self, y: torch.Tensor, fast: bool = False) -> torch.Tensor:
         """Folded rows [n, cols] (GGUF column order) -> model basis in the model's column order (float32)."""
-        u = self.basis.unfold(y)
+        u = self.basis.unfold(y, fast=fast)
         return u[:, self.inv.to(u.device)] if self.inv is not None else u
 
     def _to_latent(self, g: torch.Tensor) -> torch.Tensor:
@@ -489,11 +489,14 @@ class Latent:
         self.touch()
 
     @torch.no_grad()
-    def model_weight(self) -> torch.Tensor:
-        """The latent in the model's basis and layout, float32 (what a converter / checkpoint writer must see)."""
+    def model_weight(self, fast: bool = False) -> torch.Tensor:
+        """The latent in the model's basis and layout, float32 (what a converter / checkpoint writer must see).
+
+        ``fast``: unfold with the blocked GEMM (not bit-identical): only for values nobody quantizes or stores.
+        """
         if self.basis is None:
             return self.param.data.float()
-        return self._to_model(self.param.data.reshape(self.rows, self.cols)).reshape(self.shape)
+        return self._to_model(self.param.data.reshape(self.rows, self.cols), fast=fast).reshape(self.shape)
 
     @torch.no_grad()
     def _served_folded(self, dtype: torch.dtype) -> torch.Tensor:
