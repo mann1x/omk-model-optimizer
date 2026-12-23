@@ -316,7 +316,27 @@ def test_grid_r15s16_student_exports_ktq3_0_gguf(setup):  # noqa: F811  (the tes
               grid_table="r15s16", phase="train")
     student, lats, _, _, _ = T.build_student(a, torch.load(tl, weights_only=False))
     T.load_state(str(final), lats, student, None, weights_only=True)
-    seen = 0
+    from omk_qad.gguf_merge import PAIRS
+
+    covered = set()
+
+    def file_raw(name: str, nbytes: int) -> np.ndarray:
+        """The file bytes of split tensor ``name``: itself, or its half of the merged pair.
+
+        KTQ3_0 exports merge (bm-926 2026-12-22): merged = [first | second], byte concatenation.
+        """
+        if name in ktq:
+            covered.add(name)
+            return np.asarray(ktq[name].data).reshape(-1)
+        p = name.split(".")
+        for a, b, m in PAIRS:
+            if p[2] in (a, b) and f"blk.{p[1]}.{m}.weight" in ktq:
+                merged = f"blk.{p[1]}.{m}.weight"
+                covered.add(merged)
+                full = np.asarray(ktq[merged].data).reshape(-1)
+                return full[:nbytes] if p[2] == a else full[len(full) - nbytes:]
+        raise AssertionError(f"{name}: neither split nor merged in the GGUF")
+
     for lat in lats.values():
         if lat.basis is None:
             continue
@@ -324,11 +344,10 @@ def test_grid_r15s16_student_exports_ktq3_0_gguf(setup):  # noqa: F811  (the tes
         served = lat.served(torch.float32).reshape(lat.rows, lat.cols).cpu()
         for seg in lat.segments:
             raw = np.concatenate([p.numpy() for p in pays[seg.gguf]])
-            assert np.array_equal(raw.reshape(-1), np.asarray(ktq[seg.gguf].data).reshape(-1)), seg.gguf
+            assert np.array_equal(raw.reshape(-1), file_raw(seg.gguf, raw.size)), seg.gguf
             vals = torch.from_numpy(k.decode(raw, lat.cols))
             a0 = 0
             for rows, n, _ in seg.chunks:
                 assert torch.equal(lat._to_model(vals[a0 : a0 + n]), served[rows]), seg.gguf
                 a0 += n
-            seen += 1
-    assert seen == len(ktq)
+    assert covered == set(ktq)  # every KTQ3_0 tensor of the file (split or merged) was checked against the serve
