@@ -279,7 +279,8 @@ chain() {
                [q4_k_m]=$W/gguf/Qwen3.5-4B-Q4_K_M.gguf [q3_k_m]=$W/gguf/Qwen3.5-4B-Q3_K_M.gguf
                [ptq1_qad]=$W/gguf/Qwen3.5-4B-ptq1-qad-F16.gguf [r15_qad]=$W/gguf/Qwen3.5-4B-r15-qad-F16.gguf
                [r15s16_c2_qad]=$W/gguf/Qwen3.5-4B-r15s16-c2-step800-F16.gguf  # bm-934 owner 12-22 07:03 "eval ktq3"
-               [r15s16_c2_2400_qad]=$W/gguf/Qwen3.5-4B-r15s16-c2_2400-step2400-F16.gguf)  # bm-934 c2 2400-step rerun
+               [r15s16_c2_2400_qad]=$W/gguf/Qwen3.5-4B-r15s16-c2_2400-step2400-F16.gguf  # bm-934 c2 2400-step rerun
+               [r15s16_c2_lr3e6_qad]=$W/gguf/Qwen3.5-4B-r15s16-c2_lr3e6-step800-F16.gguf)  # bm-934 owner 12-23 LR 3e-6 test
   local order=(r15_qad ptq1_qad bf16 q4_k_m q3_k_m q5_k_m q6_k)  # $W/ORDER (one line) overrides; unknown names refuse
   [ -s "$W/ORDER" ] && read -r -a order < "$W/ORDER"
   for v in "${order[@]}"; do [ -n "${GG[$v]:-}" ] || { say "K4B_CHAIN FAIL ORDER names unknown variant $v"; exit 1; }; done
