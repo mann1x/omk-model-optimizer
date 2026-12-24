@@ -42,7 +42,7 @@ lr 1e-5, KL loss. Final eval KL 0.5909, top-1 0.760. The same checkpoint served 
 protected: 0.440. The published protected IQ2_XXS: 0.207. v1 stalled on the routed experts: with top-8 of 192 each
 expert sees 4.2 % of the tokens, ~3.7M over the run, 24x less than attention or the shared expert.
 
-## v2 (2026-12-18, in progress): experts only, from the protected model
+## v2 (2026-12-18 to 12-24): experts only, from the protected model — published as run 8
 
 Plan: `backup_models/docs/plans/plan_qwen4_27b_ternary_v2_experts.md`.
 
@@ -62,6 +62,50 @@ Plan: `backup_models/docs/plans/plan_qwen4_27b_ternary_v2_experts.md`.
    experts included), on the generated positions of the cache. It fixes the inter-layer drift stage A cannot see.
 4. **Gate:** the step-0 eval of the seeded layout vs the unseeded one, same eval windows, before any training.
 5. **Export:** `--small-float BF16`. Target: clearly below v1's protected 0.440; the bar is the protected IQ2_XXS.
+
+## Run 8: the published model (2026-12-24)
+
+[`runhost/bs2_shtrain_run8_noattn.sh`](runhost/bs2_shtrain_run8_noattn.sh) (+ `_cont`): stage-A seed, then
+`--train-classes routed_experts,mtp` (24.8B parameters); attention, shared experts, `hc_*`, `ssm_alpha/beta` frozen
+at their export types (attention Q6_K, 8-bit = Q8_0). 5,318 steps, lr 1e-5, warm-up 100. Eval (305 windows,
+1,202,514 positions): **0.2283 / 0.8592** (step 0: 0.5362 / 0.7696; classic IQ2_XXS 0.2303 / 0.8553, IQ2_M 0.1473 /
+0.8870). Export + gate + Ollama tags: [`runhost/release/run8_final_chain.sh`](runhost/release/run8_final_chain.sh).
+Published: HF `ManniX-ITA/Qwen4-27B-A3B-Coder-Ternary-GGUF` (PTQ1_0 13.78 GB, PTQ1_0-IQ4NL, PQ2_0, PQ2_0-IQ4NL,
+imatrix, mmproj), Ollama `mannix/qwen4-27b-a3b-coder-ternary`. Assets (cache, seeds, layout, windows, PLE tables,
+`final.pt`, W&B export): private HF `ManniX-ITA/Qwen4-27B-A3B-Coder-Ternary-QAD-assets`
+([`runhost/release/archive_run8_assets.sh`](runhost/release/archive_run8_assets.sh), card
+[`release/assets_card.md`](runhost/release/assets_card.md)); K-FAC factors: `...-Ternary-v2-kfac-factors`.
+
+**Small tensors:** the Q8_0 small tensors were A/B'd against F32 of the same values and against a classic IQ2_XXS with
+F16 small tensors ([`runhost/release/ctl_ab_chain.sh`](runhost/release/ctl_ab_chain.sh)): 0.2269 vs 0.2268 — no gain,
+the published Q8_0 stays (and is faster: 76 vs 66 tok/s on a 3090).
+
+**Per-class / per-family KL:** [`runhost/kl_by_class/`](runhost/kl_by_class/) — `score_positions.py` scores every
+eval position of a GGUF (opencoti c14-r32 `llama_topk`), `family_table.py` / `split_by_class.py` tabulate by corpus
+family and token class.
+
+**Benchmarks** ([`runhost/eval/q4tern_eval.sh`](runhost/eval/q4tern_eval.sh) + `q4tern_queue.sh`: omk_eval against
+an opencoti c14 r35 engine, greedy, MTP off, 4 slots; thinking on for HE/HE+/LCB/GSM8K/MATH/AIME/IFEval, off for
+MBPP+/MultiPL-E/cyber; LCB at 64k for the quantized files):
+
+| benchmark | BF16 | IQ2_XXS | PTQ1_0 | PTQ1_0-IQ4NL |
+|---|---:|---:|---:|---:|
+| HumanEval / HE+ | 98.2 / 92.1 | 95.1 / 89.0 | 90.2 / 79.9 | 87.2 / 84.1 |
+| MBPP+ / MultiPL-E 100 | 62.4 / 87.0 | 59.8 / 76.7 | 63.8 / 74.7 | 64.6 / 77.7 |
+| LiveCodeBench v6 mix 100 | 71 | 57 | 41 | 33 |
+| GSM8K 100 / MATH-500 100 / AIME 30 | 99 / 96 / 86.7 | 92 / 93 / 80.0 | 89 / 85 / 53.3 | 86 / 85 / 43.3 |
+| IFEval 100 | 81 | 71 | 72 | 70 |
+| CyberMetric 500 / WMDP-cyber 500 | 90.8 / 58.0 | 90.4 / 53.6 | 91.8 / 54.6 | 91.4 / 54.2 |
+
+Level with IQ2_XXS on direct answers, clearly behind on long reasoning. LCB-100 varies ±5 points run to run (greedy
+is not bit-reproducible with 4 slots: 64 of 100 PTQ1_0 completions identical between two runs).
+
+**On-policy check** ([`runhost/onpolicy/`](runhost/onpolicy/)): each model's own LCB generations (first 8,192
+tokens, 1.74M positions) scored against the Q8_0 teacher. On BF16-written text PTQ1_0 is already 6 % worse than
+IQ2_XXS (0.199 vs 0.188), KL *falls* along the answer for every model (no compounding drift), and on its own tokens
+PTQ1_0 sits 0.040 above what IQ2_XXS measures on the same text (IQ2_XXS: 0.019). The deficit is per token, on the
+domain the corpus barely has (competitive programming 31 rows, math 37) — the agentic-heavy eval set could not show
+it. **Next run: add competitive-programming and math reasoning to the corpus, and track a held-out cp/math family.**
 
 ## Teacher cache on several GPUs
 

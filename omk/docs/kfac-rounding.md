@@ -927,7 +927,7 @@ latent basis: `fold_colperm` + the layout's Hadamard signs), toward either the t
 end-to-end KL of both is being scored. [`omk_qad/layer_dp.py`](../../omk_qad/layer_dp.py) is the exact budgeted per-layer
 choice (adjacent-pair costs) for a mixed-precision plan from per-layer costs. Not published; results go here when scored.
 
-### 6.7 In progress: ternary routed experts as a QAD seed (Qwen4-27B-A3B-Coder v2, bm-926)
+### 6.7 Ternary routed experts as a QAD seed (Qwen4-27B-A3B-Coder, bm-926, published 2026-12-24)
 
 A full-ternary QAD of the 27B (v1) stalled on the routed experts: top-8 of 192 gives each expert ~3.7M of the run's
 89.7M tokens. v2 rounds every expert with its own K-FAC objective first, then trains the experts only.
@@ -939,6 +939,13 @@ for a ternary latent is refused). Synthetic check: GPTQ-128 cuts the curvature-w
 ternarization (256 columns: 8.5 %). Tests: `test_kfac_round_ternary.py`, `test_qwen4_kfac_ternary_cpu.py` (tiny
 Qwen4: cache -> kfac -> kfac_round ternary -> seeded experts-only QAD). Recipe and status:
 [`recipes/qwen4_27b_ternary_qad`](../../omk_qad/recipes/qwen4_27b_ternary_qad/README.md).
+
+Result (run 8, experts + MTP head trained, 5,318 steps): the K-FAC seed starts at KL 0.5362 / top-1 0.7696 on the
+305-window eval set, training brings it to **0.2283 / 0.8592** — level with a classic IQ2_XXS of the same model
+(0.2303 / 0.8553) at 13.8 vs 20.6 GB. Published as `ManniX-ITA/Qwen4-27B-A3B-Coder-Ternary-GGUF` (PTQ1_0, PQ2_0 and
+IQ4NL n-gram variants). On task benchmarks it matches IQ2_XXS where the model answers directly and falls behind on long
+reasoning (LiveCodeBench 41 vs 57, AIME 53 vs 80): an on-policy KL check shows a per-token deficit on competitive
+programming and math, which the agentic-heavy QAD corpus hardly contains. Table and analysis in the recipe README.
 
 ## 7. Limits and what the probes taught
 
