@@ -72,7 +72,7 @@ at their export types (attention Q6_K, 8-bit = Q8_0). 5,318 steps, lr 1e-5, warm
 0.8870). Export + gate + Ollama tags: [`runhost/release/run8_final_chain.sh`](runhost/release/run8_final_chain.sh).
 Published: HF `ManniX-ITA/Qwen4-27B-A3B-Coder-Ternary-GGUF` (PTQ1_0 13.78 GB, PTQ1_0-IQ4NL, PQ2_0, PQ2_0-IQ4NL,
 imatrix, mmproj), Ollama `mannix/qwen4-27b-a3b-coder-ternary`. Assets (cache, seeds, layout, windows, PLE tables,
-`final.pt`, W&B export): private HF `ManniX-ITA/Qwen4-27B-A3B-Coder-Ternary-QAD-assets`
+`final.pt`, W&B export): public HF `ManniX-ITA/Qwen4-27B-A3B-Coder-Ternary-QAD-assets`
 ([`runhost/release/archive_run8_assets.sh`](runhost/release/archive_run8_assets.sh), card
 [`release/assets_card.md`](runhost/release/assets_card.md)); K-FAC factors: `...-Ternary-v2-kfac-factors`.
 

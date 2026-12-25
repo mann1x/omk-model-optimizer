@@ -20,7 +20,7 @@ say "AA_STAGED $(find $S -type f -not -path '*/.cache/*' | wc -l) files $(du -sh
 hf repos create $R --private --exist-ok >/dev/null 2>&1 || hf repo create $R --private --exist-ok >/dev/null 2>&1
 nice -n 10 hf upload-large-folder $R $S --repo-type model --num-workers 4 >> $L.upload 2>&1 || { say "AA_FAIL upload rc $? (rerun to resume)"; exit 1; }
 say "AA_UPLOADED"
-python3 - $S $R <<'PY' | tee -a $L
+/mnt/sdc/envs/omk-modelopt-q4/bin/python - $S $R <<'PY' | tee -a $L
 import os, sys, hashlib
 from huggingface_hub import HfApi
 S, R = sys.argv[1], sys.argv[2]
