@@ -252,8 +252,10 @@ def cache_row_sources(meta: dict) -> list[str] | None:
 
 
 def cache_row_families(meta: dict, cache, say=None) -> list[str] | None:
-    """Per-row families of a cache made from ONE ``.roles.jsonl``, or None (bm-926 run 9, owner 2026-12-26: "make sure
-    the families for training are aligned to the new corpus so it reports all the metrics").
+    """Per-row families of a cache made from ONE ``.roles.jsonl``, or None.
+
+    bm-926 run 9, owner 2026-12-26: "make sure the families for training are aligned to the new corpus so it reports
+    all the metrics".
 
     ``cache_row_sources`` names a row by its data file, so a cache of one windows file (every source packed into
     ``train.roles.jsonl``) has a single training source and ``SRCLOSS`` showed only ``train``. Row i of such a cache is
@@ -1137,7 +1139,9 @@ def build_student(a, layout: dict):
     # would wait for one at every step ("undelivered": 11 per step on the pruned 27B). Fixed at the teacher's values.
     selectors = {f"{mn}.{pn}" for mn, m in student.named_modules() if type(m).__name__ == "Qwen4MoeTextQSAIndexer"
                  for pn, _ in m.named_parameters()}
-    held_sel = [n for n in sorted(selectors & set(latents)) if not latents[n].frozen]
+    # --indexer-loss (bm-935, owner 2026-12-29 "train indexer"): the indexer gets its own loss (omk_qad.indexer_loss)
+    held_sel = [] if getattr(a, "indexer_loss", 0.0) > 0 else [n for n in sorted(selectors & set(latents))
+                                                                 if not latents[n].frozen]
     for n in held_sel:
         latents[n].freeze()
     if held_sel:
@@ -1651,6 +1655,9 @@ def pref_pair_step(hd, wh, x, role, a, cuda: bool) -> dict:
             "pos_tokens": npos, "neg_tokens": nneg}
 
 
+INDEXER_LOSS = None  # --indexer-loss: the omk_qad.indexer_loss.IndexerLoss of this process (set by _phase_train)
+
+
 def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None, aidx=None, aval=None,
                apply: bool = True, info: dict | None = None, probe=None) -> float:
     """One micro-batch (an update when ``apply``): body forward, head + loss per chunk, head gradient, backward.
@@ -1666,6 +1673,9 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
     ``lead_tokens``.
     """
     cuda = a.device != "cpu"
+    ixl = INDEXER_LOSS  # --indexer-loss: records the attention inputs of this forward
+    if ixl is not None:
+        ixl.clear()
     h = isolated_hidden(student, x, cuda) if a.loss == "ce" else hidden_of(student, x, cuda)
     hd = h.detach().requires_grad_()
     frozen = getattr(head, "frozen", False)  # bf16 mode: a head outside the scope gets no weight gradient
@@ -1748,6 +1758,12 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
         torch.autograd.backward([h, a.lb_weight * lb], [hd.grad, None])
     else:
         h.backward(hd.grad)
+    if ixl is not None:  # its own graph (detached inputs): only the indexers' weights get this gradient
+        ixv = ixl.backward()
+        if info is not None and ixl.last:
+            for k, v in ixl.last.items():
+                info[k] = info.get(k, 0.0) + v if k == "indexer/terms" else v
+            info["indexer_loss"] = info.get("indexer_loss", 0.0) + ixv
     for lat in latents.values():
         lat.flush()
     reducer = getattr(getattr(head, "ctl", None), "dp", None)  # data parallel (omk_qad.dp.GradReducer), else None
@@ -2519,6 +2535,50 @@ def apply_freeze(a, layout: dict, student, latents: dict, fp_params: list, say) 
                                    "mtp": a.mtp, "trainable_params": tot[0], "frozen_params": tot[1],
                                    "by_class": census}))
     return trainable
+
+
+def parse_lr_by_type(spec: str) -> dict:
+    """``--lr-by-type Q6_K=0.1,Q8_0=0.03,F32=0.1``: {GGUF type: multiplier of --lr} ({} = every latent at --lr)."""
+    out = {}
+    for part in (q.strip() for q in (spec or "").split(",")):
+        if not part:
+            continue
+        ty, _, v = part.partition("=")
+        if not v or float(v) <= 0:
+            raise SystemExit(f"--lr-by-type {spec!r}: TYPE=MULT with MULT > 0 (bad part {part!r})")
+        out[ty.strip()] = float(v)
+    return out
+
+
+def apply_lr_by_type(a, layout: dict, latents: dict, say) -> dict:
+    """--lr-by-type (bm-935, owner 2026-12-29 "make a test for the learning rates, they can't be the same for all").
+
+    Every latent steps at ``--lr`` x the multiplier of its GGUF export type (the format it trains in): a ternary
+    expert needs a step of about its own scale to change a level, a Q6_K / Q8_0 weight 16-64x less (arms R and A of
+    stage C: attention / router at the experts' rate made the model WORSE). A latent of several GGUF tensors takes the
+    smallest multiplier of its types; a type not listed keeps 1. fp (1-D / small) parameters are not latents: they
+    step at --fp-lr. Returns the census {type: [latents, numel, multiplier]} (trainable latents only).
+    """
+    mult = parse_lr_by_type(getattr(a, "lr_by_type", ""))
+    by_param, targets = layout.get("by_param", {}), layout.get("targets", {})
+    census, seen = {}, set()
+    for n, lat in latents.items():
+        types = {targets[g]["type"] for g in by_param.get(n, []) if g in targets} or {"?"}
+        seen |= types
+        lat.lr_scale = min(mult.get(t, 1.0) for t in types)
+        if not lat.frozen:
+            key = "+".join(sorted(types))
+            row = census.setdefault(key, [0, 0, lat.lr_scale])
+            row[0] += 1
+            row[1] += lat.param.numel()
+            row[2] = min(row[2], lat.lr_scale)
+    unused = sorted(set(mult) - seen)
+    if unused:
+        raise SystemExit(f"--lr-by-type names types no latent has: {unused} (this layout has {sorted(seen)})")
+    if mult:
+        say("LR_BY_TYPE " + json.dumps({k: {"latents": v[0], "params": v[1], "mult": v[2], "peak_lr": a.lr * v[2]}
+                                         for k, v in sorted(census.items())}))
+    return census
 
 
 HEAVY_STATE = ("latents", "payloads", "fp", "adafactor", "adamw")  # checkpoint entries load_state restores in place
@@ -3420,6 +3480,16 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
         head = latents[head_name]
         if getattr(a, "train_classes", ""):  # before the optimizer: frozen fp params get no state (bm-905)
             apply_freeze(a, layout, student, latents, fp_params, say)
+        apply_lr_by_type(a, layout, latents, say)
+        if getattr(a, "indexer_loss", 0.0) > 0:
+            from .indexer_loss import IndexerLoss
+
+            if "indexer" not in (a.train_classes or "").split(","):
+                raise SystemExit("--indexer-loss trains the indexer: add 'indexer' to --train-classes")
+            global INDEXER_LOSS
+            INDEXER_LOSS = IndexerLoss(student, a.indexer_loss, a.indexer_queries, seed=a.seed)
+            say(f"INDEXER_LOSS weight {a.indexer_loss}, {a.indexer_queries} sampled queries per row and block, "
+                f"{len(INDEXER_LOSS.blocks)} blocks: {[n for n, _ in INDEXER_LOSS.blocks][:3]}...")
     ctl.accum, ctl.beta1, ctl.state_dtype = a.accum, a.beta1, STATE_DTYPES[a.state_dtype]
     if a.accum > 1 or a.beta1:
         say(f"OPTIM accum {a.accum} x bs {a.bs} = {a.accum * a.bs} rows/update, beta1 {a.beta1}, "
@@ -3755,7 +3825,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
                **{f"train/tp_{nm}_{k}": v for nm, (n, ps, ul) in (info.get("token_penalty") or {}).items()
                   for k, v in (("n", n), ("p", ps / max(1, n)), ("loss", ul / max(1, n)))},
                **({"train/guard_rollback": 1} if rolled else {}),
-               **({"train/lb_loss": info["lb_loss"] / a.accum} if "lb_loss" in info else {})}
+               **({"train/lb_loss": info["lb_loss"] / a.accum} if "lb_loss" in info else {}),
+               **{k: v for k, v in info.items() if k.startswith("indexer/")}}
         if drift is not None:
             row.update(drift.after())
         if per_src is not None and "row_loss" in info:
@@ -3771,6 +3842,11 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             say(f"step {step} loss={loss:.5f} lr={ctl.lr:.2e} {sps:.2f}s/step "
                 f"{mem:.1f}GiB {json.dumps(ctl.stats)} rows {ids} tokens {info.get('tokens', 0)} "
                 f"grad_norm {om.get('opt/grad_norm', 0):.4g} update_ratio {om.get('opt/update_ratio', 0):.3g}"
+                + (" ur_by_class " + json.dumps({k.split("/")[1]: float(f"{v:.3g}") for k, v in om.items()
+                                                 if k.count("/") == 2 and k.endswith("/update_ratio")})
+                   if getattr(a, "lr_by_type", "") else "")
+                + (f" indexer_kl {info['indexer/kl']:.4f} in_budget {info['indexer/mass_in_budget']:.3f}"
+                   if "indexer/kl" in info else "")
                 + (f" served_changed {mm['move/changed_frac']:.3g} served_l2 {mm['move/rel_l2']:.3g}"
                    if "move/changed_frac" in mm else "")
                 + (f" loop_share {row['train/loop_share']:.3f}" if "train/loop_share" in row else "")
@@ -4558,6 +4634,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "(warmup-stable-decay, bm-898 a2h); 0 = cosine from the end of warmup")
     ap.add_argument("--warmup", type=int, default=50)
     ap.add_argument("--fp-lr", type=float, default=1e-5)
+    ap.add_argument("--indexer-loss", type=float, default=0.0,
+                    help="train Qwen4's sparse-attention indexer: weight of its DSA loss (KL of its group scores to "
+                         "the block's own dense attention mass; omk_qad.indexer_loss); needs 'indexer' trained")
+    ap.add_argument("--indexer-queries", type=int, default=64, help="--indexer-loss: sampled queries per row and block")
+    ap.add_argument("--lr-by-type", default="", metavar="TYPE=MULT,...",
+                    help="latent lr = --lr x MULT of the latent's GGUF export type, e.g. Q6_K=0.1,Q8_0=0.03 "
+                         "(bm-935; unlisted types x1; fp params keep --fp-lr)")
     ap.add_argument("--beta2", type=float, default=0.999)
     ap.add_argument("--beta1", type=float, default=0.0,
                     help="momentum of the normalised Adafactor update (0 = momentum-free, as before; e.g. 0.9)")

@@ -418,6 +418,8 @@ class Latent:
         self.basis = None  # ternary: the latent is H(s * W) in GGUF column order (omk_qad.ternary.HadamardBasis)
         self.colperm = self.inv = None
         self.frozen = False  # --train-classes: fixed at its seed (served without autograd, never updated; bm-905)
+        # --lr-by-type (bm-935, owner 2026-12-29 "they can't be the same for all"): step = ctl.lr x lr_scale
+        self.lr_scale = 1.0
         self.offloaded = False  # a frozen ternary latent's storage lives on the CPU once its payloads are cached
         self.dev = param.device
         if any(seg.qtype in TERNARY_TYPES for seg in segments):
@@ -921,7 +923,7 @@ class Latent:
             u /= (rms / ctl.clip).clamp(min=1.0)[:, None, None]
             u = self._momentum(u, (sl,), active)
             w = lat3[sl].float()
-            step = ctl.lr * u * a[:, None, None]
+            step = ctl.lr * self.lr_scale * u * a[:, None, None]
             self._opt(gsq=g.square().sum(), dsq=step.square().sum(), wsq=(w.square() * a[:, None, None]).sum(),
                       n=a.sum() * g[0].numel(), active=a.sum(), clipped=((rms > ctl.clip) & active).sum(),
                       u_rms=(rms * a).sum())
@@ -968,9 +970,9 @@ class Latent:
             u = self._momentum((u_of(r0, r1) / scale)[None], (slice(e, e + 1), slice(r0, r1)))[0]
             w = lat[r0:r1].float()
             gsq += g[r0:r1].float().square().sum()
-            dsq += (ctl.lr * u).square().sum()
+            dsq += (ctl.lr * self.lr_scale * u).square().sum()
             wsq += w.square().sum()
-            lat[r0:r1] = sr_cast(w - ctl.lr * u, self.param.dtype)
+            lat[r0:r1] = sr_cast(w - ctl.lr * self.lr_scale * u, self.param.dtype)
         self._opt(gsq=gsq, dsq=dsq, wsq=wsq, n=g.numel(), active=1, clipped=(rms > ctl.clip).float(), u_rms=rms)
 
 

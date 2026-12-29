@@ -86,6 +86,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_gguf_teacher_cpu.py": ("gguf",),
     "test_qwen4_tiny_cpu.py": ("qwen4",),  # bm-926 Qwen4 MoE: tiny checkpoint layout + loader (skips without qwen4_moe)
     "test_qwen4_grad_cpu.py": ("qwen4",),  # bm-926 trainer gradients == autograd on a full-ternary Qwen4
+    "test_indexer_loss_cpu.py": ("qwen4",),  # bm-935 Qwen4 indexer DSA loss + --lr-by-type
     "test_qwen4_mtp_cpu.py": ("qwen4",),  # bm-926 Qwen4 MTP head against the runtime graph (skips without qwen4_moe)
     "test_qwen4_kfac_ternary_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926 v2: K-FAC ternary seed -> QAD
     "test_qwen4_progressive_cpu.py": ("qwen4", "kfac", "ternary"),  # bm-926: grid phase -> --base-ckpt -> ternary
