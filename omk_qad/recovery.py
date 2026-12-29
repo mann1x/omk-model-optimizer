@@ -109,7 +109,7 @@ GEMMA4_ATTN_NORMS_RE = (r"model\.layers\.\d+\.(self_attn\.(q_norm|k_norm)|input_
 ATTN_NORMS_PER_LAYER = 4
 
 
-def fp_param_groups(fp_params: list, fp_lr: float, scale: str = "none") -> list[dict]:
+def fp_param_groups(fp_params: list, fp_lr: float, scale: str = "none", offsets: list | None = None) -> list[dict]:
     """AdamW param groups of the fp (1-D) parameters; ``base`` is each group's peak lr (the schedule multiplies it).
 
     ``none``: one group at ``fp_lr``. ``rms``: one group per tensor at ``fp_lr x rms(tensor)``. Adam takes an ABSOLUTE
@@ -117,14 +117,17 @@ def fp_param_groups(fp_params: list, fp_lr: float, scale: str = "none") -> list[
     30.5..33.75; the FFN norm scales have rms 4..33) thirty times less, in relative terms, than a gain of 1
     (``per_expert_scale``): 100 steps of sft11r at 1e-4 drifted them 0.002 % against 0.08 % (bm-898, 2026-11-20).
     With ``rms`` ``fp_lr`` is the RELATIVE step of every tensor. The rms is taken once, from the weights at build.
+    ``offsets`` (one per parameter, default 0): the tensor's effective value is ``offset + w`` -- Qwen4's RMSNorm
+    multiplies by ``1 + weight`` (weights init 0), so its gain scale is rms(1 + w), not rms(w) (bm-935: rms(w) gave
+    some norms a peak lr of 1e-7).
     """
     if scale == "none":
         return [{"params": list(fp_params), "lr": fp_lr, "base": fp_lr}]
     if scale != "rms":
         raise ValueError(f"--fp-lr-scale {scale!r}: none | rms")
     groups = []
-    for q in fp_params:
-        rms = float(q.detach().float().pow(2).mean().sqrt())
+    for q, off in zip(fp_params, offsets or [0.0] * len(fp_params), strict=True):
+        rms = float((q.detach().float() + off).pow(2).mean().sqrt())
         if not rms > 0:
             raise SystemExit(f"REFUSE --fp-lr-scale rms: an fp parameter of shape {tuple(q.shape)} has rms {rms}")
         groups.append({"params": [q], "lr": fp_lr * rms, "base": fp_lr * rms})

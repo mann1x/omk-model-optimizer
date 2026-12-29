@@ -146,3 +146,21 @@ def test_lr_by_type():
     assert out and out[0].startswith("LR_BY_TYPE")
     with pytest.raises(SystemExit):
         apply_lr_by_type(SimpleNamespace(lr_by_type="IQ2_XXS=0.5", lr=1e-5), layout, lat, out.append)
+
+
+def test_gain_offsets_and_rms_groups(tmp_path):
+    """Qwen4's ``1 + weight`` norms get offset 1 (their rms scale is rms(1 + w)); other parameters 0."""
+    from omk_qad.recovery import fp_param_groups
+    from omk_qad.train import gain_offsets
+
+    model = _model(tmp_path)
+    named = dict(model.named_parameters())
+    qn = [n for n, m in model.named_modules() if type(m).__name__ == "Qwen4MoeTextRMSNorm"]
+    assert qn
+    params = [named[f"{qn[0]}.weight"], named["model.layers.0.mlp.gate.weight"]]
+    off = gain_offsets(model, params)
+    assert off == [1.0, 0.0]
+    with torch.no_grad():
+        params[0].zero_()  # a fresh 1 + w norm: rms(w) = 0 would refuse, rms(1 + w) = 1
+    g = fp_param_groups(params, 1e-3, "rms", off)
+    assert abs(g[0]["base"] - 1e-3) < 1e-9

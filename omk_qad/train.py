@@ -1676,6 +1676,21 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
     ixl = INDEXER_LOSS  # --indexer-loss: records the attention inputs of this forward
     if ixl is not None:
         ixl.clear()
+
+    def indexer_step() -> None:
+        """--indexer-loss on this forward's recorded blocks (its own graph: only the indexers' weights learn).
+
+        Called after the last forward (trunk, MTP) and BEFORE any backward that reaches a body latent: data
+        parallel fixes the reduce order at the first delivered gradient (omk_qad.dp), so the indexer latents must
+        be used (recorded) and delivered first.
+        """
+        if ixl is None:
+            return
+        ixv = ixl.backward()
+        if info is not None and ixl.last:
+            for k, v in ixl.last.items():
+                info[k] = info.get(k, 0.0) + v if k == "indexer/terms" else v
+            info["indexer_loss"] = info.get("indexer_loss", 0.0) + ixv
     h = isolated_hidden(student, x, cuda) if a.loss == "ce" else hidden_of(student, x, cuda)
     hd = h.detach().requires_grad_()
     frozen = getattr(head, "frozen", False)  # bf16 mode: a head outside the scope gets no weight gradient
@@ -1731,8 +1746,12 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
             loss.backward()
             tot += loss.item()
             rsum[i] += loss.item() * n_tok
-    if a.mtp == "train" and has_mtp(student):  # MTP distillation: only mtp.* learns (trunk/embed/head detached)
+    mtp_on = a.mtp == "train" and has_mtp(student)
+    if not mtp_on:
+        indexer_step()
+    if mtp_on:  # MTP distillation: only mtp.* learns (trunk/embed/head detached)
         z = mtp_hidden(student, x, h, cuda)
+        indexer_step()  # the MTP block's indexer is recorded now; nothing has reached a latent yet
         zd = z.detach().requires_grad_()
         n_m = x.shape[0] * (x.shape[1] - 2)
         whd = wh.detach()
@@ -1758,12 +1777,6 @@ def train_step(student, latents, head, fp_params, opt, x, idx, val, a, role=None
         torch.autograd.backward([h, a.lb_weight * lb], [hd.grad, None])
     else:
         h.backward(hd.grad)
-    if ixl is not None:  # its own graph (detached inputs): only the indexers' weights get this gradient
-        ixv = ixl.backward()
-        if info is not None and ixl.last:
-            for k, v in ixl.last.items():
-                info[k] = info.get(k, 0.0) + v if k == "indexer/terms" else v
-            info["indexer_loss"] = info.get("indexer_loss", 0.0) + ixv
     for lat in latents.values():
         lat.flush()
     reducer = getattr(getattr(head, "ctl", None), "dp", None)  # data parallel (omk_qad.dp.GradReducer), else None
@@ -2535,6 +2548,30 @@ def apply_freeze(a, layout: dict, student, latents: dict, fp_params: list, say) 
                                    "mtp": a.mtp, "trainable_params": tot[0], "frozen_params": tot[1],
                                    "by_class": census}))
     return trainable
+
+
+def gain_offsets(model, params: list) -> list[float]:
+    """Per parameter: 1.0 when its module scales by ``1 + weight`` (Qwen4 / Gemma RMSNorm, weights init 0), else 0.
+
+    For ``--fp-lr-scale rms``: such a norm's gain is 1 + w, its relative step must be taken against rms(1 + w).
+    Decided from the module's own forward source, so a norm class with ``* self.weight`` keeps 0.
+    """
+    import inspect
+
+    owner = {id(p): m for m in model.modules() for p in m.parameters(recurse=False)}
+    memo: dict = {}
+    out = []
+    for p in params:
+        m = owner.get(id(p))
+        cls = type(m)
+        if cls not in memo:
+            try:
+                src = inspect.getsource(cls.forward)
+            except (OSError, TypeError):
+                src = ""
+            memo[cls] = 1.0 if ("1.0 + self.weight" in src or "1 + self.weight" in src) else 0.0
+        out.append(memo[cls] if m is not None and getattr(m, "weight", None) is p else 0.0)
+    return out
 
 
 def parse_lr_by_type(spec: str) -> dict:
@@ -3511,7 +3548,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     if fp_params:
         from .recovery import fp_param_groups
 
-        fpg = fp_param_groups(fp_params, a.fp_lr, getattr(a, "fp_lr_scale", "none"))
+        fpg = fp_param_groups(fp_params, a.fp_lr, getattr(a, "fp_lr_scale", "none"), gain_offsets(student, fp_params))
         opt = torch.optim.AdamW(fpg, lr=a.fp_lr, betas=(0.9, 0.95), weight_decay=0.0)
         base = sorted(g["base"] for g in fpg)
         say(f"FP_LR scale {getattr(a, 'fp_lr_scale', 'none')}: {len(fpg)} groups, peak lr min {base[0]:.3g} "
