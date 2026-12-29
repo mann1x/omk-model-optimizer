@@ -2563,7 +2563,13 @@ def apply_lr_by_type(a, layout: dict, latents: dict, say) -> dict:
     by_param, targets = layout.get("by_param", {}), layout.get("targets", {})
     census, seen = {}, set()
     for n, lat in latents.items():
-        types = {targets[g]["type"] for g in by_param.get(n, []) if g in targets} or {"?"}
+        types = {targets[g]["type"] for g in by_param.get(n, []) if g in targets}
+        if not types:
+            # not direct-mapped: the MTP head's fc_embedding / fc_hidden are halves of the F16 GGUF nextn.eh_proj (no
+            # by_param entry). Served unquantized (no segments) = a float export: they take the F16 multiplier.
+            if lat.segments:
+                raise SystemExit(f"--lr-by-type: {n} has quantized segments but no GGUF type in the layout")
+            types = {"F16"}
         seen |= types
         lat.lr_scale = min(mult.get(t, 1.0) for t in types)
         if not lat.frozen:

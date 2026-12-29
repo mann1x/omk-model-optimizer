@@ -129,13 +129,15 @@ def test_lr_by_type():
     assert parse_lr_by_type("Q6_K=0.1, Q8_0=0.03") == {"Q6_K": 0.1, "Q8_0": 0.03}
     with pytest.raises(SystemExit):
         parse_lr_by_type("Q6_K=0")
-    lat = {n: SimpleNamespace(lr_scale=1.0, frozen=False, param=torch.zeros(4, 4)) for n in ("a", "b", "c")}
+    lat = {n: SimpleNamespace(lr_scale=1.0, frozen=False, segments=[], param=torch.zeros(4, 4))
+           for n in ("a", "b", "c", "d")}
     layout = {"by_param": {"a": ["ga"], "b": ["gb"], "c": ["gc1", "gc2"]},
               "targets": {"ga": {"type": "PTQ1_0"}, "gb": {"type": "Q6_K"}, "gc1": {"type": "Q8_0"},
                           "gc2": {"type": "Q6_K"}}}
     out = []
-    apply_lr_by_type(SimpleNamespace(lr_by_type="Q6_K=0.1,Q8_0=0.03", lr=1e-5), layout, lat, out.append)
+    apply_lr_by_type(SimpleNamespace(lr_by_type="Q6_K=0.1,Q8_0=0.03,F16=0.2", lr=1e-5), layout, lat, out.append)
     assert lat["a"].lr_scale == 1.0 and lat["b"].lr_scale == 0.1 and lat["c"].lr_scale == 0.03
+    assert lat["d"].lr_scale == 0.2  # not in by_param, no quantized segments: a float (F16) export
     assert out and out[0].startswith("LR_BY_TYPE")
     with pytest.raises(SystemExit):
         apply_lr_by_type(SimpleNamespace(lr_by_type="IQ2_XXS=0.5", lr=1e-5), layout, lat, out.append)
