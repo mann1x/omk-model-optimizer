@@ -110,6 +110,11 @@ case "${1:-}" in
             done
             rc=0; for q in "${pids[@]}"; do wait "$q" || rc=1; done; exit $rc ;;
   train)    env "${TRAIN_ENV[@]}" "$PY" -W ignore -m omk_qad.train "${TRAIN[@]}" >> "$LOG" 2>&1 < /dev/null ;;
+  evalset)  # run.sh evalset FILE.roles.jsonl NAME [N]: teacher top-K of a held-out roles file beside the finished $CACHE
+            # (--phase evalset; family = the file stem), read by train with --eval-set NAME. One GPU (EVAL_GPU).
+            env "${HOST_ENV[@]}" CUDA_VISIBLE_DEVICES="${EVAL_GPU:-0}" OMP_NUM_THREADS=8 "$PY" -W ignore -m omk_qad.train \
+              --phase evalset "${RECIPE[@]}" --device cuda:0 --eval-data "$2" --eval-set "$3" --n-eval "${4:-1000}" \
+              --ple-table host >> "$RUN/evalset_$3.log" 2>&1 < /dev/null ;;
   drain)    "${CTL[@]}" drain "$OUT" --wait ;;
   pause)    "${CTL[@]}" pause "$OUT" ;;
   continue) "${CTL[@]}" run "$OUT" ;;

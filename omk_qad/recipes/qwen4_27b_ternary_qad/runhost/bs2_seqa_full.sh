@@ -40,15 +40,16 @@
 #             snapshot (every 30 min here; a torn snapshot restarts that pass), merge from its .partial, round from
 #             its last finished layer. Nothing partial is ever taken as done.
 # Env overrides (the CPU check, tiny_seqa_full_runner_check.sh): SQF_V SQF_MODEL SQF_PY SQF_NVSMI SQF_LAYERS SQF_WINDOWS
+# Another run (run 9, bs2_run9_stageA.sh): SQF_CACHE SQF_K SQF_SEEDS SQF_TABLE SQF_OUTSEEDS SQF_R (defaults = the v2 run)
 set -uo pipefail
 ACTION=${1:?usage: bs2_seqa_full.sh GPUS (0,1 | 0) | drain [--wait] | status}
-Q=/mnt/sdc/ml/qwen4; V=${SQF_V:-$Q/ternary_v2}; K=$V/kfac; MODEL=${SQF_MODEL:-$Q/release/Qwen4-27B-A3B-Coder}
-CACHE=$V/cache_27b_razor; LAYOUT=$V/layout/layout_v2_experts_ptq1_mtp.pt; SEEDS=$V/seeds
-TABLE=$V/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors; LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386
+Q=/mnt/sdc/ml/qwen4; V=${SQF_V:-$Q/ternary_v2}; K=${SQF_K:-$V/kfac}; MODEL=${SQF_MODEL:-$Q/release/Qwen4-27B-A3B-Coder}
+CACHE=${SQF_CACHE:-$V/cache_27b_razor}; LAYOUT=$V/layout/layout_v2_experts_ptq1_mtp.pt; SEEDS=${SQF_SEEDS:-$V/seeds}
+TABLE=${SQF_TABLE:-$V/ple_table/Qwen4-27B-A3B-Coder.ple_tern.safetensors}; LLAMA_CPP=/mnt/sdc/ml/llama.cpp-b12386
 PY=${SQF_PY:-/mnt/sdc/envs/omk-modelopt-q4/bin/python}; NVSMI=${SQF_NVSMI:-nvidia-smi}
 ALL=${SQF_LAYERS:-0-39}; WINDOWS=${SQF_WINDOWS:-512}
 OMK=$(cd "$(dirname "$0")/../../../.." && pwd)
-COLR=$K/seqa_full.parts; COL=$K/seqa_full; MRG=$K/factors_seqa_full; OUTSEEDS=$V/seeds_seqa_full; R=$V/seqa_full
+COLR=$K/seqa_full.parts; COL=$K/seqa_full; MRG=$K/factors_seqa_full; OUTSEEDS=${SQF_OUTSEEDS:-$V/seeds_seqa_full}; R=${SQF_R:-$V/seqa_full}
 L=$R.log; DRAIN=$R.drain
 say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$L"; }
 die() { say "SQF_FAIL $*"; exit 1; }

@@ -251,6 +251,53 @@ def cache_row_sources(meta: dict) -> list[str] | None:
     return [names[k] for k in picks]
 
 
+def cache_row_families(meta: dict, cache, say=None) -> list[str] | None:
+    """Per-row families of a cache made from ONE ``.roles.jsonl``, or None (bm-926 run 9, owner 2026-12-26: "make sure
+    the families for training are aligned to the new corpus so it reports all the metrics").
+
+    ``cache_row_sources`` names a row by its data file, so a cache of one windows file (every source packed into
+    ``train.roles.jsonl``) has a single training source and ``SRCLOSS`` showed only ``train``. Row i of such a cache is
+    row i of the file (one source, drawn in order): each cached row's tokens are checked against the file's row, then
+    the row is named by its id's source (``family_of_row_id``, the eval families' rule). Anything that does not match
+    (several files, rows without ids, a cache longer than the file, a token mismatch) returns None and says why.
+    """
+    import numpy as np
+
+    args = meta.get("args", {})
+    srcs = [q.split("=")[0] for q in args.get("data", "").split(",") if q]
+    if len(srcs) != 1 or not srcs[0].endswith(".roles.jsonl"):
+        return None
+    path, n, shard = Path(srcs[0]), int(meta["n_seq"]), int(meta["shard"])
+    if not path.exists():
+        say and say(f"SRCFAM off: {path} not found")
+        return None
+    ids, digests = [], []
+    with open(path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if "id" not in row:
+                say and say(f"SRCFAM off: {path.name} rows carry no id")
+                return None
+            ids.append(row["id"])
+            digests.append(hashlib.sha256(np.asarray(row["ids"], dtype=np.int32).tobytes()).digest())
+            if len(ids) == n:
+                break
+    if len(ids) != n:
+        say and say(f"SRCFAM off: {path.name} has {len(ids)} rows, the cache {n}")
+        return None
+    for s0 in range(0, n, shard):
+        x = torch.load(Path(cache) / f"train_{s0 // shard:04d}.pt", mmap=True, weights_only=True)["x"]
+        for j in range(len(x)):
+            if hashlib.sha256(x[j].to(torch.int32).numpy().tobytes()).digest() != digests[s0 + j]:
+                say and say(f"SRCFAM off: cache row {s0 + j} is not row {s0 + j} of {path.name}")
+                return None
+    fams = [family_of_row_id(i) for i in ids]
+    say and say("SRCFAM " + json.dumps(dict(collections.Counter(fams).most_common())))
+    return fams
+
+
 # ===================================================================================================== telemetry
 # The API key IS the switch (omnimergekit's gepo_brevity / train_grpo_efficiency pattern): WANDB_API_KEY, else the
 # api.wandb.ai entry of ~/.netrc. A key anywhere on the host means the run logs to W&B with nothing to remember on
@@ -1520,14 +1567,16 @@ def _score(student, head, ev, a) -> dict:
     if not n:
         raise SystemExit("eval set without a teacher-scored position (roles 1 / 3)")
     res = {"jaccard": tot["jac"] / n, "klk": tot["klk"] / n, "rkl": tot["rkl"] / n,
-           "top1": tot["top1"] / n, "ppl": math.exp(tot["nll"] / n), "teacher_ppl": ev.get("teacher_ppl")}
+           "top1": tot["top1"] / n, "nll": tot["nll"] / n, "ppl": math.exp(tot["nll"] / n),
+           "teacher_ppl": ev.get("teacher_ppl")}
     if role is not None:
         res["scored"] = n
     if mtp:
         res.update(jaccard_mtp=tot["jac_m"] / n_m, klk_mtp=tot["klk_m"] / n_m, top1_mtp=tot["top1_m"] / n_m)
     if len(per) > 1:  # the same metrics per eval family (rows of each family are disjoint)
         res["families"] = {nm: {"jaccard": f["jac"] / f["n"], "klk": f["klk"] / f["n"], "rkl": f["rkl"] / f["n"],
-                                "top1": f["top1"] / f["n"], "ppl": math.exp(f["nll"] / f["n"])}
+                                "top1": f["top1"] / f["n"], "nll": f["nll"] / f["n"],
+                                "ppl": math.exp(f["nll"] / f["n"]), "scored": int(f["n"])}
                            for nm, f in zip(names, per, strict=True)}
     return res
 
@@ -2681,6 +2730,20 @@ def small_float_layout(ty: str, latents, layout: dict, keep: str = "") -> dict:
     return out
 
 
+def eval_due(step: int, a) -> bool:
+    """Is ``step`` an eval step: every ``--eval-every`` up to the STEP of ``--eval-every-after STEP:N``, then every N.
+
+    bm-926 run 9 (owner 2026-12-27 "every 200 the first 800, then every 600 steps"): one eval of 442 + 91 windows takes
+    ~25 min, 36 of them at a fixed 200 would add ~15 h. 800:600 -> 200, 400, 600, 800, 1400, 2000, ... (+ the last).
+    """
+    spec = getattr(a, "eval_every_after", "") or ""
+    if spec:
+        at, n = (int(q) for q in spec.split(":"))
+        if step > at:
+            return (step - at) % n == 0
+    return step % a.eval_every == 0
+
+
 def eval_checkpoint(a, run: Path, latents, student, layout: dict, run_eval) -> dict:
     """``--eval-ckpt``: one eval of a checkpoint's weights, no training; with ``--protect`` a mixed layout of it.
 
@@ -2724,7 +2787,8 @@ STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 
 # Settings that do not change what a run computes: they may differ between the segments of one run.
-RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "save_every", "save_minutes", "snapshot_every",
+RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "eval_every_after",
+                "save_every", "save_minutes", "snapshot_every",
                 "background_save", "ternary_type", "export_device",
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
                 "llama_cpp", "teacher_gguf_bin", "teacher_ngl", "teacher_ubatch", "cache_bs", "gguf", "out_hf",
@@ -3518,6 +3582,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     per_src = None
     if a.source_window and main:
         names = rows.source if sft else cache_row_sources(meta)
+        if not sft and names is not None and len(set(names)) == 1:  # one windows file: name rows by their id's source
+            names = cache_row_families(meta, a.cache, say) or names
         if names is None:
             say("SRCLOSS off: the cache's row sources cannot be redrawn (its rows_per_source does not match)")
         else:
@@ -3721,13 +3787,14 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
                     + json.dumps({k: round(v, 4) for k, v in per_src.averages().items()}))
         tel.log(row, step)
         saved_at = None
-        if (step % a.eval_every == 0 or step == last) and not guard.bad:
+        due = eval_due(step, a) or step == last
+        if due and not guard.bad:
             # owner 2026-11-24 (bug-996): save BEFORE the eval. An eval that dies (OOM, a telemetry refusal, a bad eval
             # row) must not take the steps since the last periodic save with it; the save after the eval is skipped.
             checkpoint(step)
             t_save = time.time()
             saved_at = step
-        if step % a.eval_every == 0 or step == last:
+        if due:
             if os.environ.get("OMK_QAD_FAIL_EVAL_AT") == f"step{step}":  # fault injection for the tests only
                 raise SystemExit(f"OMK_QAD_FAIL_EVAL_AT: injected eval failure at step{step}")
             results.append(run_eval(f"step{step}"))
@@ -4524,6 +4591,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "instead of every update")
     ap.add_argument("--gate", type=float, default=0.01, help="max top-K KL of the unquantized student (lossless gate)")
     ap.add_argument("--eval-every", type=int, default=250)
+    ap.add_argument("--eval-every-after", default="", metavar="STEP:N",
+                    help="after STEP, eval every N steps counted from STEP (up to STEP: --eval-every); runtime arg")
     ap.add_argument("--save-every", type=int, default=100, help="rolling last.pt every N steps")
     ap.add_argument("--save-minutes", type=float, default=20.0, help="... and at least every M minutes")
     ap.add_argument("--background-save", action="store_true",
