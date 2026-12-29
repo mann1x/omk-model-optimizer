@@ -2847,7 +2847,7 @@ STATE_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 
 # Settings that do not change what a run computes: they may differ between the segments of one run.
-RUNTIME_ARGS = {"phase", "device", "stop_at", "log_every", "eval_every", "eval_every_after",
+RUNTIME_ARGS = {"phase", "device", "stop_at", "skip_init_eval", "log_every", "eval_every", "eval_every_after",
                 "save_every", "save_minutes", "snapshot_every",
                 "background_save", "ternary_type", "export_device",
                 "snapshot_keep", "wandb_project", "wandb_name", "wandb_entity", "no_wandb", "load", "allow_change",
@@ -3631,7 +3631,10 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             say(f"LOSSLESS_GATE klk={g['klk']:.6f} (max {a.gate})")
             if g["klk"] > a.gate:
                 raise SystemExit("unquantized student does not reproduce the teacher cache")
-        results.append(run_eval("init"))
+        if getattr(a, "skip_init_eval", False):  # bm-935 short arms: the step-0 eval of these seeds is already known
+            say("INIT_EVAL skipped (--skip-init-eval)")
+        else:
+            results.append(run_eval("init"))
     ck = None  # the loaded checkpoint (tens of GB, memory-mapped under --dp): only its small fields were kept
     if ctx is not None:  # every rank loaded or seeded the same student: compare all of it, frozen latents included
         n_fp, dt = ctx.check(latents, student, opt, ctl, full=True)
@@ -3639,7 +3642,7 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
     tel = Telemetry(a, run, {**vars(a), "origin": origin, "cache_meta": {k: meta[k] for k in ("n_seq", "seq", "topk")
                                                                          if k in meta}},
                     resume_step=start - 1 if resume else None) if main else _Inert()
-    if not resume:  # a resumed run's W&B run already holds its init eval
+    if not resume and results:  # a resumed run's W&B run already holds its init eval
         tel.eval(results[-1], start - 1)
     pause_file = run / "PAUSE"
     st.update(status="running", step=start - 1, steps=a.steps, last=last)
@@ -4614,6 +4617,8 @@ def build_parser() -> argparse.ArgumentParser:
     # train
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--stop-at", type=int, default=0, help="end after this step, schedule unchanged")
+    ap.add_argument("--skip-init-eval", action="store_true",
+                    help="no step-0 eval (short test arms whose step-0 eval of the same seeds is already known)")
     ap.add_argument("--grid-levels", type=int, default=1, help="ternary latents trained on the symmetric integer "
                     "grid {-L..L} x d (same folded basis and 128-groups as PTQ1_0, so ternary is a nested subset; "
                     "training only, never exported). 1 = the ternary codec. bm-926 progressive test, phase 1")
