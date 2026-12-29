@@ -102,6 +102,11 @@ def test_loss_trains_only_the_indexer(tmp_path):
     with torch.no_grad():
         model(x)
     assert ixl.rec == []  # no-grad forwards record nothing
+    # the model's own selection forward builds no graph on the indexer weights (only backward() trains them)
+    model.zero_grad(set_to_none=True)
+    model(x).logits.float().sum().backward()
+    ixl.clear()
+    assert all(p.grad is None for p in ix_params)
 
 
 def test_attention_target_rows_sum_to_one(tmp_path):

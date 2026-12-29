@@ -98,6 +98,12 @@ class IndexerLoss:
         self.gen = torch.Generator().manual_seed(seed)
         self.last: dict = {}
         self.handles = [m.register_forward_hook(self._hook, with_kwargs=True) for _, m in self.blocks]
+        # The selection itself (the model's own indexer forward) carries no gradient: run it without autograd, so a
+        # trainable indexer weight does not put its [T*H, T/4] score tensor (1 GiB per block at 16,384 tokens) and
+        # the norm / rope graph under autograd in every forward (OOM on the 27B, 2026-12-29). Its weights learn only
+        # through backward() below, which calls index_qk_proj / the norms directly.
+        for _, m in self.blocks:
+            m.indexer.forward = torch.no_grad()(m.indexer.forward)
 
     def _hook(self, mod, args, kwargs, out):
         del out
