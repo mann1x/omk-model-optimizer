@@ -824,6 +824,11 @@ def main(argv=None) -> None:
     ap.add_argument("--method", default="gptq", choices=METHODS)
     ap.add_argument("--damp", type=float, default=0.01, help="GPTQ damping, fraction of mean diag(A)")
     ap.add_argument("--ste", type=int, default=0, help="STE refinement steps after the method (0 = none)")
+    ap.add_argument("--polish", type=int, default=0, help="ternary: exact local search after the method / STE / "
+                    "--score-latents (omk_qad.kfac_polish: every sign flip, count-keeping swap and fp16 scale step of "
+                    "each 128-group tested on the exact quadratic, applied until none improves): max sweeps, 0 = off")
+    ap.add_argument("--polish-tol", type=float, default=1e-6, help="--polish stops (certified) when no single move "
+                    "lowers the expert's loss by more than this fraction of it")
     ap.add_argument("--lr", type=float, default=0.2, help="STE step as a fraction of the quantisation-error RMS")
     ap.add_argument("--experts", type=int, default=0, help="only the first N experts of each layer (smoke)")
     ap.add_argument("--save-latents", default="", help="directory for the per-layer error-fed latents W_adj (fp16 "
@@ -925,8 +930,10 @@ def main(argv=None) -> None:
     meta0 = torch.load(fdir / f"layer_{layers[0]:02d}.pt", map_location="cpu", weights_only=False)["meta"]
     n_scored = float(meta0["scored"])
     sdir = Path(a.score_factors) if a.score_factors else None
-    if a.score_latents and (a.save_latents or a.out):
+    if a.score_latents and (a.save_latents or a.out) and not a.polish:
         raise SystemExit("KFACR_REFUSED --score-latents scores existing seeds: no --save-latents / --out")
+    if a.polish and a.qtype not in TERNARY_TYPES:
+        raise SystemExit(f"KFACR_REFUSED --polish searches ternary trits: --qtype {a.qtype} is not {TERNARY_TYPES}")
     n_scored2 = 0.0
     if sdir is not None:
         if a.cache:
@@ -993,6 +1000,8 @@ def main(argv=None) -> None:
         lat_ident = {k: str(getattr(a, k)) for k in ("factors", "base", "base_hf", "base_ckpt", "imatrix", "qtype",
                                                       "stems", "method", "damp", "ste", "lr", "ternary_layout",
                                                       "imatrix_folded", "ternary_method", "score_factors", "experts")}
+        if a.polish:  # bm-935: a polished seed records its search and its start (identity of the seed it polished)
+            lat_ident.update(polish=str(a.polish), polish_tol=str(a.polish_tol), score_latents=str(a.score_latents))
         if a.base_ckpt:
             lat_ident["base_ckpt_id"] = _file_id(a.base_ckpt)
         idp = lat_dir / "kfacr_latents.identity.json"
@@ -1108,6 +1117,8 @@ def main(argv=None) -> None:
                 w_e2 = ((fac2["n"] / n_scored2).tolist() if routed
                         else [float(fac2["dense_n"] or n_scored2) / n_scored2])
             payloads, match, ste_steps, ste_gain, floored = [], 0, [], 0.0, 0
+            pol = {"loss0": 0.0, "loss": 0.0, "flip": 0, "swap": 0, "scale": 0, "certified": 0, "sweeps_max": 0,
+                   "worst_remaining_rel": 0.0}
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
             save_lat = bool(a.save_latents)  # every rounded stem: train.seed_latents maps it back through the layout
@@ -1179,6 +1190,29 @@ def main(argv=None) -> None:
                         p_f, q_f, full_f = p_s, q_s, full_s
                         if qt in FOLDED_TYPES:
                             latent = x_s
+                if a.polish:  # bm-935: exact local search from the final payload; the latent re-encodes to it
+                    from .kfac_polish import polish as _polish
+                    from .ternary import unpack
+
+                    t_f, d_f = unpack(qt, p_f.reshape(w0.shape[0], -1).cpu(), w0.shape[1])
+                    po = _polish(w0, t_f, d_f, a_e, g_e, a.polish, a.polish_tol)
+                    x_p = po["latent"].to(latent_dtype).float() if latent_dtype is not None else po["latent"]
+                    p_p, q_p = encode_decode(qt, x_p, imp)
+                    if not torch.equal(q_p, (po["t"].float().view(q_p.shape[0], -1, 128)
+                                             * po["d"][..., None]).view(q_p.shape)):
+                        raise SystemExit(f"KFACR_FAIL polish L{j} {stem} e{e}: the polished latent does not re-encode "
+                                         "to its trits / scales")
+                    full_p = loss_terms(q_p - w0, a_e, g_e)[0]
+                    pol["loss0"] += 0.5 * full_f * w_e[e]
+                    pol["loss"] += 0.5 * full_p * w_e[e]
+                    for k in ("flip", "swap", "scale"):
+                        pol[k] += po["moves"][k]
+                    pol["certified"] += int(po["certified"])
+                    pol["sweeps_max"] = max(pol["sweeps_max"], po["sweeps"])
+                    pol["worst_remaining_rel"] = min(pol["worst_remaining_rel"],
+                                                     po["remaining_best_gain"] / max(po["loss"], 1e-30))
+                    if full_p < full_f:
+                        p_f, q_f, full_f, latent = p_p, q_p, full_p, x_p
                 terms = loss_terms(q_f - w0, a_e, g_e)
                 for i in range(3):
                     acc["final"][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
@@ -1209,6 +1243,12 @@ def main(argv=None) -> None:
             out_j["eigenvalues_floored"] = floored
             if refp is not None:
                 out_j["rtn_bytes_match"] = f"{match}/{n_exp}"
+            if a.polish:
+                out_j["polish"] = dict(pol, experts=n_exp)
+                print(f"KFACR_POLISH {j} {stem} kfac {pol['loss0']:.6f} -> {pol['loss']:.6f} "
+                      f"({pol['loss'] / max(pol['loss0'], 1e-30):.4f}x) moves flip {pol['flip']} swap {pol['swap']} "
+                      f"scale {pol['scale']} certified {pol['certified']}/{n_exp} sweeps<= {pol['sweeps_max']} "
+                      f"worst remaining {pol['worst_remaining_rel']:.2e}", flush=True)
             if a.ste:
                 out_j["ste_best_step_mean"] = float(np.mean(ste_steps)) if ste_steps else 0.0
                 out_j["ste_gain_kfac"] = 0.5 * ste_gain
