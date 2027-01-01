@@ -63,6 +63,21 @@ Plan: `backup_models/docs/plans/plan_qwen4_27b_ternary_v2_experts.md`.
 4. **Gate:** the step-0 eval of the seeded layout vs the unseeded one, same eval windows, before any training.
 5. **Export:** `--small-float BF16`. Target: clearly below v1's protected 0.440; the bar is the protected IQ2_XXS.
 
+## Seed proof: exact polish of the K-FAC seeds (bm-935, 2027-01)
+
+Runs 9 and 10 trained from the seqa seeds (K-FAC factors collected on the student's own inputs). Measured on BF16's
+own inputs (each MoE block fed the teacher's input, the per-layer local error), the plain K-FAC seeds (`seeds_run9`,
+BF16 factors) are closer to BF16 than the seqa seeds at every one of the 40 layers, and both runs ended further from
+BF16 than their seed. Before any new training the seeds are searched exactly:
+`kfac_round --score-latents seeds_run9 --polish 8000` (the batched CUDA search, `--polish-batch` default 192; the
+switch and the certificate: [kfac-rounding §6.8](../../../omk/docs/kfac-rounding.md)). Runner:
+[`runhost/bs2_seed_polish.sh`](runhost/bs2_seed_polish.sh) → `seeds_run9_polish`.
+
+Layer 0 (192 experts): the search lowers the seeds' K-FAC loss to 0.322× (gate), 0.330× (up), 0.593× (down) in 372 s
+(~4 h for the model on one GPU). Next: the per-layer local test of the polished seeds on BF16 inputs
+(`backup_models/scripts/qwen4_tern/diag935/run_local.sh`) against plain rounding, the plain and seqa seeds and runs
+9/10.
+
 ## Run 8: the published model (2026-12-24)
 
 [`runhost/bs2_shtrain_run8_noattn.sh`](runhost/bs2_shtrain_run8_noattn.sh) (+ `_cont`): stage-A seed, then

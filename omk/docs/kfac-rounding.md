@@ -153,6 +153,7 @@ rounding the factors produced.
 | [`omk_qad/kfac_validate.py`](../../omk_qad/kfac_validate.py) | predicts the KL of any GGUF arm from its Δ alone (`Σ_e n_e/N · ½ tr(Δ_e A_e Δ_eᵀ G_e)` + dense), with the diagonal-Fisher and plain `Σ Δ²` baselines; the ranking gate |
 | [`omk_qad/kfac_probe.py`](../../omk_qad/kfac_probe.py) | measures one layer's true KL against the quadratics on live windows (Δ-scale scan, per-position diagnostics); how the collection recipe was fixed |
 | [`omk_qad/kfac_round.py`](../../omk_qad/kfac_round.py) | the rounder: `rtn` (= llama-quantize, the floor), `gptq` (block-wise error feedback on `A_e`), `--ste K` (refinement on `G Δ A`); writes `--out` as a byte copy of `--ref` with the rounded payloads replaced. `--stems gate_up\|routed\|down_dense\|dense\|attn\|all`; `attn` covers the fused and the split names (`attn_qkv`/`attn_gate`, `ssm_beta`/`ssm_alpha`) the published v6 files use. `--save-latents` writes the seed of every rounded stem (`layer_NN.pt` routed gate_up, `layer_NN.<stem>.pt` the rest) |
+| [`omk_qad/kfac_polish.py`](../../omk_qad/kfac_polish.py), [`omk_qad/kfac_polish_cuda.py`](../../omk_qad/kfac_polish_cuda.py) + [`kernels/polish.cu`](../../omk_qad/kernels/polish.cu) | `kfac_round --polish`: exact local search of a **ternary** rounding under ½ tr(Δ A Δᵀ G) until no single move improves it (the certificate, §6.8). `kfac_polish` = per-expert torch search; `kfac_polish_cuda` = all experts of a stem at once on CUDA (the default on a CUDA device) |
 | [`omk_qad/train.py`](../../omk_qad/train.py) `--init-latents` | installs a seed: routed gate_up by layer, every other stem through the layout's rows / column permutation; refuses a partial seed (a layer or a row left at `W0`). `build_student` refuses any quantized target it cannot train (`QAD_REFUSED`) and logs the trained parameters per class (`QAD_TRAINED`) |
 | `step0_gguf_student_eval.py` (`runs/g4_agentic_iq2_r16k/`, bs2) | the twin score: top-256 KL and top-1 of a GGUF against the reference set, llama.cpp kernels on both sides (`llama_topk`) |
 | [`quant/build_eval_from_gguf.py`](../models/gemma-4-20b-v9-agentic/quant/build_eval_from_gguf.py) | an eval reference set for a model without a QAD cache: its own F16 GGUF's top-K on the shared rows |
@@ -313,6 +314,10 @@ CUDA_VISIBLE_DEVICES=0 OMK_GGML_THREADS=8 CUDA_HOME=/usr/local/cuda-12.8 $PY -m 
 | `--stems all` | every MLP tensor: routed `ffn_gate_up_exps` + `ffn_down_exps`, dense `ffn_gate` / `ffn_up` / `ffn_down` (`gate_up`, `routed`, `down_dense` are the subsets) |
 | `--method gptq` (default) | block-wise GPTQ on `A_e` (§2); `--damp 0.01` |
 | `--ste K` | K straight-through steps on the full quadratic `G Δ A` after GPTQ, best iterate kept (default 0 = the published ladders) |
+| `--polish N` | ternary only (`PTQ1_0` / `PQ2_0`): exact local search after the method / STE, or on `--score-latents` seeds, at most N sweeps (0 = off); §6.8 |
+| `--polish-tol` | the certificate's tolerance: stop when no single move lowers an expert's loss by more than this fraction of it (default 1e-6) |
+| `--polish-batch B` | **the switch**: on a CUDA device, B experts searched together by the batched kernels (default 192 = a whole stem); `0` = the per-expert torch search (`kfac_polish.polish`, also what a CPU device uses) |
+| `--polish-cand K` | batched search: candidates per expert per sweep; the exact interaction matrix is [B, K, K] (default 512) |
 | `--llama-cpp` | the tree whose `libggml` encodes IQ1_S/M on the CPU (`OMK_GGML_THREADS`) and whose gguf-py names the types; every other MLP type (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q8_0, Q2_K … Q6_K, Q4_0 / Q4_1 / Q5_0 / Q5_1) uses the project's CUDA kernels — all byte-identical to llama-quantize |
 | `--save-latents DIR` | the error-fed fp16 latents of the routed gate_up per layer (`layer_NN.pt`): the QAD seed (§5) |
 | `--report` | per layer and stem: the kfac / diagonal / plain-`Σ Δ²` predictions for `rtn` and for the final rounding |
@@ -946,6 +951,74 @@ Result (run 8, experts + MTP head trained, 5,318 steps): the K-FAC seed starts a
 IQ4NL n-gram variants). On task benchmarks it matches IQ2_XXS where the model answers directly and falls behind on long
 reasoning (LiveCodeBench 41 vs 57, AIME 53 vs 80): an on-policy KL check shows a per-token deficit on competitive
 programming and math, which the agentic-heavy QAD corpus hardly contains. Table and analysis in the recipe README.
+
+### 6.8 Exact polish of a ternary seed, and its certificate (bm-935, 2027-01)
+
+GPTQ + STE give a good ternary rounding, not the best one. `--polish N` searches the rounding exactly: in the folded
+basis, with `Q = t ⊙ d` (trits `t ∈ {-1, 0, +1}`, one fp16 scale `d` per 128-column group), it tests every
+
+- **FLIP** (one non-zero changes sign),
+- **SWAP** (one non-zero becomes 0 and one zero becomes ±1 in the same row-group: the count `top:86` needs is kept),
+- **SCALE** (the group's `d` moves to its exact 1-D optimum, rounded to fp16),
+
+scores each by its **exact** change of `L = ½ tr(Δ A Δᵀ G)` (gradient `R = G Δ A`: a single change δ at (r, c) costs
+`δ R_rc + ½ δ² G_rr A_cc`, a swap adds `δ_i δ_j G_rr A_ij`), applies the improving ones and repeats. It stops when
+**no single move lowers the expert's loss by more than `--polish-tol` × L**: that end state is the certificate (the
+rounding is a local optimum of the exact objective under every flip, swap and scale step). The result is written as
+a latent that the trainer's `ternarize(top:86)` encodes to exactly these trits and scales (checked per expert), so
+`train --init-latents` serves it bit for bit.
+
+**The switch.** On a CUDA device `kfac_round --polish` runs the batched search (`omk_qad.kfac_polish_cuda`) over
+`--polish-batch` experts at a time (default 192, a whole stem); `--polish-batch 0` (or a CPU device) runs the
+per-expert torch search (`omk_qad.kfac_polish`). Same moves and the same certificate; the batched one is what to use
+(layer 0 of the Qwen4-27B-A3B, 192 experts × gate/up/down: **372 s**, the per-expert search ~60 s per expert, ~66 h
+for the model).
+
+How the batched search works:
+
+- `best_move` kernel (`kernels/polish.cu`): the best move of every (expert, row, group); one warp per row, the group's
+  128×128 block of A in shared memory; float (search) or double (certificate). 192 gate experts: 7.7 ms a scan.
+- the top `--polish-cand` candidates per expert, their exact pairwise interactions `G[r, r'] uᵀ A u'` by two batched
+  matmuls, and the `greedy_accept` kernel: candidates best first, each accepted while its gain plus its interaction
+  with the accepted ones stays negative — so the applied set's change of L is known exactly.
+- float32 search (TF32 off); every 25 sweeps the exact float64 L of the active experts is recomputed and an expert
+  whose L rose is rolled back; a float64 tail and the float64 certificate at the end.
+- **the factors are projected to PSD first** (eigenvalues floored at 1e-6 λ_max, as GPTQ's inverse Cholesky does): the
+  stored fp16 `gu_A` / `gu_G` of some experts have small negative eigenvalues (to −2e-5 λ_max, up to ~600 of them on
+  the 27B), along which the search would "lower" a quadratic that is no longer a loss.
+
+Usage — polish existing seeds (no rounding; `--score-latents` re-encodes them, `--save-latents` writes the polished
+ones to a new dir whose identity records the polish and the seeds it started from):
+
+```bash
+PYTHONPATH=$OMK CUDA_VISIBLE_DEVICES=0 $PY -m omk_qad.kfac_round \
+    --factors FACTORS --base-hf BF16_HF_DIR --imatrix IMATRIX.gguf --imatrix-folded imatrix.folded.pt \
+    --qtype PTQ1_0 --stems qwen_routed --ternary-layout LAYOUT.pt --method gptq \
+    --score-latents SEEDS_DIR --polish 8000 --polish-cand 512 --save-latents SEEDS_DIR_polish \
+    --layers 0-39 --report polish.json --control polish.control --device cuda:0
+```
+
+or add `--polish N` to a normal rounding (`--method gptq --ste 40 --polish 8000 --save-latents DIR`). The recipe
+runner is [`runhost/bs2_seed_polish.sh`](../../omk_qad/recipes/qwen4_27b_ternary_qad/runhost/bs2_seed_polish.sh).
+Drain with `echo drain > polish.control`; a rerun resumes at the first layer without its done marker.
+
+Log lines: `KFACP_SWEEP32 <sweep> active <n>/<E> loss <L> (<x of start>) cand/sw … accepted/sw …` every 50 sweeps,
+then per layer and stem
+
+```
+KFACR_POLISH <layer> <stem> kfac <L0> -> <L> (<ratio>x) moves flip … swap … scale … certified <c>/<E>
+    sweeps<= … worst remaining <best single gain / L> psd-fixed A <n> G <n> <seconds>s per sweep: …
+```
+
+`certified c/E` counts the experts with no improving single move beyond the tolerance (the rest ran out of
+`--polish` sweeps; `worst remaining` says by how much). `report["per_layer"][j]["stems"][stem]["polish"]` holds the
+same numbers.
+
+First result (seeds_run9 = plain K-FAC seeds of the 27B, BF16 factors, layer 0): the search lowers the seeds' K-FAC
+loss to **0.322× (gate), 0.330× (up), 0.593× (down)** — the GPTQ + STE seeds were far from the best ternary rounding
+of their own objective. Tests: `test_kfac_polish.py` (torch search vs brute force), `test_kfac_polish_cuda.py`
+(kernel == exhaustive enumeration of every move, full and diagonal G, float and double; the batched search certifies,
+keeps the counts and re-encodes exactly; CUDA only).
 
 ## 7. Limits and what the probes taught
 
