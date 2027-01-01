@@ -47,6 +47,12 @@ def _loss(delta: torch.Tensor, a: torch.Tensor, g: torch.Tensor) -> float:
 
 
 def _grad(delta: torch.Tensor, a: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """G Δ A in float64.
+
+    Single-move gains are ~1e-4 of L, the size of a float32 gradient's rounding (on the 27B layer 0 only 10 of ~3000
+    'compatible' moves per sweep survived the exact joint check).
+    """
+    delta, a, g = delta.double(), a.double(), g.double()
     da = delta @ a
     return g @ da if g.dim() == 2 else da * g[:, None]
 
@@ -68,6 +74,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
     gd = g.diagonal() if g.dim() == 2 else g  # [R]
     ad = a.diagonal()  # [C]
     ablk = torch.stack([a[k * TG:(k + 1) * TG, k * TG:(k + 1) * TG] for k in range(ng)])  # [ng, 128, 128]
+    ablk64 = ablk.double()
     inf = float("inf")
 
     def q_of(tt, dd):
@@ -81,10 +88,10 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
     sweeps = 0
     for sweeps in range(1, max_sweeps + 1):
         r3 = _grad(delta, a, g).view(R, ng, TG)
-        tf = t.float().view(R, ng, TG)
-        dd = d[..., None]  # [R, ng, 1]
-        gr = gd[:, None, None]
-        a3 = ad.view(ng, TG)[None]  # [1, ng, 128]
+        tf = t.double().view(R, ng, TG)
+        dd = d.double()[..., None]  # [R, ng, 1]
+        gr = gd.double()[:, None, None]
+        a3 = ad.double().view(ng, TG)[None]  # [1, ng, 128]
         nz = tf != 0
         # FLIP: best per (r, g)
         dl = -2.0 * tf * dd
@@ -93,7 +100,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
         # SWAP: out i (non-zero), in j (zero, sign s): best per (r, g)
         di = -tf * dd
         gi = torch.where(nz, di * r3 + 0.5 * di.square() * gr * a3, torch.full_like(di, inf))
-        sbest = torch.full((R, ng), inf, device=dev)
+        sbest = torch.full((R, ng), inf, device=dev, dtype=torch.float64)
         s_i = torch.zeros(R, ng, dtype=torch.long, device=dev)
         s_j = torch.zeros_like(s_i)
         s_s = torch.zeros_like(s_i)
@@ -104,7 +111,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
                 gj = torch.where(~nz[r0:r1], dj * r3[r0:r1] + 0.5 * dj.square() * gr[r0:r1] * a3,
                                  torch.full_like(dj, inf))
                 pair = (gi[r0:r1, :, :, None] + gj[:, :, None, :]
-                        + (di[r0:r1, :, :, None] * dj[:, :, None, :]) * gr[r0:r1, :, :, None] * ablk[None])
+                        + (di[r0:r1, :, :, None] * dj[:, :, None, :]) * gr[r0:r1, :, :, None] * ablk64[None])
                 pb, pix = pair.view(r1 - r0, ng, -1).min(-1)
                 better = pb < sbest[r0:r1]
                 sbest[r0:r1] = torch.where(better, pb, sbest[r0:r1])
@@ -114,10 +121,10 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
                 del pair
         # SCALE: exact 1-D optimum per (r, g), rounded to fp16
         num = (r3 * tf).sum(-1)  # [R, ng]
-        den = gd[:, None] * torch.einsum("rgi,gij,rgj->rg", tf, ablk, tf)
+        den = gd.double()[:, None] * torch.einsum("rgi,gij,rgj->rg", tf, ablk64, tf)
         eps = torch.where(den > 0, -num / den.clamp_min(1e-30), torch.zeros_like(num))
-        dnew = (d + eps).half().float()
-        eps = dnew - d
+        dnew = (d.double() + eps).half().float()
+        eps = dnew.double() - d.double()
         cgain = torch.where((eps != 0) & (dnew > 0), eps * num + 0.5 * eps.square() * den, torch.full_like(num, inf))
         gain, kind = torch.stack([fbest, sbest, cgain], -1).min(-1)  # [R, ng]
         best_left = float(gain.min())
@@ -197,8 +204,8 @@ def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, ite
         k_, j_ = torch.nonzero(tt, as_tuple=True)
         idx_m.append(ar[m][k_]), idx_r.append(r_[k_]), idx_c.append(g_[k_] * TG + j_)
         val.append(eps[r_[k_], g_[k_]] * tt[k_, j_])
-    im, ir, ic, v = torch.cat(idx_m), torch.cat(idx_r), torch.cat(idx_c), torch.cat(val).float()
-    if len(v) > 24000:  # the [E, E] interaction matrix: keep it under ~2.3 GB
+    im, ir, ic, v = torch.cat(idx_m), torch.cat(idx_r), torch.cat(idx_c), torch.cat(val).double()
+    if len(v) > 24000:  # the [E, E] float64 interaction matrix: keep it under ~4.6 GB
         keep = im < int(im[24000])
         im, ir, ic, v = im[keep], ir[keep], ic[keep], v[keep]
         n = int(im.max()) + 1
@@ -207,14 +214,14 @@ def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, ite
         gsub = g[ir][:, ir]
     else:  # diagonal G: only entries of the same row interact
         gsub = (ir[:, None] == ir[None, :]).float() * gd[ir][:, None]
-    kx = (v[:, None] * v[None, :]) * gsub * a[ic][:, ic]
-    mm = torch.zeros(n, len(v), device=dev).index_add_(0, im, kx)  # rows summed per move: [n, E]
-    mm = torch.zeros(n, n, device=dev).index_add_(1, im, mm)  # [n, n] move-move interactions (O(E^2), no matmul)
+    kx = ((v[:, None] * v[None, :]) * gsub.double() * a[ic][:, ic].double())
+    mm = torch.zeros(n, len(v), device=dev, dtype=torch.float64).index_add_(0, im, kx)  # rows summed per move
+    mm = torch.zeros(n, n, device=dev, dtype=torch.float64).index_add_(1, im, mm)  # [n, n] move-move interactions
     mm.fill_diagonal_(0.0)
     low = torch.tril(mm, -1)  # interaction with better-ranked moves
     gv = gain[rr[:n], gg[:n]]
     keep = torch.ones(n, dtype=torch.bool, device=dev)
     for _ in range(iters):
-        keep = (gv + low @ keep.float()) < 0
+        keep = (gv + low @ keep.double()) < 0
     keep[0] = True  # the best single move is always a valid step
     return cand[:n][keep]
