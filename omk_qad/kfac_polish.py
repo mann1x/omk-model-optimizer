@@ -205,6 +205,8 @@ def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, ite
         idx_m.append(ar[m][k_]), idx_r.append(r_[k_]), idx_c.append(g_[k_] * TG + j_)
         val.append(eps[r_[k_], g_[k_]] * tt[k_, j_])
     im, ir, ic, v = torch.cat(idx_m), torch.cat(idx_r), torch.cat(idx_c), torch.cat(val).double()
+    order = torch.argsort(im, stable=True)  # entries were grouped by move KIND: order them by move rank
+    im, ir, ic, v = im[order], ir[order], ic[order], v[order]
     if len(v) > 24000:  # the [E, E] float64 interaction matrix: keep it under ~4.6 GB
         keep = im < int(im[24000])
         im, ir, ic, v = im[keep], ir[keep], ic[keep], v[keep]
