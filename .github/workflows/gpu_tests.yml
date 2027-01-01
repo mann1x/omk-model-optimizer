@@ -72,7 +72,7 @@ jobs:
         # setuptools-scm version) and for the Codecov upload below.
         if: matrix.example == 'gpu_vllm'
         run: apt-get update && apt-get install -y git
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: nv-gha-runners/setup-proxy-cache@eadc57871cde0c92a223d0f486ab669a2360f978 # main
       - uses: ./.github/actions/cache-extensions
         id: ext-cache
@@ -125,7 +125,7 @@ jobs:
           path: /root/.cache/wheelhouse
           key: wheelhouse-${{ matrix.container_image }}-${{ hashFiles('noxfile.py') }}
       - name: Upload GPU coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml
