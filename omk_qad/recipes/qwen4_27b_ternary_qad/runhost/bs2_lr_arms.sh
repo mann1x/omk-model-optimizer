@@ -105,12 +105,17 @@ for spec in $ARMS; do
   wait $P0; r0=$?; wait $P1; r1=$?; wait $PM
   [ $r0 = 0 ] && [ $r1 = 0 ] || die "$A: local test failed ($r0/$r1, $D/local.log)"
   grep -q "^rc 0" "$A_DIR/$A.moved.log" || die "$A: tern_moved failed ($A_DIR/$A.moved.log)"
-  cmp_args=(ptq="$D/local/ptq" polish="$D/local/polish")
-  for o in $ARMS; do n=${o%%:*}; [ -d "$D/local/$n" ] && cmp_args+=("$n=$D/local/$n"); done
-  cmp_args+=(run10="$D/local/run10")
+  # the seed's dump (polish) + this arm's; older references live in diag935/local_error.txt (dumps deleted)
+  cmp_args=()
+  for n in ptq polish $(for o in $ARMS; do echo "${o%%:*}"; done) run10; do
+    [ -d "$D/local/$n" ] && cmp_args+=("$n=$D/local/$n"); done
   "$PY" "$D/compare_local.py" "$D/local/teacher" "$D/ids" "${cmp_args[@]}" > "$A_DIR/local_error.txt" 2>&1
   say "LRA_MOVED $A $(grep '^MEAN' "$A_DIR/$A.moved.log" | cut -c1-400)"
   say "LRA_LOCAL $A $(grep -E '^MEAN L11-35' "$A_DIR/local_error.txt" | cut -c1-500)"
+  # owner 2027-01-02 00:52 CET "if the test is done and the output is not needed, delete it": the arm's table is kept
+  # ($A_DIR/local_error.$A.txt), its 17 GB per-layer dump and its checkpoint are not
+  cp -f "$A_DIR/local_error.txt" "$A_DIR/local_error.$A.txt"
+  rm -rf -- "${D:?}/local/$A"
   rm -f -- "$CK" "$OUT/stage1/last.json"
   echo "step200 $(ev "$BL" step200) moved $(python3 -c "import json;m=json.load(open('$A_DIR/$A.moved.json'))['mean'];print(' '.join(f'{k} {v[\"flip\"]:.4f}' for k,v in m.items()))")" > "$A_DIR/$A.DONE"
   say "LRA_ARM_DONE $A $(cat "$A_DIR/$A.DONE")"
