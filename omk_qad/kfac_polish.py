@@ -170,11 +170,11 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
             "remaining_best_gain": best_left, "profile": prof, "certified": not best_left < -tol * max(loss, 1e-30)}
 
 
-def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, iters: int = 4):
+def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, iters: int = 200):
     """Keep the candidates whose gain stays negative with the exact interaction of the better-ranked kept ones.
 
     Candidates are sorted best first. Move m changes entries (r, c) by δ; two moves interact by
-    Σ δ δ' G[r, r'] A[c, c'] (a scale move touches its whole group: δ = ε t). A few fixed-point rounds.
+    Σ δ δ' G[r, r'] A[c, c'] (a scale move touches its whole group: δ = ε t). Removal-only fixed point.
     """
     n = len(cand)
     if n <= 1:
@@ -223,7 +223,10 @@ def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, ite
     low = torch.tril(mm, -1)  # interaction with better-ranked moves
     gv = gain[rr[:n], gg[:n]]
     keep = torch.ones(n, dtype=torch.bool, device=dev)
-    for _ in range(iters):
-        keep = (gv + low @ keep.double()) < 0
+    for _ in range(iters):  # removal only, to a fixed point: then every kept move has gain + its interaction with the
+        new = keep & ((gv + low @ keep.double()) < 0)  # better-ranked kept ones < 0, and their sum (the exact joint
+        if torch.equal(new, keep):  # change of L: singles + pairwise terms) is negative
+            break
+        keep = new
     keep[0] = True  # the best single move is always a valid step
     return cand[:n][keep]
