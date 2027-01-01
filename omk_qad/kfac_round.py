@@ -827,6 +827,10 @@ def main(argv=None) -> None:
     ap.add_argument("--polish", type=int, default=0, help="ternary: exact local search after the method / STE / "
                     "--score-latents (omk_qad.kfac_polish: every sign flip, count-keeping swap and fp16 scale step of "
                     "each 128-group tested on the exact quadratic, applied until none improves): max sweeps, 0 = off")
+    ap.add_argument("--polish-batch", type=int, default=192, help="--polish on CUDA: experts searched together by the "
+                    "batched kernels (omk_qad.kfac_polish_cuda); 0 = the per-expert torch search")
+    ap.add_argument("--polish-cand", type=int, default=512, help="batched --polish: candidates per expert per sweep "
+                    "(the exact interaction matrix is [experts, cand, cand])")
     ap.add_argument("--polish-tol", type=float, default=1e-6, help="--polish stops (certified) when no single move "
                     "lowers the expert's loss by more than this fraction of it")
     ap.add_argument("--lr", type=float, default=0.2, help="STE step as a fraction of the quantisation-error RMS")
@@ -1135,6 +1139,59 @@ def main(argv=None) -> None:
                     raise SystemExit(f"KFACR_FAIL {sp}: latent {tuple(lat_src.shape)} vs tensor {tuple(w0_all.shape)}")
             lat_out = [] if save_lat else None
             latent_dtype = torch.float16 if save_lat else None  # a saved seed must re-encode to this very payload
+            pend = [] if (a.polish and a.polish_batch and torch.device(device).type == "cuda") else None
+
+            def _finish(e, w0, a_e, g_e, q_rtn, p_f, q_f, latent, a2_e, g2_e):
+                terms = loss_terms(q_f - w0, a_e, g_e)
+                for i in range(3):
+                    acc["final"][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
+                if fac2 is not None:
+                    for k, q in (("rtn", q_rtn), ("final", q_f)):
+                        t2 = loss_terms(q - w0, a2_e, g2_e)
+                        for i in range(3):
+                            acc2[k][i] += t2[i] * (w_e2[e] if i < 2 else 1.0)
+                payloads.append(p_f.reshape(-1).cpu().numpy())
+                if lat_out is not None:  # the latent of the FINAL payload: W_adj after GPTQ, or the STE iterate's start
+                    lat_out.append(latent.to(torch.float16).cpu())
+
+            def _polish_pending(items):
+                """bm-935: kfac_polish_cuda.polish_batched over the stem's experts (chunks of --polish-batch)."""
+                from .kfac_polish_cuda import polish_batched
+
+                for c0 in range(0, len(items), a.polish_batch):
+                    ch = items[c0:c0 + a.polish_batch]
+                    stk = [torch.stack([it[k].to(device).float() for it in ch]) for k in ("w0", "t", "d", "a_e", "g_e")]
+                    po = polish_batched(stk[0], stk[1], stk[2], stk[3], stk[4], max_sweeps=a.polish, tol=a.polish_tol,
+                                        k_cand=a.polish_cand, log=lambda m: print(f"{m} L{j} {stem}", flush=True))
+                    del stk
+                    pol["sweeps_max"] = max(pol["sweeps_max"], po["sweeps32"] + po["sweeps64"])
+                    pol["sweeps"] += (po["sweeps32"] + po["sweeps64"]) * len(ch)
+                    pol["seconds"] = pol.get("seconds", 0.0) + po["seconds"]
+                    pol["rolled_back"] = pol.get("rolled_back", 0) + int(po["rolled_back"].sum())
+                    pol["psd_fixed_a"] = pol.get("psd_fixed_a", 0) + po["psd_fixed"][0]
+                    pol["psd_fixed_g"] = pol.get("psd_fixed_g", 0) + po["psd_fixed"][1]
+                    pol["cand"] += po["stat"]["cand"]
+                    pol["applied"] += po["stat"]["accepted"]
+                    pol["kept"] += po["stat"]["accepted"]
+                    for b, it in enumerate(ch):
+                        x_p = po["latent"][b]
+                        x_p = x_p.to(latent_dtype).float() if latent_dtype is not None else x_p
+                        p_p, q_p = encode_decode(qt, x_p, it["imp"])
+                        if not torch.equal(q_p, po["latent"][b]):
+                            raise SystemExit(f"KFACR_FAIL polish L{j} {stem} e{it['e']}: the polished latent does not "
+                                             "re-encode to its trits / scales")
+                        full_p = loss_terms(q_p - it["w0"], it["a_e"], it["g_e"])[0]
+                        pol["loss0"] += 0.5 * it["full_f"] * w_e[it["e"]]
+                        pol["loss"] += 0.5 * min(full_p, it["full_f"]) * w_e[it["e"]]
+                        for k, nm in enumerate(("flip", "swap", "scale")):
+                            pol[nm] += int(po["moves"][b, k])
+                        pol["certified"] += int(po["certified"][b])
+                        lb = float(po["loss"][b])
+                        pol["worst_remaining_rel"] = min(pol["worst_remaining_rel"],
+                                                         float(po["best_gain"][b]) / max(lb, 1e-30))
+                        if full_p < it["full_f"]:
+                            it.update(p_f=p_p, q_f=q_p, latent=x_p)
+
             for e in range(n_exp):
                 w0 = w0_all[e].to(device)
                 a_e, g_e = fac[a_key][e], fac[g_key][e]
@@ -1190,6 +1247,15 @@ def main(argv=None) -> None:
                         p_f, q_f, full_f = p_s, q_s, full_s
                         if qt in FOLDED_TYPES:
                             latent = x_s
+                if a.polish and pend is not None:  # bm-935: batched CUDA polish of the whole stem after the loop
+                    from .ternary import unpack
+
+                    t_f, d_f = unpack(qt, p_f.reshape(w0.shape[0], -1).cpu(), w0.shape[1])
+                    pend.append({"e": e, "w0": w0, "a_e": a_e, "g_e": g_e, "imp": imp, "q_rtn": q_rtn, "p_f": p_f,
+                                 "q_f": q_f, "full_f": full_f, "latent": latent, "t": t_f, "d": d_f,
+                                 "a2_e": a2_e if fac2 is not None else None,
+                                 "g2_e": g2_e if fac2 is not None else None})
+                    continue
                 if a.polish:  # bm-935: exact local search from the final payload; the latent re-encodes to it
                     from .kfac_polish import polish as _polish
                     from .ternary import unpack
@@ -1216,17 +1282,14 @@ def main(argv=None) -> None:
                                                      po["remaining_best_gain"] / max(po["loss"], 1e-30))
                     if full_p < full_f:
                         p_f, q_f, full_f, latent = p_p, q_p, full_p, x_p
-                terms = loss_terms(q_f - w0, a_e, g_e)
-                for i in range(3):
-                    acc["final"][i] += terms[i] * (w_e[e] if i < 2 else 1.0)
-                if fac2 is not None:
-                    for k, q in (("rtn", q_rtn), ("final", q_f)):
-                        t2 = loss_terms(q - w0, a2_e, g2_e)
-                        for i in range(3):
-                            acc2[k][i] += t2[i] * (w_e2[e] if i < 2 else 1.0)
-                payloads.append(p_f.reshape(-1).cpu().numpy())
-                if lat_out is not None:  # the latent of the FINAL payload: W_adj after GPTQ, or the STE iterate's start
-                    lat_out.append(latent.to(torch.float16).cpu())
+                _finish(e, w0, a_e, g_e, q_rtn, p_f, q_f, latent, a2_e if fac2 is not None else None,
+                        g2_e if fac2 is not None else None)
+            if pend:  # bm-935: the batched CUDA polish of every pending expert, then each expert's bookkeeping
+                _polish_pending(pend)
+                for it in pend:
+                    _finish(it["e"], it["w0"], it["a_e"], it["g_e"], it["q_rtn"], it["p_f"], it["q_f"], it["latent"],
+                            it["a2_e"], it["g2_e"])
+                pend.clear()
             out_j = {k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]} for k, v in acc.items()}
             if fac2 is not None:
                 out_j["under"] = {"factors": str(sdir), **{k: {"kfac": 0.5 * v[0], "diag": 0.5 * v[1], "sq": v[2]}
@@ -1251,7 +1314,8 @@ def main(argv=None) -> None:
                 print(f"KFACR_POLISH {j} {stem} kfac {pol['loss0']:.6f} -> {pol['loss']:.6f} "
                       f"({pol['loss'] / max(pol['loss0'], 1e-30):.4f}x) moves flip {pol['flip']} swap {pol['swap']} "
                       f"scale {pol['scale']} certified {pol['certified']}/{n_exp} sweeps<= {pol['sweeps_max']} "
-                      f"worst remaining {pol['worst_remaining_rel']:.2e} per sweep: "
+                      f"worst remaining {pol['worst_remaining_rel']:.2e} psd-fixed A {pol.get('psd_fixed_a', 0)} "
+                      f"G {pol.get('psd_fixed_g', 0)} {pol.get('seconds', 0.0):.0f}s per sweep: "
                       + " ".join(f"{k} {pol[k] / max(1, pol['sweeps']):.0f}" for k in ("cand", "kept", "applied")),
                       flush=True)
             if a.ste:

@@ -53,6 +53,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "test_kfac_round_ggml.py": ("kfac", "kernels"),
     "test_kfac_round_ternary.py": ("kfac", "ternary"),
     "test_kfac_polish.py": ("kfac", "ternary"),
+    "test_kfac_polish_cuda.py": ("kernels", "kfac", "ternary"),  # the batched polish kernels (bm-935), CUDA only
     "test_kfac_cpu.py": ("kfac",),
     "test_kfac_dense_cpu.py": ("kfac",),
     "test_kfac_attn_cpu.py": ("kfac",),
