@@ -76,6 +76,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
     delta = q_of(t, d) - w0
     loss0 = loss = _loss(delta, a, g)
     moves = {"flip": 0, "swap": 0, "scale": 0}
+    prof = {"cand": 0, "kept": 0, "applied": 0}
     best_left = 0.0
     sweeps = 0
     for sweeps in range(1, max_sweeps + 1):
@@ -125,7 +126,9 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
             break
         cand = torch.nonzero(gain < thr)  # [n, 2] (r, g)
         cand = cand[torch.argsort(gain[cand[:, 0], cand[:, 1]])]
+        prof["cand"] += len(cand)
         cand = _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd)
+        prof["kept"] += len(cand)
         take = len(cand)
         while take >= 1:
             rr, gg = cand[:take, 0], cand[:take, 1]
@@ -150,13 +153,14 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
                 for k, nm in enumerate(("flip", "swap", "scale")):
                     moves[nm] += int((kk == k).sum())
                 t, d, delta, loss = t2, d2, delta2, l2
+                prof["applied"] += take
                 break
             take //= 2
         else:
             break  # not even the single best move lowers L when applied: the numerical floor
     latent = q_of(t, d)
     return {"t": t, "d": d, "latent": latent, "loss0": loss0, "loss": loss, "sweeps": sweeps, "moves": moves,
-            "remaining_best_gain": best_left, "certified": not best_left < -tol * max(loss, 1e-30)}
+            "remaining_best_gain": best_left, "profile": prof, "certified": not best_left < -tol * max(loss, 1e-30)}
 
 
 def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, iters: int = 4):
@@ -204,9 +208,8 @@ def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, ite
     else:  # diagonal G: only entries of the same row interact
         gsub = (ir[:, None] == ir[None, :]).float() * gd[ir][:, None]
     kx = (v[:, None] * v[None, :]) * gsub * a[ic][:, ic]
-    one = torch.zeros(n, len(v), device=dev)
-    one[im, torch.arange(len(v), device=dev)] = 1.0
-    mm = one @ kx @ one.T  # [n, n] move-move interactions (diagonal = the move's own quadratic, unused)
+    mm = torch.zeros(n, len(v), device=dev).index_add_(0, im, kx)  # rows summed per move: [n, E]
+    mm = torch.zeros(n, n, device=dev).index_add_(1, im, mm)  # [n, n] move-move interactions (O(E^2), no matmul)
     mm.fill_diagonal_(0.0)
     low = torch.tril(mm, -1)  # interaction with better-ranked moves
     gv = gain[rr[:n], gg[:n]]

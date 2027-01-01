@@ -1118,7 +1118,7 @@ def main(argv=None) -> None:
                         else [float(fac2["dense_n"] or n_scored2) / n_scored2])
             payloads, match, ste_steps, ste_gain, floored = [], 0, [], 0.0, 0
             pol = {"loss0": 0.0, "loss": 0.0, "flip": 0, "swap": 0, "scale": 0, "certified": 0, "sweeps_max": 0,
-                   "worst_remaining_rel": 0.0}
+                   "worst_remaining_rel": 0.0, "cand": 0, "kept": 0, "applied": 0, "sweeps": 0}
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
             save_lat = bool(a.save_latents)  # every rounded stem: train.seed_latents maps it back through the layout
@@ -1208,6 +1208,9 @@ def main(argv=None) -> None:
                     for k in ("flip", "swap", "scale"):
                         pol[k] += po["moves"][k]
                     pol["certified"] += int(po["certified"])
+                    pol["sweeps"] += po["sweeps"]
+                    for k in ("cand", "kept", "applied"):
+                        pol[k] += po["profile"][k]
                     pol["sweeps_max"] = max(pol["sweeps_max"], po["sweeps"])
                     pol["worst_remaining_rel"] = min(pol["worst_remaining_rel"],
                                                      po["remaining_best_gain"] / max(po["loss"], 1e-30))
@@ -1248,7 +1251,9 @@ def main(argv=None) -> None:
                 print(f"KFACR_POLISH {j} {stem} kfac {pol['loss0']:.6f} -> {pol['loss']:.6f} "
                       f"({pol['loss'] / max(pol['loss0'], 1e-30):.4f}x) moves flip {pol['flip']} swap {pol['swap']} "
                       f"scale {pol['scale']} certified {pol['certified']}/{n_exp} sweeps<= {pol['sweeps_max']} "
-                      f"worst remaining {pol['worst_remaining_rel']:.2e}", flush=True)
+                      f"worst remaining {pol['worst_remaining_rel']:.2e} per sweep: "
+                      + " ".join(f"{k} {pol[k] / max(1, pol['sweeps']):.0f}" for k in ("cand", "kept", "applied")),
+                      flush=True)
             if a.ste:
                 out_j["ste_best_step_mean"] = float(np.mean(ste_steps)) if ste_steps else 0.0
                 out_j["ste_gain_kfac"] = 0.5 * ste_gain
