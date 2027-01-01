@@ -125,6 +125,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
             break
         cand = torch.nonzero(gain < thr)  # [n, 2] (r, g)
         cand = cand[torch.argsort(gain[cand[:, 0], cand[:, 1]])]
+        cand = _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd)
         take = len(cand)
         while take >= 1:
             rr, gg = cand[:take, 0], cand[:take, 1]
@@ -156,3 +157,61 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
     latent = q_of(t, d)
     return {"t": t, "d": d, "latent": latent, "loss0": loss0, "loss": loss, "sweeps": sweeps, "moves": moves,
             "remaining_best_gain": best_left, "certified": not best_left < -tol * max(loss, 1e-30)}
+
+
+def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, iters: int = 4):
+    """Keep the candidates whose gain stays negative with the exact interaction of the better-ranked kept ones.
+
+    Candidates are sorted best first. Move m changes entries (r, c) by δ; two moves interact by
+    Σ δ δ' G[r, r'] A[c, c'] (a scale move touches its whole group: δ = ε t). A few fixed-point rounds.
+    """
+    n = len(cand)
+    if n <= 1:
+        return cand
+    dev = cand.device
+    rr, gg = cand[:, 0], cand[:, 1]
+    kk = kind[rr, gg]
+    idx_m, idx_r, idx_c, val = [], [], [], []
+    ar = torch.arange(n, device=dev)
+    m = kk == 0
+    if m.any():
+        c = gg[m] * TG + fidx[rr[m], gg[m]]
+        idx_m.append(ar[m]), idx_r.append(rr[m]), idx_c.append(c)
+        val.append(-2.0 * tf[rr[m], gg[m], fidx[rr[m], gg[m]]] * d[rr[m], gg[m]])
+    m = kk == 1
+    if m.any():
+        r_, g_ = rr[m], gg[m]
+        ci, cj = g_ * TG + s_i[r_, g_], g_ * TG + s_j[r_, g_]
+        idx_m += [ar[m], ar[m]]
+        idx_r += [r_, r_]
+        idx_c += [ci, cj]
+        val += [-tf[r_, g_, s_i[r_, g_]] * d[r_, g_], torch.where(s_s[r_, g_] == 0, 1.0, -1.0) * d[r_, g_]]
+    m = kk == 2
+    if m.any():  # a scale step: every non-zero trit of the group moves by ε t
+        r_, g_ = rr[m], gg[m]
+        tt = tf[r_, g_]  # [k, 128]
+        k_, j_ = torch.nonzero(tt, as_tuple=True)
+        idx_m.append(ar[m][k_]), idx_r.append(r_[k_]), idx_c.append(g_[k_] * TG + j_)
+        val.append(eps[r_[k_], g_[k_]] * tt[k_, j_])
+    im, ir, ic, v = torch.cat(idx_m), torch.cat(idx_r), torch.cat(idx_c), torch.cat(val).float()
+    if len(v) > 24000:  # the [E, E] interaction matrix: keep it under ~2.3 GB
+        keep = im < int(im[24000])
+        im, ir, ic, v = im[keep], ir[keep], ic[keep], v[keep]
+        n = int(im.max()) + 1
+        cand = cand[:n]
+    if g.dim() == 2:
+        gsub = g[ir][:, ir]
+    else:  # diagonal G: only entries of the same row interact
+        gsub = (ir[:, None] == ir[None, :]).float() * gd[ir][:, None]
+    kx = (v[:, None] * v[None, :]) * gsub * a[ic][:, ic]
+    one = torch.zeros(n, len(v), device=dev)
+    one[im, torch.arange(len(v), device=dev)] = 1.0
+    mm = one @ kx @ one.T  # [n, n] move-move interactions (diagonal = the move's own quadratic, unused)
+    mm.fill_diagonal_(0.0)
+    low = torch.tril(mm, -1)  # interaction with better-ranked moves
+    gv = gain[rr[:n], gg[:n]]
+    keep = torch.ones(n, dtype=torch.bool, device=dev)
+    for _ in range(iters):
+        keep = (gv + low @ keep.float()) < 0
+    keep[0] = True  # the best single move is always a valid step
+    return cand[:n][keep]
