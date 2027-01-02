@@ -34,20 +34,29 @@ def use_torch_kernels(model: nn.Module) -> int:
     a GPU, so a CPU model in a process that sees a GPU dies in ``causal_conv1d_fwd`` (``x.is_cuda()``). Each
     Qwen3.5-style mixer gets the torch functions of its own modeling module, and the fla FusedRMSNormGated its
     torch RMSNormGated twin (same weight, eps, SiLU gate) -- exactly what transformers binds with CUDA hidden.
+
+    transformers >= 5.2x (bm-935, 5.27 on bs2) has no per-layer kernel attributes any more: ``causal_conv1d_fn`` /
+    ``chunk_gated_delta_rule`` are functions of the modeling module behind ``use_kernel_func_from_hub_with_fallback``,
+    which falls back to their torch reference for CPU tensors by itself. Rebinding a module function would also
+    change every GPU model of the process, so such a mixer (a layer with ``conv1d`` whose module has
+    ``causal_conv1d_forward``) only gets the norm twin; it is counted all the same. Before this, the loop matched no
+    layer at all under 5.27 and returned 0.
     """
     import sys
 
     n = 0
     for m in model.modules():
-        if not hasattr(m, "causal_conv1d_fn"):
-            continue
         mod = sys.modules[type(m).__module__]
-        m.causal_conv1d_fn = None  # None = the module's own F.conv1d path
-        for attr, fn in _TORCH_KERNELS.items():
-            if hasattr(m, attr):
-                if not hasattr(mod, fn):
-                    raise RuntimeError(f"{type(m).__name__}.{attr}: {mod.__name__} has no {fn} to run on the CPU")
-                setattr(m, attr, getattr(mod, fn))
+        legacy = hasattr(m, "causal_conv1d_fn")
+        if not legacy and not (hasattr(m, "conv1d") and hasattr(mod, "causal_conv1d_forward")):
+            continue
+        if legacy:
+            m.causal_conv1d_fn = None  # None = the module's own F.conv1d path
+            for attr, fn in _TORCH_KERNELS.items():
+                if hasattr(m, attr):
+                    if not hasattr(mod, fn):
+                        raise RuntimeError(f"{type(m).__name__}.{attr}: {mod.__name__} has no {fn} to run on the CPU")
+                    setattr(m, attr, getattr(mod, fn))
         fused = getattr(mod, "FusedRMSNormGated", None)
         norm = getattr(m, "norm", None)
         if fused is not None and isinstance(norm, fused):

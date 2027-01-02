@@ -22,7 +22,8 @@ WORK = Path(os.environ.get("OMK_QAD_WORK", _DEFAULT_WORK)) / "qad"
 LLAMA_CPP = Path(os.environ.get("OMK_LLAMA_CPP", "/opt/llama.cpp"))
 CPU_ENV = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "WANDB_MODE": "disabled"}  # tests never open W&B runs
 TRAIN = ("--phase", "train", "--device", "cpu", "--bs", "2", "--lr", "1e-3", "--warmup", "1", "--latent-dtype", "fp16",
-         "--latent-min", "65536", "--loss-chunk", "32")
+         "--latent-min", "65536", "--loss-chunk", "32",
+         "--llama-cpp", str(LLAMA_CPP))  # the in-process runs must import the SAME gguf-py as the rest (OMK_LLAMA_CPP)
 
 
 def _run(*args: str) -> str:
@@ -159,12 +160,15 @@ def test_cpu_model_runs_torch_kernels_whether_or_not_a_gpu_is_visible(setup):
     transformers binds causal-conv1d / fla whenever CUDA is visible; on CPU tensors they die (x.is_cuda()). The
     forward here must equal, bit for bit, the same forward in a process with no visible GPU.
     """
-    from omk_qad.ptq import load_text_causal_lm
+    from omk_qad.ptq import load_text_causal_lm, use_torch_kernels
 
     model, _ = setup["moe"]
     m, _ = load_text_causal_lm(str(model), "cpu", torch.float32)
-    mixers = [x for x in m.modules() if hasattr(x, "causal_conv1d_fn")]
-    assert mixers and all(x.causal_conv1d_fn is None for x in mixers)
+    # the linear-attention mixers under either transformers API: <= 5.1x per-layer kernel attributes, >= 5.2x module
+    # functions behind the hub fallback (no attribute; use_torch_kernels then only swaps the fused norm)
+    mixers = [x for x in m.modules() if hasattr(x, "causal_conv1d_fn") or (hasattr(x, "conv1d") and hasattr(x, "norm"))]
+    assert mixers and use_torch_kernels(m) == len(mixers)
+    assert all(x.causal_conv1d_fn is None for x in mixers if hasattr(x, "causal_conv1d_fn"))
     assert not any(type(x.norm).__name__ == "FusedRMSNormGated" for x in mixers)
     with torch.no_grad():
         here = m(torch.arange(1, 33)[None]).logits
@@ -247,8 +251,14 @@ def test_gradients_match_autograd(setup, kind):
         assert r.norm() > 0, n
         assert (g - r).norm() / r.norm() < 1e-4, n
     for n in fp_names:
+        # the reference is float32 autograd, not the truth: against a float64 run of the same reference (bm-935,
+        # 2027-01-02, tiny dense_tied) the linear-attention decay gradients (A_log, dt_bias) of float32 autograd
+        # itself are off by up to 8.6e-5 x max|grad| (conv1d 1.5e-6), and the hook path is as close or closer
+        # (A_log L0 3.6e-5 vs 4.8e-5). So two float32 paths that sum in different orders differ by ~1e-4 x max on
+        # these parameters; measured hook-vs-autograd worst 7.1e-5 (moe) / 2.2e-5 (dense_tied). Floor: 2e-4 x max.
         r = fpl[n].grad
-        assert torch.allclose(named[n].grad, r, rtol=1e-4, atol=1e-8 * float(r.abs().max())), n
+        assert (named[n].grad - r).norm() / r.norm() < 1e-4, n
+        assert torch.allclose(named[n].grad, r, rtol=1e-4, atol=2e-4 * float(r.abs().max())), n
 
 
 def test_descends_on_one_batch(setup):
