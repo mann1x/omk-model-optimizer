@@ -24,8 +24,8 @@ def _q(t, d):
     return (t.double().view(r, -1, G) * d.double()[..., None]).view(r, c)
 
 
-def _enum_best(w0, t, d, a, g, only_rows=None):
-    """Exact best change of L per (row, group) over EVERY flip, count-keeping swap and the fp16 scale step."""
+def _enum_best(w0, t, d, a, g, only_rows=None, free_count=False):
+    """Exact best change of L per (row, group) over every flip, count-keeping swap, fp16 scale step (+ drop / add)."""
     rows, cols = w0.shape
     base = _loss(_q(t, d) - w0.double(), a, g)
     out = torch.full((rows, cols // G), float("inf"), dtype=torch.float64)
@@ -45,6 +45,16 @@ def _enum_best(w0, t, d, a, g, only_rows=None):
                         t2 = t.clone()
                         t2[r, i] = 0
                         t2[r, j] = s
+                        cands.append((t2, d))
+            if free_count:
+                for c in nzs:
+                    t2 = t.clone()
+                    t2[r, c] = 0
+                    cands.append((t2, d))
+                for c in zs:
+                    for s in (1, -1):
+                        t2 = t.clone()
+                        t2[r, c] = s
                         cands.append((t2, d))
             best = min(_loss(_q(t2, d2) - w0.double(), a, g) - base for t2, d2 in cands)
             # the scale step: exact 1-D optimum rounded to fp16, as the kernel
@@ -112,3 +122,58 @@ def test_polish_batched_certifies_and_reencodes(full_g):
         t2, d2 = ternarize(out["latent"][e].cpu(), "top:86")
         assert torch.equal(t2.to(torch.int8), te) and torch.equal(d2.float(), de)
         assert abs(_loss(_q(te, de) - w0.double(), a, g) - float(out["loss"][e])) <= 1e-9 * float(out["loss0"][e])
+
+
+@pytest.mark.parametrize("full_g", [True, False])
+def test_best_move_kernel_free_count_is_the_exhaustive_best(full_g):
+    """free_count: the kernel's best over flip / swap / scale / DROP / ADD == exhaustive exact enumeration."""
+    from omk_qad.kfac_polish_cuda import _ext, polish_batched
+    from omk_qad.kfac_polish_cuda import _q as qb
+
+    cases = [_case(s, rows=4, cols=256, full_g=full_g) for s in (13, 14)]
+    w0 = torch.stack([c[0] for c in cases]).cuda()
+    a = torch.stack([c[1] for c in cases]).cuda().float().contiguous()
+    g = torch.stack([c[2] for c in cases]).cuda().float().contiguous()
+    # start from the count-keeping optimum (flips / swaps used up), where a drop / add must be the best move
+    keep = polish_batched(w0, torch.stack([c[3] for c in cases]).cuda(), torch.stack([c[4] for c in cases]).cuda(),
+                          a, g, max_sweeps=500, tol=1e-9, k_cand=64, check_every=5, psd=0)
+    t, d = keep["t"].contiguous(), keep["d"].contiguous()
+    cases = [(c[0], c[1], c[2], t[e].cpu(), d[e].cpu()) for e, c in enumerate(cases)]
+    gd = g.diagonal(dim1=1, dim2=2).contiguous() if full_g else g
+    delta = (qb(t, d) - w0).double()
+    da = torch.bmm(delta, a.double())
+    grad = torch.bmm(g.double(), da) if full_g else da * g.double()[..., None]
+    gain, code, _ = _ext().best_move(grad.contiguous(), t, d, gd.double().contiguous(), a, 64, True)
+    gain0, _, _ = _ext().best_move(grad.contiguous(), t, d, gd.double().contiguous(), a, 64, False)
+    assert bool((gain <= gain0).all())
+    assert bool(((code & 7) >= 3).any()), "no drop / add move best at the count-keeping optimum"
+    for e, (w0c, ac, gc, tc, dc) in enumerate(cases):
+        ref = _enum_best(w0c, tc, dc, ac, gc, free_count=True)
+        base = _loss(_q(tc, dc) - w0c.double(), ac, gc)
+        assert torch.allclose(gain[e].cpu(), ref, atol=1e-9 * base, rtol=0), (gain[e], ref)
+
+
+@pytest.mark.parametrize("full_g", [True, False])
+def test_polish_batched_free_count(full_g):
+    """free_count: loss <= count-keeping, 5-move certificate, counts change, latent re-encodes under ternarize(opt)."""
+    from omk_qad.kfac_polish_cuda import polish_batched
+
+    cases = [_case(s, rows=6, cols=256, full_g=full_g) for s in (5, 6, 7)]
+    st = [torch.stack([c[i] for c in cases]).cuda() for i in range(5)]
+    kw = {"max_sweeps": 500, "tol": 1e-6, "k_cand": 64, "check_every": 5, "psd": 0}
+    keep = polish_batched(st[0], st[3], st[4], st[1], st[2], **kw)
+    out = polish_batched(st[0], st[3], st[4], st[1], st[2], free_count=True, **kw)
+    assert bool((out["loss"] <= keep["loss"] * (1 + 1e-9)).all()), (keep["loss"], out["loss"])
+    assert bool(out["certified"].all()), out["best_gain"]
+    assert int(out["moves"][:, 3:].sum()) > 0
+    changed = 0
+    for e, (w0, a, g, t, _d) in enumerate(cases):
+        te, de = out["t"][e].cpu(), out["d"][e].cpu()
+        best = _enum_best(w0, te, de, a, g, only_rows=(e % 6,), free_count=True).min()
+        assert best >= -1e-6 * float(out["loss"][e]), (best, out["loss"][e])
+        changed += int(((te != 0).view(6, -1, G).sum(-1) != (t != 0).view(6, -1, G).sum(-1)).sum())
+        for imp in (None, torch.rand(256) + 0.05):
+            t2, d2 = ternarize(out["latent"][e].cpu().half().float(), "opt", imp)
+            assert torch.equal(t2.to(torch.int8), te) and torch.equal(d2.float(), de)
+        assert abs(_loss(_q(te, de) - w0.double(), a, g) - float(out["loss"][e])) <= 1e-9 * float(out["loss0"][e])
+    assert changed > 0, "free_count never changed a group's count"

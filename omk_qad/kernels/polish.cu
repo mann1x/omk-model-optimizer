@@ -7,6 +7,11 @@
 //   SWAP  t_i (!= 0) -> 0, t_j (== 0) -> s     d_i = -t_i d, d_j = s d  the two singles + d_i d_j G_rr A_ij
 //   SCALE d -> fp16(d + eps*), eps* the exact 1-D optimum  gain eps num + 1/2 eps^2 den
 //         num = sum_c R_c t_c, den = G_rr t^T A_gg t
+//   with free_count (bm-935 2027-01-02, the group's trit COUNT is searched too):
+//   DROP  t_i (!= 0) -> 0                     d_i = -t_i d              gain d_i R_i + 1/2 d_i^2 G_rr A_ii
+//   ADD   t_j (== 0) -> s                     d_j = s d                 gain d_j R_j + 1/2 d_j^2 G_rr A_jj
+// code = kind (bits 0-2: 0 flip, 1 swap, 2 scale, 3 drop, 4 add) | i << 3 | j << 10 | sign(-) << 17; flip / drop /
+// add carry their column in the i field (add its sign in bit 17).
 // with R = G D A (the caller's gradient). One block per (g, e, chunk of rows), one warp a row (4 columns a lane), the
 // group's diagonal block of A in shared memory (float: the factors are float). T = float (search) or double (the
 // certificate / the fp64 tail).
@@ -70,7 +75,7 @@ __device__ __forceinline__ void take(T v, int c, T &best, int &code) {
 template <typename T>
 __global__ void best_move_kernel(const T *__restrict__ grad, const int8_t *__restrict__ t, const float *__restrict__ d,
                                  const T *__restrict__ gd, const float *__restrict__ a, int R, int C, int rpb,
-                                 T *__restrict__ gain_out, int *__restrict__ code_out, float *__restrict__ dnew_out) {
+                                 int free_count, T *__restrict__ gain_out, int *__restrict__ code_out, float *__restrict__ dnew_out) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   float *As = reinterpret_cast<float *>(smem_raw);                     // [128][128]
   T *s_gi = reinterpret_cast<T *>(As + TGS * TGS);                     // [WARPS][128]
@@ -119,9 +124,10 @@ __global__ void best_move_kernel(const T *__restrict__ grad, const int8_t *__res
       const int j = j0 + k;
       if (tj[k] != 0) {
         const T dl = (T)(-2 * tj[k]) * dd;
-        take<T>(dl * rj[k] + half * dl * dl * gr * ajj[k], j << 2, best, code);  // FLIP
+        take<T>(dl * rj[k] + half * dl * dl * gr * ajj[k], j << 3, best, code);  // FLIP
         const T di = (T)(-tj[k]) * dd;
         gi_w[off] = di * rj[k] + half * di * di * gr * ajj[k];
+        if (free_count) take<T>(gi_w[off], 3 | (j << 3), best, code);  // DROP
         tv_w[off] = (T)tj[k];
         ix_w[off] = (short)j;
         ++off;
@@ -130,6 +136,10 @@ __global__ void best_move_kernel(const T *__restrict__ grad, const int8_t *__res
         const T q = half * dd * dd * gr * ajj[k];
         gjp[k] = dd * rj[k] + q;
         gjm[k] = -dd * rj[k] + q;
+        if (free_count) {  // ADD +1 / -1
+          take<T>(gjp[k], 4 | (j << 3), best, code);
+          take<T>(gjm[k], 4 | (j << 3) | (1 << 17), best, code);
+        }
       }
     }
     __syncwarp();
@@ -162,8 +172,8 @@ __global__ void best_move_kernel(const T *__restrict__ grad, const int8_t *__res
       num += rj[k] * (T)tj[k];
       tat += (T)tj[k] * s[k];
       if (tj[k] == 0 && nnz > 0) {
-        take<T>(m1[k] + gjp[k], 1 | (a1[k] << 2) | (j << 9), best, code);
-        take<T>(m2[k] + gjm[k], 1 | (a2[k] << 2) | (j << 9) | (1 << 16), best, code);
+        take<T>(m1[k] + gjp[k], 1 | (a1[k] << 3) | (j << 10), best, code);
+        take<T>(m2[k] + gjm[k], 1 | (a2[k] << 3) | (j << 10) | (1 << 17), best, code);
       }
     }
     num = warp_sum<T>(num);
@@ -219,13 +229,13 @@ namespace omk_qad::polish {
 
 template <typename T>
 cudaError_t best_move(const T *grad, const int8_t *t, const float *d, const T *gd, const float *a, int E, int R, int C,
-                      int rpb, T *gain, int *code, float *dnew, cudaStream_t stream) {
+                      int rpb, int free_count, T *gain, int *code, float *dnew, cudaStream_t stream) {
   const int ng = C / TGS;
   const dim3 grid(ng, E, (R + rpb - 1) / rpb);
   const size_t sm = TGS * TGS * sizeof(float) + (size_t)WARPS * TGS * (2 * sizeof(T) + sizeof(short));
   cudaError_t err = cudaFuncSetAttribute(best_move_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
   if (err != cudaSuccess) return err;
-  best_move_kernel<T><<<grid, WARPS * 32, sm, stream>>>(grad, t, d, gd, a, R, C, rpb, gain, code, dnew);
+  best_move_kernel<T><<<grid, WARPS * 32, sm, stream>>>(grad, t, d, gd, a, R, C, rpb, free_count, gain, code, dnew);
   return cudaGetLastError();
 }
 
@@ -239,9 +249,9 @@ cudaError_t greedy_accept(const T *gain, const T *inter, int E, int K, bool *acc
 }
 
 template cudaError_t best_move<float>(const float *, const int8_t *, const float *, const float *, const float *, int,
-                                      int, int, int, float *, int *, float *, cudaStream_t);
+                                      int, int, int, int, float *, int *, float *, cudaStream_t);
 template cudaError_t best_move<double>(const double *, const int8_t *, const float *, const double *, const float *,
-                                       int, int, int, int, double *, int *, float *, cudaStream_t);
+                                       int, int, int, int, int, double *, int *, float *, cudaStream_t);
 template cudaError_t greedy_accept<float>(const float *, const float *, int, int, bool *, float *, cudaStream_t);
 template cudaError_t greedy_accept<double>(const double *, const double *, int, int, bool *, double *, cudaStream_t);
 

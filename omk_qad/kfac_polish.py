@@ -26,6 +26,14 @@ search stops when no single move lowers L by more than ``tol`` x L: that end sta
 improving flips, swaps or scale steps remain -- reported as ``remaining_best_gain`` (the most negative single-move
 change left, >= -tol x L).
 
+``free_count`` (bm-935, 2027-01-02) adds two single moves that change the group's trit count:
+
+  * DROP   one non-zero trit becomes 0                       δ = -t d              at (r, c)
+  * ADD    one zero becomes ±1                               δ = s d               at (r, c)
+
+PTQ1_0 packs any count; such a latent is served by ``ternarize(opt)`` (its prefix rule keeps exactly the ±d entries),
+not by ``top:K``.
+
 The result is returned as a latent that the trainer's ``ternarize(top:K)`` encodes to exactly these trits and fp16
 scales (non-zeros at ±d, zeros at 0), so ``seed_latents`` serves it bit for bit; the caller re-encodes and checks.
 """
@@ -59,7 +67,7 @@ def _grad(delta: torch.Tensor, a: torch.Tensor, g: torch.Tensor) -> torch.Tensor
 
 @torch.no_grad()
 def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, g: torch.Tensor,
-           max_sweeps: int = 300, tol: float = 1e-6) -> dict:
+           max_sweeps: int = 300, tol: float = 1e-6, free_count: bool = False) -> dict:
     """Local search from trits ``t`` [R, C] (int8) and scales ``d`` [R, C/128] (fp16 values, float32).
 
     Returns {t, d, latent (float32, encodes to t/d), loss0, loss, sweeps, moves {flip, swap, scale},
@@ -82,7 +90,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
 
     delta = q_of(t, d) - w0
     loss0 = loss = _loss(delta, a, g)
-    moves = {"flip": 0, "swap": 0, "scale": 0}
+    moves = {"flip": 0, "swap": 0, "scale": 0, "drop": 0, "add": 0}
     prof = {"cand": 0, "kept": 0, "applied": 0}
     best_left = 0.0
     sweeps = 0
@@ -126,7 +134,16 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
         dnew = (d.double() + eps).half().float()
         eps = dnew.double() - d.double()
         cgain = torch.where((eps != 0) & (dnew > 0), eps * num + 0.5 * eps.square() * den, torch.full_like(num, inf))
-        gain, kind = torch.stack([fbest, sbest, cgain], -1).min(-1)  # [R, ng]
+        kinds = [fbest, sbest, cgain]
+        didx = aidx = asgn = None
+        if free_count:  # DROP (the single "out" gain gi) and ADD (the single "in" gain of either sign)
+            dbest, didx = gi.min(-1)
+            ga = torch.stack([torch.where(~nz, dj_ * r3 + 0.5 * dj_.square() * gr * a3, torch.full_like(r3, inf))
+                              for dj_ in (dd.expand_as(r3), -dd.expand_as(r3))], -1)  # [R, ng, 128, 2]
+            abest, aflat = ga.view(R, ng, -1).min(-1)
+            aidx, asgn = aflat // 2, aflat % 2
+            kinds += [dbest, abest]
+        gain, kind = torch.stack(kinds, -1).min(-1)  # [R, ng]
         best_left = float(gain.min())
         thr = -tol * max(loss, 1e-30)
         if not best_left < thr:
@@ -134,7 +151,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
         cand = torch.nonzero(gain < thr)  # [n, 2] (r, g)
         cand = cand[torch.argsort(gain[cand[:, 0], cand[:, 1]])]
         prof["cand"] += len(cand)
-        cand = _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd)
+        cand = _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, extra=(didx, aidx, asgn))
         prof["kept"] += len(cand)
         take = len(cand)
         while take >= 1:
@@ -154,10 +171,16 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
             m = kk == 2
             if m.any():
                 d2[rr[m], gg[m]] = dnew[rr[m], gg[m]]
+            m = kk == 3
+            if m.any():
+                t2v[rr[m], gg[m], didx[rr[m], gg[m]]] = 0
+            m = kk == 4
+            if m.any():
+                t2v[rr[m], gg[m], aidx[rr[m], gg[m]]] = torch.where(asgn[rr[m], gg[m]] == 0, 1, -1).to(torch.int8)
             delta2 = q_of(t2, d2) - w0
             l2 = _loss(delta2, a, g)
             if l2 < loss:
-                for k, nm in enumerate(("flip", "swap", "scale")):
+                for k, nm in enumerate(("flip", "swap", "scale", "drop", "add")):
                     moves[nm] += int((kk == k).sum())
                 t, d, delta, loss = t2, d2, delta2, l2
                 prof["applied"] += take
@@ -170,7 +193,7 @@ def polish(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, 
             "remaining_best_gain": best_left, "profile": prof, "certified": not best_left < -tol * max(loss, 1e-30)}
 
 
-def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, iters: int = 200):
+def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, iters: int = 200, extra=None):
     """Keep the candidates whose gain stays negative with the exact interaction of the better-ranked kept ones.
 
     Candidates are sorted best first. Move m changes entries (r, c) by δ; two moves interact by
@@ -204,6 +227,18 @@ def _compatible(cand, gain, kind, fidx, s_i, s_j, s_s, tf, d, eps, a, g, gd, ite
         k_, j_ = torch.nonzero(tt, as_tuple=True)
         idx_m.append(ar[m][k_]), idx_r.append(r_[k_]), idx_c.append(g_[k_] * TG + j_)
         val.append(eps[r_[k_], g_[k_]] * tt[k_, j_])
+    didx, aidx, asgn = extra if extra is not None else (None, None, None)
+    m = kk == 3  # DROP: one entry, -t d
+    if m.any():
+        r_, g_ = rr[m], gg[m]
+        c_ = didx[r_, g_]
+        idx_m.append(ar[m]), idx_r.append(r_), idx_c.append(g_ * TG + c_)
+        val.append(-tf[r_, g_, c_] * d[r_, g_])
+    m = kk == 4  # ADD: one entry, s d
+    if m.any():
+        r_, g_ = rr[m], gg[m]
+        idx_m.append(ar[m]), idx_r.append(r_), idx_c.append(g_ * TG + aidx[r_, g_])
+        val.append(torch.where(asgn[r_, g_] == 0, 1.0, -1.0).double() * d[r_, g_])
     im, ir, ic, v = torch.cat(idx_m), torch.cat(idx_r), torch.cat(idx_c), torch.cat(val).double()
     order = torch.argsort(im, stable=True)  # entries were grouped by move KIND: order them by move rank
     im, ir, ic, v = im[order], ir[order], ic[order], v[order]

@@ -831,6 +831,9 @@ def main(argv=None) -> None:
                     "batched kernels (omk_qad.kfac_polish_cuda); 0 = the per-expert torch search")
     ap.add_argument("--polish-cand", type=int, default=512, help="batched --polish: candidates per expert per sweep "
                     "(the exact interaction matrix is [experts, cand, cand])")
+    ap.add_argument("--polish-free-count", action="store_true", help="--polish also searches each group's trit COUNT "
+                    "(DROP a non-zero / ADD a ±1: kfac_polish free_count); needs --ternary-method opt, the ternarizer "
+                    "that serves a latent of any count (bm-935 2027-01-02)")
     ap.add_argument("--polish-tol", type=float, default=1e-6, help="--polish stops (certified) when no single move "
                     "lowers the expert's loss by more than this fraction of it")
     ap.add_argument("--lr", type=float, default=0.2, help="STE step as a fraction of the quantisation-error RMS")
@@ -936,6 +939,9 @@ def main(argv=None) -> None:
     sdir = Path(a.score_factors) if a.score_factors else None
     if a.score_latents and (a.save_latents or a.out) and not a.polish:
         raise SystemExit("KFACR_REFUSED --score-latents scores existing seeds: no --save-latents / --out")
+    if a.polish_free_count and (not a.polish or a.ternary_method != "opt"):
+        raise SystemExit("KFACR_REFUSED --polish-free-count needs --polish and --ternary-method opt (top:K keeps K "
+                         "non-zeros per group and could not serve a searched count)")
     if a.polish and a.qtype not in TERNARY_TYPES:
         raise SystemExit(f"KFACR_REFUSED --polish searches ternary trits: --qtype {a.qtype} is not {TERNARY_TYPES}")
     n_scored2 = 0.0
@@ -1006,6 +1012,8 @@ def main(argv=None) -> None:
                                                       "imatrix_folded", "ternary_method", "score_factors", "experts")}
         if a.polish:  # bm-935: a polished seed records its search and its start (identity of the seed it polished)
             lat_ident.update(polish=str(a.polish), polish_tol=str(a.polish_tol), score_latents=str(a.score_latents))
+            if a.polish_free_count:
+                lat_ident["polish_free_count"] = "1"
         if a.base_ckpt:
             lat_ident["base_ckpt_id"] = _file_id(a.base_ckpt)
         idp = lat_dir / "kfacr_latents.identity.json"
@@ -1121,8 +1129,8 @@ def main(argv=None) -> None:
                 w_e2 = ((fac2["n"] / n_scored2).tolist() if routed
                         else [float(fac2["dense_n"] or n_scored2) / n_scored2])
             payloads, match, ste_steps, ste_gain, floored = [], 0, [], 0.0, 0
-            pol = {"loss0": 0.0, "loss": 0.0, "flip": 0, "swap": 0, "scale": 0, "certified": 0, "sweeps_max": 0,
-                   "worst_remaining_rel": 0.0, "cand": 0, "kept": 0, "applied": 0, "sweeps": 0}
+            pol = {"loss0": 0.0, "loss": 0.0, "flip": 0, "swap": 0, "scale": 0, "drop": 0, "add": 0, "certified": 0,
+                   "sweeps_max": 0, "worst_remaining_rel": 0.0, "cand": 0, "kept": 0, "applied": 0, "sweeps": 0}
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
             save_lat = bool(a.save_latents)  # every rounded stem: train.seed_latents maps it back through the layout
@@ -1162,7 +1170,8 @@ def main(argv=None) -> None:
                     ch = items[c0:c0 + a.polish_batch]
                     stk = [torch.stack([it[k].to(device).float() for it in ch]) for k in ("w0", "t", "d", "a_e", "g_e")]
                     po = polish_batched(stk[0], stk[1], stk[2], stk[3], stk[4], max_sweeps=a.polish, tol=a.polish_tol,
-                                        k_cand=a.polish_cand, log=lambda m: print(f"{m} L{j} {stem}", flush=True))
+                                        k_cand=a.polish_cand, log=lambda m: print(f"{m} L{j} {stem}", flush=True),
+                                        free_count=a.polish_free_count)
                     del stk
                     pol["sweeps_max"] = max(pol["sweeps_max"], po["sweeps32"] + po["sweeps64"])
                     pol["sweeps"] += (po["sweeps32"] + po["sweeps64"]) * len(ch)
@@ -1183,7 +1192,7 @@ def main(argv=None) -> None:
                         full_p = loss_terms(q_p - it["w0"], it["a_e"], it["g_e"])[0]
                         pol["loss0"] += 0.5 * it["full_f"] * w_e[it["e"]]
                         pol["loss"] += 0.5 * min(full_p, it["full_f"]) * w_e[it["e"]]
-                        for k, nm in enumerate(("flip", "swap", "scale")):
+                        for k, nm in enumerate(("flip", "swap", "scale", "drop", "add")):
                             pol[nm] += int(po["moves"][b, k])
                         pol["certified"] += int(po["certified"][b])
                         lb = float(po["loss"][b])
@@ -1261,7 +1270,7 @@ def main(argv=None) -> None:
                     from .ternary import unpack
 
                     t_f, d_f = unpack(qt, p_f.reshape(w0.shape[0], -1).cpu(), w0.shape[1])
-                    po = _polish(w0, t_f, d_f, a_e, g_e, a.polish, a.polish_tol)
+                    po = _polish(w0, t_f, d_f, a_e, g_e, a.polish, a.polish_tol, free_count=a.polish_free_count)
                     x_p = po["latent"].to(latent_dtype).float() if latent_dtype is not None else po["latent"]
                     p_p, q_p = encode_decode(qt, x_p, imp)
                     if not torch.equal(q_p, (po["t"].float().view(q_p.shape[0], -1, 128)
@@ -1271,7 +1280,7 @@ def main(argv=None) -> None:
                     full_p = loss_terms(q_p - w0, a_e, g_e)[0]
                     pol["loss0"] += 0.5 * full_f * w_e[e]
                     pol["loss"] += 0.5 * full_p * w_e[e]
-                    for k in ("flip", "swap", "scale"):
+                    for k in ("flip", "swap", "scale", "drop", "add"):
                         pol[k] += po["moves"][k]
                     pol["certified"] += int(po["certified"])
                     pol["sweeps"] += po["sweeps"]
@@ -1313,7 +1322,8 @@ def main(argv=None) -> None:
                 out_j["polish"] = dict(pol, experts=n_exp)
                 print(f"KFACR_POLISH {j} {stem} kfac {pol['loss0']:.6f} -> {pol['loss']:.6f} "
                       f"({pol['loss'] / max(pol['loss0'], 1e-30):.4f}x) moves flip {pol['flip']} swap {pol['swap']} "
-                      f"scale {pol['scale']} certified {pol['certified']}/{n_exp} sweeps<= {pol['sweeps_max']} "
+                      f"scale {pol['scale']} drop {pol['drop']} add {pol['add']} "
+                      f"certified {pol['certified']}/{n_exp} sweeps<= {pol['sweeps_max']} "
                       f"worst remaining {pol['worst_remaining_rel']:.2e} psd-fixed A {pol.get('psd_fixed_a', 0)} "
                       f"G {pol.get('psd_fixed_g', 0)} {pol.get('seconds', 0.0):.0f}s per sweep: "
                       + " ".join(f"{k} {pol[k] / max(1, pol['sweeps']):.0f}" for k in ("cand", "kept", "applied")),

@@ -68,3 +68,26 @@ def test_move_gain_formula_matches_loss():
     # one sweep: the loss drop is real and computed exactly
     q = (out["t"].float().view(4, -1, G) * out["d"][..., None]).view(4, 128)
     assert abs(_loss(q - w0, a, g) - out["loss"]) < 1e-9 * max(1.0, out["loss"])
+
+
+def test_polish_free_count_torch():
+    """free_count (torch): loss <= count-keeping, no improving drop / add left, counts move, opt re-encodes."""
+    w0, a, g, t, d = _case(21, rows=5, cols=256)
+    keep = polish(w0, t, d, a, g, max_sweeps=300, tol=1e-7)
+    out = polish(w0, t, d, a, g, max_sweeps=300, tol=1e-7, free_count=True)
+    assert out["loss"] <= keep["loss"] * (1 + 1e-9), (keep["loss"], out["loss"])
+    assert out["moves"]["drop"] + out["moves"]["add"] > 0
+    te, de = out["t"], out["d"]
+    rows, cols = w0.shape
+    q = (te.double().view(rows, -1, G) * de.double()[..., None]).view(rows, cols)
+    base = _loss(q - w0.double(), a, g)
+    for r in range(rows):
+        for c in range(cols):
+            for v in ((0,) if te[r, c] != 0 else (1, -1)):
+                t2 = te.clone()
+                t2[r, c] = v
+                q2 = (t2.double().view(rows, -1, G) * de.double()[..., None]).view(rows, cols)
+                assert _loss(q2 - w0.double(), a, g) - base >= -1e-7 * base * 1.0001
+    assert not torch.equal((te != 0).view(rows, -1, G).sum(-1), (t != 0).view(rows, -1, G).sum(-1))
+    t2, d2 = ternarize(out["latent"].half().float(), "opt")
+    assert torch.equal(t2.to(torch.int8), te) and torch.equal(d2.float(), de)

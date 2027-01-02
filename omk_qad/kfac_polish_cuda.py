@@ -16,6 +16,10 @@ recomputed, and an expert whose L went up is rolled back to its last checked sta
 the float32 phase the certificate is computed in float64 (gradient, best-move scan); experts that still have an
 improving single move beyond ``tol`` x L run float64 sweeps (same kernels, T = double) until none is left or
 ``tail_sweeps`` runs out. ``certified`` = no single move lowers L by more than ``tol`` x L, in float64.
+
+``free_count`` (bm-935, 2027-01-02) adds DROP (a non-zero trit -> 0) and ADD (a zero -> ±1) to the moves: the group's
+trit count is searched too (PTQ1_0 packs any count; the trainer serves such a latent with ``--ternary-method opt``,
+whose prefix rule keeps exactly the ±d entries). Without it the count is kept, as before.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import torch
 from .ternary import G as TG
 
 _EXT = {}
+NKIND = 5  # move kinds: flip, swap, scale, drop, add (drop / add only with free_count)
 
 
 def _ext():
@@ -36,7 +41,7 @@ def _ext():
 
         here = Path(__file__).parent / "kernels"
         _EXT["m"] = load_cpp_extension(
-            name="omk_cuda_ext_kfac_polish3",
+            name="omk_cuda_ext_kfac_polish4",
             sources=[here / "polish.cpp", here / "polish.cu"],
             cuda_version_specifiers=">=11.8",
             fail_msg="omk_qad K-FAC polish CUDA kernels are unavailable (kfac_polish.polish is the torch path).",
@@ -100,18 +105,18 @@ def _grad(delta: torch.Tensor, a: torch.Tensor, g: torch.Tensor, dtype, chunk: i
     return out
 
 
-def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1):
+def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1, free_count=False):
     """One sweep on all experts given: apply the accepted moves to t / d and their exact change to ``grad`` in place.
 
     ``grad`` = G Δ A in ``dtype`` at the current t / d; the update adds G[:, r_m] ⊗ (u_m A) of every accepted move
     (the same u_m A the interactions used). Returns (predicted ΔL [E], move counts [E, 3], best single gain [E] before
-    the sweep, candidates [E], accepted [E]).
+    the sweep, candidates [E], accepted [E]); move kinds 0 flip, 1 swap, 2 scale, 3 drop, 4 add.
     """
     ext = _ext()
     E, R, C = w0.shape  # noqa: N806
     ng = C // TG
     dev = w0.device
-    gain, code, dnew = ext.best_move(grad, t, d, gd.to(dtype).contiguous(), a, rpb)
+    gain, code, dnew = ext.best_move(grad, t, d, gd.to(dtype).contiguous(), a, rpb, free_count)
     flat = gain.view(E, -1)
     best = flat.min(1).values
     thr = (-thr_rel * loss).to(dtype)[:, None]
@@ -122,13 +127,13 @@ def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1
     ncand = valid.sum(1)
     if not bool(valid.any()):
         z = torch.zeros(E, dtype=torch.long, device=dev)
-        cnt0 = torch.zeros(E, 3, dtype=torch.long, device=dev)
+        cnt0 = torch.zeros(E, NKIND, dtype=torch.long, device=dev)
         return torch.zeros(E, dtype=torch.float64, device=dev), cnt0, best, z, z
     r, gg = idx // ng, idx % ng
     ei = torch.arange(E, device=dev)[:, None].expand(E, k)
     cd = code.view(E, -1).gather(1, idx)
-    kind = torch.where(valid, cd & 3, torch.full_like(cd, 3))
-    ii, jj, ss = (cd >> 2) & 127, (cd >> 9) & 127, (cd >> 16) & 1
+    kind = torch.where(valid, cd & 7, torch.full_like(cd, 7))
+    ii, jj, ss = (cd >> 3) & 127, (cd >> 10) & 127, (cd >> 17) & 1
     dd = d[ei, r, gg].to(dtype)
     tv = t.view(E, R, ng, TG)
     # u_m: the move's change of its row (dense over the C columns)
@@ -144,6 +149,10 @@ def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1
     m = kind == 2
     eps = dnew[ei, r, gg].to(dtype) - dd
     uv[ei[m], mi[m], gg[m]] = eps[m][:, None] * tv[ei[m], r[m], gg[m]].to(dtype)
+    m = kind == 3  # DROP
+    uv[ei[m], mi[m], gg[m], ii[m]] = -ti[m] * dd[m]
+    m = kind == 4  # ADD (sign in ss)
+    uv[ei[m], mi[m], gg[m], ii[m]] = (1.0 - 2.0 * ss[m].to(dtype)) * dd[m]
     ua = torch.bmm(u, a.to(dtype) if dtype != torch.float32 else a)
     p = torch.bmm(ua, u.transpose(1, 2))
     del u
@@ -195,7 +204,7 @@ def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1
         del ua_s
     del ua
     # apply (one move per (r, g): the accepted moves touch disjoint row-groups)
-    cnt = torch.stack([(acc & (kind == q)).sum(1) for q in range(3)], 1)
+    cnt = torch.stack([(acc & (kind == q)).sum(1) for q in range(NKIND)], 1)
     m = acc & (kind == 0)
     tv[ei[m], r[m], gg[m], ii[m]] = -tv[ei[m], r[m], gg[m], ii[m]]
     m = acc & (kind == 1)
@@ -203,6 +212,10 @@ def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1
     tv[ei[m], r[m], gg[m], jj[m]] = (1 - 2 * ss[m]).to(torch.int8)
     m = acc & (kind == 2)
     d[ei[m], r[m], gg[m]] = dnew[ei[m], r[m], gg[m]]
+    m = acc & (kind == 3)
+    tv[ei[m], r[m], gg[m], ii[m]] = 0
+    m = acc & (kind == 4)
+    tv[ei[m], r[m], gg[m], ii[m]] = (1 - 2 * ss[m]).to(torch.int8)
     return pred.double(), cnt, best.double(), ncand, na
 
 
@@ -210,13 +223,13 @@ def _sweep(t, d, w0, a, g, gd, grad, loss, thr_rel, dtype, k_cand, rpb, rounds=1
 def polish_batched(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.Tensor, g: torch.Tensor,
                    max_sweeps: int = 2000, tol: float = 1e-6, k_cand: int = 512, check_every: int = 25,
                    tail_sweeps: int = 300, rpb: int = 64, psd: float = 1e-6, rounds: int = 1,
-                   log=None) -> dict:
+                   log=None, free_count: bool = False) -> dict:
     """Polish experts [E, R, C] in the folded basis.
 
     w0 float32, t int8, d [E, R, C/128] (fp16 values), a [E, C, C], g [E, R, R] or [E, R]. Returns {t, d, latent,
-    loss0, loss, certified, best_gain (float64 certificate), moves [E, 3], sweeps32, sweeps64, rolled_back, seconds,
-    psd_fixed [A, G], a, g (the factors searched: PSD-projected when ``psd`` > 0; L, loss0 and the certificate are
-    under them)}.
+    loss0, loss, certified, best_gain (float64 certificate), moves [E, 5] (flip, swap, scale, drop, add), sweeps32,
+    sweeps64, rolled_back, seconds, psd_fixed [A, G], a, g (the factors searched: PSD-projected when ``psd`` > 0;
+    L, loss0 and the certificate are under them)}.
     """
     t0 = time.time()
     tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -240,7 +253,7 @@ def polish_batched(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.
         gd = g.diagonal(dim1=1, dim2=2).contiguous() if g.dim() == 3 else g
         loss0 = _loss64(t, d, w0, a, g)
         loss = loss0.clone()
-        moves = torch.zeros(E, 3, dtype=torch.long, device=dev)
+        moves = torch.zeros(E, NKIND, dtype=torch.long, device=dev)
         active = torch.ones(E, dtype=torch.bool, device=dev)
         ck = (t.clone(), d.clone(), loss.clone(), moves.clone())
         rolled = torch.zeros(E, dtype=torch.bool, device=dev)
@@ -253,7 +266,8 @@ def polish_batched(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.
                 break
             alln = len(ix) == E
             sub = [x if alln else x[ix].contiguous() for x in (t, d, w0, a, g, gd, grad)]
-            pred, cnt, _, nc, na = _sweep(*sub, loss[ix], tol, torch.float32, k_cand, rpb, rounds)
+            pred, cnt, _, nc, na = _sweep(*sub, loss[ix], tol, torch.float32, k_cand, rpb, rounds,
+                                          free_count)
             if not alln:
                 t[ix], d[ix], grad[ix] = sub[0], sub[1], sub[6]
             loss[ix] += pred
@@ -290,10 +304,11 @@ def polish_batched(w0: torch.Tensor, t: torch.Tensor, d: torch.Tensor, a: torch.
             sub = [x[ix].contiguous() for x in (t, d, w0, a, g, gd)]
             g64 = _grad(_delta(sub[0], sub[1], sub[2]), sub[3], sub[4], torch.float64)  # fresh each round
             if s64 == tail_sweeps:  # the last round only measures
-                gain, _, _ = _ext().best_move(g64, sub[0], sub[1], sub[5].double().contiguous(), sub[3], rpb)
+                gain, _, _ = _ext().best_move(g64, sub[0], sub[1], sub[5].double().contiguous(), sub[3], rpb,
+                                              free_count)
                 best[ix] = gain.view(len(ix), -1).min(1).values
                 break
-            pred, cnt, b, nc, _ = _sweep(*sub, g64, loss[ix], tol, torch.float64, k_cand, rpb, rounds)
+            pred, cnt, b, nc, _ = _sweep(*sub, g64, loss[ix], tol, torch.float64, k_cand, rpb, rounds, free_count)
             del g64
             best[ix] = b
             t[ix], d[ix] = sub[0], sub[1]

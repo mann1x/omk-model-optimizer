@@ -17,7 +17,7 @@ void ok(cudaError_t e, const char *what) { TORCH_CHECK(e == cudaSuccess, what, "
 }  // namespace
 
 std::vector<at::Tensor> best_move(at::Tensor grad, at::Tensor t, at::Tensor d, at::Tensor gd, at::Tensor a,
-                                  int64_t rpb) {
+                                  int64_t rpb, bool free_count) {
   TORCH_CHECK(grad.is_cuda() && grad.is_contiguous() && grad.dim() == 3, "grad [E, R, C] contiguous CUDA");
   TORCH_CHECK(grad.scalar_type() == at::kFloat || grad.scalar_type() == at::kDouble, "grad float32 / float64");
   TORCH_CHECK(t.scalar_type() == at::kChar && t.is_contiguous() && t.sizes() == grad.sizes(), "t int8 like grad");
@@ -36,12 +36,12 @@ std::vector<at::Tensor> best_move(at::Tensor grad, at::Tensor t, at::Tensor d, a
   if (grad.scalar_type() == at::kFloat)
     ok(omk_qad::polish::best_move<float>(grad.data_ptr<float>(), t.data_ptr<int8_t>(), d.data_ptr<float>(),
                                          gd.data_ptr<float>(), a.data_ptr<float>(), E, R, C, (int)rpb,
-                                         gain.data_ptr<float>(), code.data_ptr<int>(), dnew.data_ptr<float>(), stream),
+                                         (int)free_count, gain.data_ptr<float>(), code.data_ptr<int>(), dnew.data_ptr<float>(), stream),
        "best_move");
   else
     ok(omk_qad::polish::best_move<double>(grad.data_ptr<double>(), t.data_ptr<int8_t>(), d.data_ptr<float>(),
                                           gd.data_ptr<double>(), a.data_ptr<float>(), E, R, C, (int)rpb,
-                                          gain.data_ptr<double>(), code.data_ptr<int>(), dnew.data_ptr<float>(),
+                                          (int)free_count, gain.data_ptr<double>(), code.data_ptr<int>(), dnew.data_ptr<float>(),
                                           stream),
        "best_move");
   return {gain, code, dnew};
@@ -69,6 +69,8 @@ std::vector<at::Tensor> greedy_accept(at::Tensor gain, at::Tensor inter) {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("best_move", &best_move, "best flip / swap / scale move per (expert, row, 128-group)");
+  m.def("best_move", &best_move, "best flip / swap / scale (+ drop / add with free_count) move per (expert, row, 128-group)",
+        py::arg("grad"), py::arg("t"), py::arg("d"), py::arg("gd"), py::arg("a"), py::arg("rpb"),
+        py::arg("free_count") = false);
   m.def("greedy_accept", &greedy_accept, "sequential exact-interaction accept of sorted candidates per expert");
 }
