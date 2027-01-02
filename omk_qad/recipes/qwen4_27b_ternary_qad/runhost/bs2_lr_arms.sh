@@ -9,6 +9,11 @@
 #   fp params AdamW 6e-5 relative, indexer loss 1; PTQ1_0 (routed + MTP experts) multiplier = the arm's:
 #     A1 x1 (8.65e-6 = run 10), A4 x4 (3.46e-5), A16 x16 (1.38e-4), A64 x64 (5.54e-4)
 #   (ARMS env overrides, "NAME:MULT[:extra trainer flags]", e.g. the momentum arm "M16:16:--beta1 0.9").
+#   SCALE-ONLY arms (owner 2027-01-02 08:11 "yes"): an arm named S<...> trains the routed experts of the 40 layers with
+#   --ternary-scale-only (their trits stay the polished seed's, only the per-128-group scales train; the MTP head's
+#   experts are not seeded and train normally). Gates: the trainer logs TERNARY_SCALE_ONLY 80 latents (its exact
+#   trit x scale check passed) and tern_moved.py finds exactly 0 flipped trits at every layer, else LRA_FAIL.
+#   e.g. ARMS="A1:1 S4:4 S16:16 S64:64" (A1 listed so the done arm is skipped and no second step-0 eval runs).
 # Per arm, measured against BF16 and the seed:
 #   1. held-out KL / top-1 at step 200 (the run-9 eval set + IFEval); the FIRST arm also evals step 0 = the seed
 #   2. trits moved vs the seed per layer / stem (diag935/tern_moved.py on the step-200 checkpoint)
@@ -65,6 +70,7 @@ gpusfree() { local t0=$SECONDS m; until m=$(nvidia-smi --query-gpu=memory.used -
 first=1
 for spec in $ARMS; do
   A=${spec%%:*}; rest=${spec#*:}; MULT=${rest%%:*}; EXTRA=""; [ "$rest" != "$MULT" ] && EXTRA=${rest#*:}
+  SO=0; [ "${A#S}" != "$A" ] && { SO=1; EXTRA="--ternary-scale-only ^model\\.layers\\.[0-9]+\\.mlp\\.experts\\. $EXTRA"; }
   OUT=$A_DIR/$A; BL=$A_DIR/$A.train.log; CK=$OUT/stage1/last.pt
   [ -e "$DRAIN" ] && { say "LRA_DRAINED before $A"; exit 0; }
   if [ -e "$A_DIR/$A.DONE" ]; then say "LRA_SKIP $A done ($(cat "$A_DIR/$A.DONE"))"; first=0; continue; fi
@@ -111,6 +117,12 @@ for spec in $ARMS; do
     [ -d "$D/local/$n" ] && cmp_args+=("$n=$D/local/$n"); done
   "$PY" "$D/compare_local.py" "$D/local/teacher" "$D/ids" "${cmp_args[@]}" > "$A_DIR/local_error.txt" 2>&1
   say "LRA_MOVED $A $(grep '^MEAN' "$A_DIR/$A.moved.log" | cut -c1-400)"
+  if [ $SO = 1 ]; then  # scale-only: the trainer's exact check ran on all 80 seeded latents, and no trit moved
+    grep -aq '^TERNARY_SCALE_ONLY 80 latents checked exactly' "$BL" || die "$A: no TERNARY_SCALE_ONLY 80 line in $BL"
+    nf=$(python3 -c "import json;d=json.load(open('$A_DIR/$A.moved.json'))['layers'];print(sum(1 for v in d.values() for s in v.values() if s['flip']!=0))")
+    [ "$nf" = 0 ] || die "$A: scale-only arm flipped trits in $nf layer/stem cells ($A_DIR/$A.moved.log)"
+    say "LRA_SCALE_ONLY_OK $A 0 flipped trits in 120 layer/stem cells; $(grep -a '^TERNARY_SCALE_ONLY' "$BL" | head -1 | cut -c1-160)"
+  fi
   say "LRA_LOCAL $A $(grep -E '^MEAN L11-35' "$A_DIR/local_error.txt" | cut -c1-500)"
   # owner 2027-01-02 00:52 CET "if the test is done and the output is not needed, delete it": the arm's table is kept
   # ($A_DIR/local_error.$A.txt), its 17 GB per-layer dump and its checkpoint are not

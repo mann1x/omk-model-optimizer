@@ -50,6 +50,7 @@ from .fakequant import (
     load_adafactor_state,
     move_metrics,
     opt_metrics,
+    set_scale_only,
 )
 from .losses import jaccard_topk_rest, kl_topk_rest, rkl_topk_rest
 from .ptq import load_text_causal_lm
@@ -2984,6 +2985,8 @@ def train_identity(a) -> dict:
             ident.pop(k, None)
     if ident.get("cache_epochs") == 1:  # likewise every run before --cache-epochs
         ident.pop("cache_epochs", None)
+    if not ident.get("ternary_scale_only"):  # likewise every run before --ternary-scale-only
+        ident.pop("ternary_scale_only", None)
     if ident.get("dp", 1) <= 1:  # one process: what every run before --dp was (a change of world size is refused)
         ident.pop("dp", None)
         ident.pop("dp_reduce_dtype", None)
@@ -3678,6 +3681,8 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             say("INIT_EVAL skipped (--skip-init-eval)")
         else:
             results.append(run_eval("init"))
+    if getattr(a, "ternary_scale_only", ""):  # after seeding or the resume load: the exact trit x scale check
+        set_scale_only(latents, a.ternary_scale_only, a.ternary_method, say=say)
     ck = None  # the loaded checkpoint (tens of GB, memory-mapped under --dp): only its small fields were kept
     if ctx is not None:  # every rank loaded or seeded the same student: compare all of it, frozen latents included
         n_fp, dt = ctx.check(latents, student, opt, ctl, full=True)
@@ -4689,6 +4694,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-by-type", default="", metavar="TYPE=MULT,...",
                     help="latent lr = --lr x MULT of the latent's GGUF export type, e.g. Q6_K=0.1,Q8_0=0.03 "
                          "(bm-935; unlisted types x1; fp params keep --fp-lr)")
+    ap.add_argument("--ternary-scale-only", default="", metavar="REGEX",
+                    help="ternary latents whose name matches train ONLY their per-128-group scales: the trits stay "
+                         "the seed's (the latent must be exactly trits x scale, e.g. kfac_round --polish seeds; "
+                         "checked at start); bm-935. e.g. '^model\\.layers\\.\\d+\\.mlp\\.experts\\.'")
     ap.add_argument("--beta2", type=float, default=0.999)
     ap.add_argument("--beta1", type=float, default=0.0,
                     help="momentum of the normalised Adafactor update (0 = momentum-free, as before; e.g. 0.9)")

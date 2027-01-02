@@ -288,6 +288,89 @@ def sr_cast(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     raise ValueError(f"no stochastic rounding for {dtype}")
 
 
+# --ternary-scale-only (bm-935, owner 2027-01-02 "check first, you need to be 100% sure"): a seeded ternary latent
+# holds exactly trits x scale (kfac_round --polish verifies it re-encodes to itself): in each 128-group the kept values
+# share ONE magnitude m and the others are exactly 0. The optimizer step becomes one scalar per group (the mean of the
+# step along the trit pattern); the group's new magnitude is stochastically rounded to the latent dtype ONCE and
+# written to every kept value, the zeros are not touched. So the latent is exactly trits x m' after every update:
+# the top-K mask (ties at the threshold are kept, so a group may hold more than K equal values), every sign, and the
+# served scale (the importance-weighted mean of equal magnitudes = m') are fixed by construction, not by luck. A
+# per-element rounding (sr_cast) would leave the kept values ulps apart and drop one of a tied group's trits at once.
+SCALE_FLOOR = 1e-4  # a kept magnitude never goes below this (a group driven to zero would flip every sign)
+
+
+def scale_only_new(w: torch.Tensor, step: torch.Tensor, dtype: torch.dtype,
+                   group: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+    """The next value of a trit x scale latent: every 128-group of ``w`` moves only along its own trit pattern.
+
+    ``w`` (exactly trits x one magnitude per group, as float32), ``step``: [..., cols] (folded basis, GGUF column
+    order). Returns (new float32, exactly representable in ``dtype``; number of groups held at SCALE_FLOOR).
+    ``new = t * m'``, t = sign(w), m' = round_dtype((m - delta).clamp(SCALE_FLOOR)), m = the group's magnitude,
+    delta = mean over the kept values of ``step * t``.
+    """
+    shp = w.shape
+    wg = w.reshape(*shp[:-1], shp[-1] // group, group)
+    t = torch.sign(wg)
+    n = t.abs().sum(-1, keepdim=True)
+    m = wg.abs().amax(-1, keepdim=True)
+    delta = (step.reshape(wg.shape) * t).sum(-1, keepdim=True) / n.clamp(min=1)
+    mag = m - delta
+    low = (mag < SCALE_FLOOR) & (n > 0)
+    mag = sr_cast(mag.clamp(min=SCALE_FLOOR), dtype).float()  # one rounding per group, every kept value gets it
+    mag = torch.maximum(mag, torch.tensor(SCALE_FLOOR, dtype=dtype).float())  # fp16(1e-4) rounds below 1e-4
+    return (t * mag).reshape(shp), low.sum()
+
+
+@torch.no_grad()
+def check_trit_scale(lat, k: int) -> None:
+    """Refuse a latent that is not exactly trits x one magnitude per 128-group with >= K (top:K) kept values.
+
+    Fewer than K nonzero values would let top:K pick zeros (their served scale then averages in zeros); unequal
+    magnitudes would make the top-K set depend on the next update.
+    """
+    b = lat.shape[0] if lat.param.ndim == 3 else 1
+    w3 = lat.param.data.reshape(b, lat.rows // b, lat.cols // 128, 128)
+    for e in range(b):
+        a = w3[e].to(lat.dev).float().abs()
+        nz = (a > 0).sum(-1)
+        if not bool(((nz >= k) | (nz == 0)).all()):
+            raise SystemExit(f"--ternary-scale-only {lat.name}[{e}]: a 128-group holds fewer than {k} nonzero values "
+                             f"(min {int(nz[nz > 0].min())}): not a trit x scale latent")
+        lo = torch.where(a > 0, a, torch.full_like(a, float("inf"))).amin(-1)
+        if not bool(((a.amax(-1) == lo) | (nz == 0)).all()):
+            raise SystemExit(f"--ternary-scale-only {lat.name}[{e}]: the kept values of a group differ in magnitude: "
+                             "not exactly trits x scale (seed it with kfac_round --polish)")
+
+
+@torch.no_grad()
+def set_scale_only(latents: dict, pattern: str, method: str, say) -> list[str]:
+    """Mark the ternary latents whose name matches ``pattern`` as scale-only, after :func:`check_trit_scale`.
+
+    The check runs on a fresh run (right after seeding) and on a resume alike: an update keeps the form exactly.
+    """
+    import re
+
+    kind, _, k = method.partition(":")
+    if kind != "top" or not k.isdigit():
+        raise SystemExit(f"--ternary-scale-only needs a top:K ternarizer, not {method!r}")
+    k, rx = int(k), re.compile(pattern)
+    names = [n for n in latents if rx.search(n)]
+    if not names:
+        raise SystemExit(f"--ternary-scale-only {pattern!r} matches no latent")
+    for n in names:
+        lat = latents[n]
+        if lat.basis is None or lat.frozen:
+            raise SystemExit(f"--ternary-scale-only {n}: not a trained ternary latent")
+        b = lat.shape[0] if lat.param.ndim == 3 else 1
+        if (lat.rows // b) * lat.cols > CHUNK_ELEMS:
+            raise SystemExit(f"--ternary-scale-only {n}: one matrix above CHUNK_ELEMS (not supported)")
+        check_trit_scale(lat, k)
+        lat.scale_only = True
+    say(f"TERNARY_SCALE_ONLY {len(names)} latents checked exactly trit x scale (top:{k}, >= {k} equal kept values "
+        f"per group): trits fixed, one scale per 128-group trains: {names[:2]}{' ...' if len(names) > 2 else ''}")
+    return names
+
+
 @dataclass
 class Control:
     """Run-wide switches shared by every latent."""
@@ -418,6 +501,8 @@ class Latent:
         self.basis = None  # ternary: the latent is H(s * W) in GGUF column order (omk_qad.ternary.HadamardBasis)
         self.colperm = self.inv = None
         self.frozen = False  # --train-classes: fixed at its seed (served without autograd, never updated; bm-905)
+        # --ternary-scale-only (bm-935): the trits stay the seed's, only each 128-group's scale trains (set_scale_only)
+        self.scale_only = False
         # --lr-by-type (bm-935, owner 2026-12-29 "they can't be the same for all"): step = ctl.lr x lr_scale
         self.lr_scale = 1.0
         self.offloaded = False  # a frozen ternary latent's storage lives on the CPU once its payloads are cached
@@ -924,10 +1009,15 @@ class Latent:
             u = self._momentum(u, (sl,), active)
             w = lat3[sl].float()
             step = ctl.lr * self.lr_scale * u * a[:, None, None]
+            new = None
+            if self.scale_only:  # written as is: already rounded once per group (scale_only_new), no sr_cast
+                new, n_low = scale_only_new(w, step, self.param.dtype)
+                step = w - new
+                ctl.stats["scale_floor_groups"] = ctl.stats.get("scale_floor_groups", 0) + int(n_low)
             self._opt(gsq=g.square().sum(), dsq=step.square().sum(), wsq=(w.square() * a[:, None, None]).sum(),
                       n=a.sum() * g[0].numel(), active=a.sum(), clipped=((rms > ctl.clip) & active).sum(),
                       u_rms=(rms * a).sum())
-            lat3[sl] = sr_cast(w - step, self.param.dtype)
+            lat3[sl] = sr_cast(w - step, self.param.dtype) if new is None else new.to(self.param.dtype)
         self.version += 1
         ctl.stats["updates"] += 1
 
@@ -939,6 +1029,8 @@ class Latent:
         at once (46 GiB peak for a 4B model).
         """
         ctl = self.ctl
+        if self.scale_only:  # set_scale_only refuses such a latent; this path never projects
+            raise ValueError(f"{self.name}: --ternary-scale-only on a matrix above CHUNK_ELEMS is not supported")
         n_r = g.shape[0]
         step = max(1, CHUNK_ELEMS // self.cols)
         spans = [(r0, min(r0 + step, n_r)) for r0 in range(0, n_r, step)]
