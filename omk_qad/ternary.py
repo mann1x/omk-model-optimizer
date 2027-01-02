@@ -132,6 +132,54 @@ SUBSCALE_SUPER = (1.0, 0.94, 0.88)  # D = fp16(f x max s_j): the f with the lowe
 GRID_STARTS = (1.0, 0.9, 0.8)  # table grids: initial d = absmax / max(table) x these, the best weighted fit is kept
 
 
+def interior_latent(t: torch.Tensor, d: torch.Tensor, pos: torch.Tensor, k: int = 86,
+                    importance: torch.Tensor | None = None, margin: float = 0.05
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+    """A latent that ``top:K`` encodes to exactly (``t``, ``d``) with every weight at its continuous position (bm-935).
+
+    A seed stored as trits x scale (every kept |w| = d, every other = 0) puts each weight a full d from the point where
+    its trit changes, so a QAD step (~0.002 d) can only reshuffle ties (measured 2027-01-02). Here each 128-group keeps
+    the target support, signs and served scale, but the magnitudes follow ``pos`` (a continuous latent, e.g. the K-FAC
+    W_adj the trits were searched from), mapped into the target's units:
+
+      y = |pos| * d / d_pos       (d_pos = mean of pos's own top-K |pos|)   b = y's own K / K+1 midpoint
+      kept    |x| = max(y, b + margin d)        dropped |x| = min(y, b - margin d), >= 0
+      kept    |x| <- b + kappa (|x| - b),  kappa = (d - b) / (mean_imp kept |x| - b)   (the served scale is d again)
+
+    A weight ``pos`` puts on the other side of the target (a move the search made) sits ``margin`` d inside the
+    boundary. Kept signs are t's, dropped signs pos's. Groups that cannot be built (a target count != K -- ties --,
+    d <= b, a zero or empty group) or that do not re-encode bit for bit after the fp16 store keep t x d exactly.
+    Returns (latent float32 holding fp16 values [R, C], groups kept as t x d bool [R, C / 128]).
+    """
+    rows, n = t.shape
+    ng = n // G
+    tf = t.float().view(rows, ng, G)
+    dd = d.float().view(rows, ng, 1)
+    a = pos.float().abs().view(rows, ng, G)
+    imp = (torch.ones_like(a) if importance is None
+           else clamped_importance(importance, rows, n, a.device)[None].expand_as(a))
+    kept = tf != 0
+    srt = a.sort(-1, descending=True).values
+    d_pos = srt[..., :k].mean(-1, keepdim=True)
+    y = a * dd / d_pos.clamp_min(1e-30)
+    b = 0.5 * (srt[..., k - 1:k] + srt[..., k:k + 1]) * dd / d_pos.clamp_min(1e-30)
+    yk = torch.maximum(y, b + margin * dd)
+    yd = torch.minimum(y, b - margin * dd).clamp_min(0)
+    mk = (imp * yk * kept).sum(-1, keepdim=True) / (imp * kept).sum(-1, keepdim=True).clamp_min(1e-30)
+    kappa = (dd - b) / (mk - b).clamp_min(1e-30)
+    xk = b + kappa * (yk - b)
+    sgn_d = torch.where(pos.view(rows, ng, G) < 0, -1.0, 1.0)
+    x = torch.where(kept, tf * xk, sgn_d * yd)
+    bad = ((kept.sum(-1) != k) | (dd[..., 0] <= 0) | (d_pos[..., 0] <= 0) | (dd[..., 0] <= b[..., 0])
+           | (b[..., 0] - margin * dd[..., 0] <= 0) | ~torch.isfinite(x).all(-1))
+    exact = tf * dd
+    x = torch.where(bad[..., None], exact, x).view(rows, n).half().float()
+    t2, d2 = ternarize(x, f"top:{k}", importance)
+    miss = ((t2.view(rows, ng, G) != t.view(rows, ng, G)).any(-1) | (d2 != d.float())) & ~bad
+    x = torch.where(miss[..., None], exact, x.view(rows, ng, G)).view(rows, n).half().float()
+    return x, bad | miss
+
+
 def _table_round(a: torch.Tensor, lv: torch.Tensor) -> torch.Tensor:
     """Nearest non-negative level of ``lv`` (sorted, starting at 0) to every |value| in ``a``, with a's sign."""
     mids = (lv[1:] + lv[:-1]) / 2

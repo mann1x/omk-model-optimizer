@@ -14,6 +14,10 @@
 #   experts are not seeded and train normally). Gates: the trainer logs TERNARY_SCALE_ONLY 80 latents (its exact
 #   trit x scale check passed) and tern_moved.py finds exactly 0 flipped trits at every layer, else LRA_FAIL.
 #   e.g. ARMS="A1:1 S4:4 S16:16 S64:64" (A1 listed so the done arm is skipped and no second step-0 eval runs).
+#   INTERIOR-SEED arms (owner 2027-01-02 15:06 "go 1"): SEEDS=$V/seeds_run9_interior (bs2_interior_seed.sh: the polished
+#   seed's exact trits + scales, every weight at its continuous position instead of the cell centre 0 / ±d, where no
+#   step could move a trit), e.g. SEEDS=... ARMS="A1:1 I16:16". Same served model at step 0 (kfac_round verified the
+#   payload byte for byte), so the A1-first step-0 eval stands; trits moved are counted against these seeds.
 # Per arm, measured against BF16 and the seed:
 #   1. held-out KL / top-1 at step 200 (the run-9 eval set + IFEval); the FIRST arm also evals step 0 = the seed
 #   2. trits moved vs the seed per layer / stem (diag935/tern_moved.py on the step-200 checkpoint)
@@ -26,7 +30,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); R=$(dirname "$HERE")
 export OMK=${OMK:-$(cd "$R/../../.." && pwd)}
-Q=/mnt/sdc/ml/qwen4; V=$Q/ternary_v2; SEEDS=$V/seeds_run9_polish; A_DIR=$V/lrarms; D=$V/diag935
+Q=/mnt/sdc/ml/qwen4; V=$Q/ternary_v2; SEEDS=${SEEDS:-$V/seeds_run9_polish}; A_DIR=$V/lrarms; D=$V/diag935
 W=$V/windows_run9_16384; C=$V/cache_run9; L=$A_DIR/runner.log; DRAIN=$A_DIR/drain
 PY=/mnt/sdc/envs/omk-modelopt-q4/bin/python
 CLS=routed_experts,shared_experts,attention,linear_attn,hyper_conn,small_proj,lm_head,mtp,router,vectors,other,ple,indexer

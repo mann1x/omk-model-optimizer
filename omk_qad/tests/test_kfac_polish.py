@@ -91,3 +91,29 @@ def test_polish_free_count_torch():
     assert not torch.equal((te != 0).view(rows, -1, G).sum(-1), (t != 0).view(rows, -1, G).sum(-1))
     t2, d2 = ternarize(out["latent"].half().float(), "opt")
     assert torch.equal(t2.to(torch.int8), te) and torch.equal(d2.float(), de)
+
+
+def test_interior_latent_reencodes_and_keeps_positions():
+    """bm-935: interior seed re-encodes (top:86, +-importance) exactly; weights spread inside their cells."""
+    from omk_qad.ternary import interior_latent
+
+    gen = torch.Generator().manual_seed(7)
+    w0 = torch.randn(32, 512, generator=gen) * 0.02
+    t, d = ternarize(w0, "top:86")
+    pos = w0 + torch.randn(32, 512, generator=gen) * 0.004  # a different continuous latent (a K-FAC W_adj-like)
+    t = t.clone()
+    for r in range(32):  # the search moved some trits: swap a kept and a dropped element in a few groups
+        g0 = (r % 4) * 128
+        i = int(torch.nonzero(t[r, g0:g0 + 128])[0]) + g0
+        j = int(torch.nonzero(t[r, g0:g0 + 128] == 0)[0]) + g0
+        t[r, j], t[r, i] = t[r, i], 0
+    for imp in (None, torch.rand(512, generator=gen) + 0.05):
+        td, dd = ternarize((t.float().view(32, 4, 128) * d[..., None]).view(32, 512), "top:86", imp)
+        x, fell = interior_latent(td, dd, pos, importance=imp)
+        t2, d2 = ternarize(x, "top:86", imp)
+        assert torch.equal(t2, td) and torch.equal(d2, dd)
+        assert float(fell.float().mean()) < 0.05, fell.float().mean()
+        a = x.abs().view(32, 4, 128)
+        exact = ((a == 0) | ((a - dd[..., None]).abs() <= 1e-3 * dd[..., None])).float().mean()
+        assert exact < 0.2, exact  # positions are continuous, not the centre of the cell
+        assert torch.equal(x, x.half().float())

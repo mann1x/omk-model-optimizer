@@ -834,6 +834,13 @@ def main(argv=None) -> None:
     ap.add_argument("--polish-free-count", action="store_true", help="--polish also searches each group's trit COUNT "
                     "(DROP a non-zero / ADD a ±1: kfac_polish free_count); needs --ternary-method opt, the ternarizer "
                     "that serves a latent of any count (bm-935 2027-01-02)")
+    ap.add_argument("--interior-from", default="", help="with --score-latents + --save-latents: save each seed "
+                    "with its trits and scales unchanged but every weight at its continuous position from these "
+                    "latents (ternary.interior_latent; e.g. the K-FAC W_adj seeds the trits were searched from) "
+                    "instead of the cell centre 0 / ±d, where no QAD step can move a trit (bm-935 2027-01-02)")
+    ap.add_argument("--interior-margin", type=float, default=0.05, help="--interior-from: a weight the "
+                    "position latent puts on the other side of the seed's trit sits this fraction of d inside the "
+                    "boundary")
     ap.add_argument("--polish-tol", type=float, default=1e-6, help="--polish stops (certified) when no single move "
                     "lowers the expert's loss by more than this fraction of it")
     ap.add_argument("--lr", type=float, default=0.2, help="STE step as a fraction of the quantisation-error RMS")
@@ -937,7 +944,11 @@ def main(argv=None) -> None:
     meta0 = torch.load(fdir / f"layer_{layers[0]:02d}.pt", map_location="cpu", weights_only=False)["meta"]
     n_scored = float(meta0["scored"])
     sdir = Path(a.score_factors) if a.score_factors else None
-    if a.score_latents and (a.save_latents or a.out) and not a.polish:
+    if a.interior_from and (not a.score_latents or not a.save_latents or a.polish or a.out
+                            or not a.ternary_method.startswith("top:")):
+        raise SystemExit("KFACR_REFUSED --interior-from re-stores --score-latents seeds: needs --save-latents and "
+                         "--ternary-method top:K, no --polish / --out")
+    if a.score_latents and (a.save_latents or a.out) and not a.polish and not a.interior_from:
         raise SystemExit("KFACR_REFUSED --score-latents scores existing seeds: no --save-latents / --out")
     if a.polish_free_count and (not a.polish or a.ternary_method != "opt"):
         raise SystemExit("KFACR_REFUSED --polish-free-count needs --polish and --ternary-method opt (top:K keeps K "
@@ -1012,6 +1023,9 @@ def main(argv=None) -> None:
                                                       "imatrix_folded", "ternary_method", "score_factors", "experts")}
         if a.polish:  # bm-935: a polished seed records its search and its start (identity of the seed it polished)
             lat_ident.update(polish=str(a.polish), polish_tol=str(a.polish_tol), score_latents=str(a.score_latents))
+        if a.interior_from:
+            lat_ident.update(score_latents=str(a.score_latents), interior_from=str(a.interior_from),
+                             interior_margin=str(a.interior_margin))
             if a.polish_free_count:
                 lat_ident["polish_free_count"] = "1"
         if a.base_ckpt:
@@ -1132,6 +1146,7 @@ def main(argv=None) -> None:
             pol = {"loss0": 0.0, "loss": 0.0, "flip": 0, "swap": 0, "scale": 0, "drop": 0, "add": 0, "certified": 0,
                    "sweeps_max": 0, "worst_remaining_rel": 0.0, "cand": 0, "kept": 0, "applied": 0, "sweeps": 0}
             refp = ref_payload(ref, j, qt, stem) if ref is not None else None
+            inter = {"groups": 0, "fell": 0, "centre": 0, "n": 0}
             per_exp = refp.size // w0_all.shape[0] if refp is not None else 0
             save_lat = bool(a.save_latents)  # every rounded stem: train.seed_latents maps it back through the layout
             lat_src = None
@@ -1143,6 +1158,16 @@ def main(argv=None) -> None:
                     raise SystemExit(f"KFACR_FAIL {sp}: qtype {srec.get('qtype')} basis {srec.get('basis')} block "
                                      f"{srec.get('block')} vs {qt} folded {tern['block'] if tern else None}")
                 lat_src = srec["latent"]
+                pos_src = None
+                if a.interior_from:
+                    pp = Path(a.interior_from) / sp.name
+                    prec = torch.load(pp, map_location="cpu", weights_only=False, mmap=True)
+                    if prec.get("basis") != srec.get("basis") or prec.get("block") != srec.get("block"):
+                        raise SystemExit(f"KFACR_FAIL {pp}: basis {prec.get('basis')} block {prec.get('block')} vs "
+                                         f"the seed's {srec.get('basis')} {srec.get('block')}")
+                    pos_src = prec["latent"]
+                    if tuple(pos_src.shape) != tuple(lat_src.shape):
+                        raise SystemExit(f"KFACR_FAIL {pp}: {tuple(pos_src.shape)} vs seed {tuple(lat_src.shape)}")
                 if tuple(lat_src.shape[1:]) != tuple(w0_all.shape[1:]) or lat_src.shape[0] < n_exp:
                     raise SystemExit(f"KFACR_FAIL {sp}: latent {tuple(lat_src.shape)} vs tensor {tuple(w0_all.shape)}")
             lat_out = [] if save_lat else None
@@ -1234,6 +1259,23 @@ def main(argv=None) -> None:
                 if lat_src is not None:
                     latent = lat_src[e].to(device).float()
                     p_m, q_m = encode_decode(qt, latent, imp)
+                    if pos_src is not None:  # bm-935: same trits / scales, every weight at its continuous position
+                        from .ternary import interior_latent, unpack
+
+                        t_m, d_m = unpack(qt, p_m.reshape(w0.shape[0], -1).cpu(), w0.shape[1])
+                        x_i, fell = interior_latent(t_m.to(device), d_m.to(device), pos_src[e].to(device).float(),
+                                                    int(a.ternary_method.split(":")[1]), imp, a.interior_margin)
+                        p_i, q_i = encode_decode(qt, x_i, imp)
+                        if not torch.equal(p_i, p_m):
+                            raise SystemExit(f"KFACR_FAIL interior L{j} {stem} e{e}: the interior latent does not "
+                                             "re-encode to the seed's payload")
+                        a_x = x_i.abs().view(w0.shape[0], -1, 128)
+                        d_x = d_m.to(device)[..., None]
+                        inter["groups"] += fell.numel()
+                        inter["fell"] += int(fell.sum())
+                        inter["centre"] += int(((a_x == 0) | ((a_x - d_x).abs() <= 1e-3 * d_x)).sum())
+                        inter["n"] += a_x.numel()
+                        latent = x_i
                 elif a.method == "gptq":
                     p_m, q_m, latent, fl = gptq_expert(w0, a_e, imp, qt, a.damp, latent_dtype, group)
                     floored += fl
@@ -1318,6 +1360,11 @@ def main(argv=None) -> None:
             out_j["eigenvalues_floored"] = floored
             if refp is not None:
                 out_j["rtn_bytes_match"] = f"{match}/{n_exp}"
+            if a.interior_from:
+                out_j["interior"] = dict(inter)
+                print(f"KFACR_INTERIOR {j} {stem} groups kept as t x d {inter['fell']}/{inter['groups']} "
+                      f"({inter['fell'] / max(1, inter['groups']):.4f}) weights at 0 / ±d "
+                      f"{inter['centre'] / max(1, inter['n']):.4f}", flush=True)
             if a.polish:
                 out_j["polish"] = dict(pol, experts=n_exp)
                 print(f"KFACR_POLISH {j} {stem} kfac {pol['loss0']:.6f} -> {pol['loss']:.6f} "
