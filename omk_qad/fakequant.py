@@ -389,6 +389,7 @@ class Control:
     apply: bool = True  # this micro-batch ends an update (False: gradients only accumulate)
     beta1: float = 0.0  # Adafactor momentum on the normalised, clipped update (0 = momentum-free)
     state_dtype: torch.dtype = torch.float32  # storage of the accumulation buffer and the momentum
+    state_device: str = "gpu"  # "cpu": the beta1 momentum in pinned host RAM (bm-935: 24 B experts x bf16 = 48 GB)
     dummy: torch.Tensor = field(default_factory=lambda: torch.zeros((), requires_grad=True))
     stats: dict = field(default_factory=lambda: {"encodes": 0, "updates": 0, "undelivered": 0})
     opt: dict = field(default_factory=dict)  # per weight class: device sums of this step's updates (opt_metrics)
@@ -954,13 +955,16 @@ class Latent:
         ctl = self.ctl
         if not ctl.beta1:
             return u
+        host = ctl.state_device == "cpu"
         if self.m is None:
-            self.m = torch.zeros(self.shape, dtype=ctl.state_dtype, device=self.param.device)
+            self.m = (torch.zeros(self.shape, dtype=ctl.state_dtype, pin_memory=self.param.is_cuda) if host
+                      else torch.zeros(self.shape, dtype=ctl.state_dtype, device=self.param.device))
         b = self.r.shape[0]
         m = self.m.view(b, self.rows // b, self.cols)[rows]
-        mu = ctl.beta1 * m.float() + (1 - ctl.beta1) * u
+        mg = m.to(u.device) if host else m  # host: this slice to the GPU, the same arithmetic there, back below
+        mu = ctl.beta1 * mg.float() + (1 - ctl.beta1) * u
         if active is not None:
-            mu = torch.where(active[:, None, None], mu, m.float())
+            mu = torch.where(active[:, None, None], mu, mg.float())
         m.copy_(sr_cast(mu, m.dtype))
         return mu
 
@@ -1168,7 +1172,11 @@ def load_adafactor_state(latents: dict[str, Latent], state: dict) -> None:
         lat.c.copy_(c)
         lat.t.copy_(t)
         if m:
-            lat.m = m[0].to(lat.param.device, copy=True)  # never the checkpoint's own (maybe mapped) tensor
+            if lat.ctl.state_device == "cpu":  # pinned host copy (never the checkpoint's own, maybe mapped, tensor)
+                lat.m = m[0].to("cpu", copy=True)
+                lat.m = lat.m.pin_memory() if lat.param.is_cuda else lat.m
+            else:
+                lat.m = m[0].to(lat.param.device, copy=True)  # never the checkpoint's own (maybe mapped) tensor
 
 
 def cosine_lr(step: int, total: int, lr: float, min_lr: float, warmup: int, decay_start: int = 0) -> float:

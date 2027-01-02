@@ -14,6 +14,8 @@
 #   experts are not seeded and train normally). Gates: the trainer logs TERNARY_SCALE_ONLY 80 latents (its exact
 #   trit x scale check passed) and tern_moved.py finds exactly 0 flipped trits at every layer, else LRA_FAIL.
 #   e.g. ARMS="A1:1 S4:4 S16:16 S64:64" (A1 listed so the done arm is skipped and no second step-0 eval runs).
+#   ARM_EXTRA="--beta1 0.9 --state-dtype bf16 --state-device cpu" adds flags with spaces to every arm of this launch;
+#   KEEP_CKPT=1 keeps the step-200 checkpoint (and its momentum) for a trit analysis.
 #   INTERIOR-SEED arms (owner 2027-01-02 15:06 "go 1"): SEEDS=$V/seeds_run9_interior (bs2_interior_seed.sh: the polished
 #   seed's exact trits + scales, every weight at its continuous position instead of the cell centre 0 / ±d, where no
 #   step could move a trit), e.g. SEEDS=... ARMS="A1:1 I16:16". Same served model at step 0 (kfac_round verified the
@@ -74,6 +76,7 @@ gpusfree() { local t0=$SECONDS m; until m=$(nvidia-smi --query-gpu=memory.used -
 first=1
 for spec in $ARMS; do
   A=${spec%%:*}; rest=${spec#*:}; MULT=${rest%%:*}; EXTRA=""; [ "$rest" != "$MULT" ] && EXTRA=${rest#*:}
+  [ -n "${ARM_EXTRA:-}" ] && EXTRA="$EXTRA $ARM_EXTRA"  # trainer flags with spaces (ARMS splits on them)
   SO=0; [ "${A#S}" != "$A" ] && { SO=1; EXTRA="--ternary-scale-only ^model\\.layers\\.[0-9]+\\.mlp\\.experts\\. $EXTRA"; }
   OUT=$A_DIR/$A; BL=$A_DIR/$A.train.log; CK=$OUT/stage1/last.pt
   [ -e "$DRAIN" ] && { say "LRA_DRAINED before $A"; exit 0; }
@@ -132,7 +135,7 @@ for spec in $ARMS; do
   # ($A_DIR/local_error.$A.txt), its 17 GB per-layer dump and its checkpoint are not
   cp -f "$A_DIR/local_error.txt" "$A_DIR/local_error.$A.txt"
   rm -rf -- "${D:?}/local/$A"
-  rm -f -- "$CK" "$OUT/stage1/last.json"
+  [ -n "${KEEP_CKPT:-}" ] || rm -f -- "$CK" "$OUT/stage1/last.json"  # KEEP_CKPT=1: kept for a trit analysis
   echo "step200 $(ev "$BL" step200) moved $(python3 -c "import json;m=json.load(open('$A_DIR/$A.moved.json'))['mean'];print(' '.join(f'{k} {v[\"flip\"]:.4f}' for k,v in m.items()))")" > "$A_DIR/$A.DONE"
   say "LRA_ARM_DONE $A $(cat "$A_DIR/$A.DONE")"
   first=0

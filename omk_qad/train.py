@@ -2899,7 +2899,8 @@ RUNTIME_ARGS = {"phase", "device", "stop_at", "skip_init_eval", "log_every", "ev
                 "out_hf_dtype",
                 "loss_chunk", "eval_set",  # an eval set only measures: a run may gain one on resume
                 "source_window", "sft_eval",  # telemetry / measurement only
-                "dp_check_every", "dp_timeout_min"}  # data parallel: how often ranks are compared, collective timeout
+                "dp_check_every", "dp_timeout_min",  # data parallel: how often ranks are compared, collective timeout
+                "state_device"}  # where the momentum lives: the same numbers either way
 
 
 def _model_id(model: str) -> dict:
@@ -3537,9 +3538,10 @@ def _phase_train(a, run: Path, st: State, control: RunControl | None) -> None:
             say(f"INDEXER_LOSS weight {a.indexer_loss}, {a.indexer_queries} sampled queries per row and block, "
                 f"{len(INDEXER_LOSS.blocks)} blocks: {[n for n, _ in INDEXER_LOSS.blocks][:3]}...")
     ctl.accum, ctl.beta1, ctl.state_dtype = a.accum, a.beta1, STATE_DTYPES[a.state_dtype]
+    ctl.state_device = getattr(a, "state_device", "gpu")
     if a.accum > 1 or a.beta1:
         say(f"OPTIM accum {a.accum} x bs {a.bs} = {a.accum * a.bs} rows/update, beta1 {a.beta1}, "
-            f"state {a.state_dtype}")
+            f"state {a.state_dtype} on {ctl.state_device}")
     if ctx is not None:  # gradients through the reducer; every latent is fingerprinted and pre-served for evals
         ctl.dp = _dp.GradReducer(ctx, _dp.REDUCE_DTYPES[a.dp_reduce_dtype])
         ctx.latents = latents
@@ -4704,6 +4706,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--accum", type=int, default=1, help="micro-batches of --bs rows per update (gradient sum)")
     ap.add_argument("--state-dtype", default="fp32", choices=sorted(STATE_DTYPES),
                     help="storage of the --accum gradient sum and the --beta1 momentum")
+    ap.add_argument("--state-device", default="gpu", choices=["gpu", "cpu"],
+                    help="where the --beta1 momentum lives: cpu = pinned host RAM, each slice moved to the GPU for its "
+                    "update and back (same arithmetic; for momentum that does not fit next to the model, bm-935)")
     ap.add_argument("--clip", type=float, default=1.0, help="max RMS of one tensor's (expert's) normalized update")
     ap.add_argument("--loss", choices=sorted([*DISTILL, "ce"]), default="jaccard",
                     help="distillation loss over the teacher top-K + rest: jaccard | kl = KL(t||s) | rkl = KL(s||t); "

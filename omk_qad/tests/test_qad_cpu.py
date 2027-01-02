@@ -698,7 +698,7 @@ def test_momentum_with_accum_is_checkpointed_and_resumes_bitwise(setup):
     model, lay = setup["moe"]
     mom = ("--bs", "1", "--accum", "2", "--beta1", "0.9")
     runs = {}
-    for name in ("straight", "paused", "nomom"):
+    for name in ("straight", "paused", "nomom", "host"):
         d = WORK / f"run_mom_{name}"
         if d.exists():
             shutil.rmtree(d)  # test scratch of this test only
@@ -711,8 +711,13 @@ def test_momentum_with_accum_is_checkpointed_and_resumes_bitwise(setup):
     p = _train(model, lay, setup["cache"], runs["paused"], *mom)
     assert "RESUME from step 1" in p.stdout + p.stderr
     _train(model, lay, setup["cache"], runs["nomom"], "--bs", "1", "--accum", "2")
-    fa, fb, fn = (torch.load(runs[k] / "stage1" / "final.pt", weights_only=False) for k in ("straight", "paused",
-                                                                                            "nomom"))
+    p = _train(model, lay, setup["cache"], runs["host"], *mom, "--state-device", "cpu")  # bm-935: host-held momentum
+    assert "beta1 0.9, state fp32 on cpu" in p.stdout + p.stderr
+    fa, fb, fn, fh = (torch.load(runs[k] / "stage1" / "final.pt", weights_only=False)
+                      for k in ("straight", "paused", "nomom", "host"))
+    for n in fa["latents"]:  # where the momentum lives changes no number
+        assert torch.equal(fa["latents"][n], fh["latents"][n]), n
+        assert torch.equal(fa["adafactor"][n][3], fh["adafactor"][n][3]), n
     assert all(len(st) == 4 for st in fa["adafactor"].values())  # (r, c, t, momentum)
     assert all(len(st) == 3 for st in fn["adafactor"].values())  # momentum-free: the old state, nothing more
     for n in fa["latents"]:
@@ -1814,3 +1819,30 @@ def test_dense_export_of_a_ternary_student_serves_what_training_served(setup):
         base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.float32)(input_ids=ids).logits.float()
     assert torch.allclose(got, want, atol=1e-5), (got - want).abs().max()
     assert (base - want).abs().max() > 1e-2  # the trained ternary differs from the source: the test can fail
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="host-held momentum is only different from a GPU one on CUDA")
+def test_host_momentum_equals_gpu_momentum_bitwise():
+    """bm-935 --state-device cpu: momentum and update bit-identical to a GPU-held momentum (same math, same draw)."""
+    from types import SimpleNamespace
+
+    from omk_qad.fakequant import Control, Latent
+
+    outs = []
+    for dev in ("gpu", "cpu"):
+        ctl = Control(beta1=0.9, state_dtype=torch.bfloat16)
+        ctl.state_device = dev
+        lat = SimpleNamespace(ctl=ctl, m=None, shape=(4, 64, 256), rows=256, cols=256, r=torch.zeros(4, 64),
+                              param=torch.zeros(4 * 64, 256, device="cuda"))
+        torch.manual_seed(0)
+        torch.cuda.manual_seed(0)
+        res = []
+        for k in range(5):
+            u = torch.randn(2, 64, 256, device="cuda", generator=torch.Generator("cuda").manual_seed(k))
+            act = torch.tensor([True, k % 2 == 0], device="cuda")
+            res.append(Latent._momentum(lat, u, (slice(1, 3),), act).clone())
+        assert lat.m.device.type == ("cpu" if dev == "cpu" else "cuda")
+        outs.append((res, lat.m.float().cpu()))
+    for a, b in zip(outs[0][0], outs[1][0]):
+        assert torch.equal(a, b)
+    assert torch.equal(outs[0][1], outs[1][1])
